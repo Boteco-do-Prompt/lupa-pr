@@ -1,0 +1,74 @@
+@import 'tailwindcss';
+
+:root {
+  --bg: #f6f7f9;
+  --card: #ffffff;
+  --line: #e3e6eb;
+  --fg: #171a21;
+  --muted: #5d6675;
+  --brand: #4f46e5;
+  --brand-fg: #ffffff;
+  --ok: #15803d;
+  --warn: #a16207;
+  --bad: #b91c1c;
+  --soft: #eef0f4;
+  color-scheme: light;
+  font: 14px/1.5 'Inter', system-ui, sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --bg: #0f1115;
+    --card: #171a21;
+    --line: #2a2f3a;
+    --fg: #e8eaee;
+    --muted: #9aa3b2;
+    --brand: #818cf8;
+    --brand-fg: #0f1115;
+    --ok: #4ade80;
+    --warn: #facc15;
+    --bad: #f87171;
+    --soft: #20242d;
+    color-scheme: dark;
+  }
+}
+
+:root[data-theme='dark'] {
+  --bg: #0f1115;
+  --card: #171a21;
+  --line: #2a2f3a;
+  --fg: #e8eaee;
+  --muted: #9aa3b2;
+  --brand: #818cf8;
+  --brand-fg: #0f1115;
+  --ok: #4ade80;
+  --warn: #facc15;
+  --bad: #f87171;
+  --soft: #20242d;
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-card: var(--card);
+  --color-line: var(--line);
+  --color-fg: var(--fg);
+  --color-muted: var(--muted);
+  --color-brand: var(--brand);
+  --color-brand-fg: var(--brand-fg);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-bad: var(--bad);
+  --color-soft: var(--soft);
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+:where(a, button, input, textarea, select, [tabindex]):focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}

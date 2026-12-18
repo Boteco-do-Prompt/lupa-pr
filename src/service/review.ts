@@ -1,0 +1,278 @@
+import { createHash } from 'node:crypto';
+import { z } from 'zod';
+import {
+  severities,
+  type AgentReview,
+  type CheckFailureMode,
+  type CheckRun,
+  type Decision,
+  type DecisionMode,
+  type PreparedFinding,
+  type Settings,
+  type Severity,
+} from './types.ts';
+
+export const reviewJsonSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['summary', 'findings'],
+  properties: {
+    summary: { type: 'string' },
+    findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['path', 'line', 'severity', 'title', 'body', 'suggestion', 'confidence', 'focus'],
+        properties: {
+          path: { type: 'string' },
+          line: { type: ['integer', 'null'] },
+          severity: { type: 'string', enum: [...severities] },
+          title: { type: 'string' },
+          body: { type: 'string' },
+          suggestion: { type: ['string', 'null'] },
+          confidence: { type: 'number' },
+          focus: { type: ['string', 'null'] },
+        },
+      },
+    },
+  },
+} as const;
+
+const findingSchema = z.object({
+  path: z.string().trim().min(1).max(500),
+  line: z.number().int().positive().nullable().catch(null),
+  severity: z.enum(severities).catch('minor'),
+  title: z.string().trim().min(1).max(300),
+  body: z.string().trim().max(6000).catch(''),
+  suggestion: z.string().max(4000).nullable().optional().transform((v) => v ?? null),
+  confidence: z.number().min(0).max(1).catch(0.5),
+  focus: z
+    .string()
+    .transform((v) => v.trim().replace(/^`|`$/g, '').toLowerCase())
+    .nullable()
+    .optional()
+    .catch(null)
+    .transform((v) => (v && /^[a-z0-9-]{1,40}$/.test(v) ? v : null)),
+});
+
+const agentReviewSchema = z.object({
+  summary: z.string().trim().max(6000),
+  findings: z.array(z.unknown()).max(200),
+});
+
+export function parseAgentReview(value: unknown, focusSlugs?: readonly string[]): AgentReview {
+  const data = typeof value === 'string' ? JSON.parse(extractJson(value)) : value;
+  const parsed = agentReviewSchema.parse(data);
+  const findings = parsed.findings.flatMap((item) => {
+    const result = findingSchema.safeParse(item);
+    if (!result.success) return [];
+    const focus = result.data.focus && (!focusSlugs || focusSlugs.includes(result.data.focus)) ? result.data.focus : null;
+    return [{ ...result.data, focus }];
+  });
+  return { summary: parsed.summary, findings };
+}
+
+function extractJson(text: string) {
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/.exec(text);
+  const candidate = (fenced?.[1] ?? text).trim();
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start < 0 || end < start) throw Error('INVALID_AGENT_OUTPUT');
+  return candidate.slice(start, end + 1);
+}
+
+const rank: Record<Severity, number> = { nit: 0, minor: 1, major: 2, blocker: 3 };
+
+export function fingerprint(path: string, title: string) {
+  const normalized = title
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  return createHash('sha256').update(path + '|' + normalized).digest('hex').slice(0, 16);
+}
+
+export type PrepareOptions = {
+  lines: Set<string>;
+  files: readonly string[];
+  ignored: (path: string) => boolean;
+  posted: Set<string>;
+  settings: Pick<Settings, 'minConfidence' | 'maxComments'> & { nits: boolean };
+};
+
+export function prepareFindings(review: AgentReview, options: PrepareOptions): PreparedFinding[] {
+  const files = new Set(options.files);
+  const seen = new Set<string>();
+  const ordered = review.findings
+    .map((f) => ({ ...f, path: f.path.replace(/^(?:a|b)\//, '').replace(/^\.\//, '') }))
+    .filter((f) => files.has(f.path) && !options.ignored(f.path))
+    .filter((f) => f.confidence >= options.settings.minConfidence)
+    .filter((f) => options.settings.nits || f.severity !== 'nit')
+    .sort((a, b) => rank[b.severity] - rank[a.severity] || b.confidence - a.confidence);
+  const result: PreparedFinding[] = [];
+  for (const f of ordered) {
+    const key = fingerprint(f.path, f.title);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const inline = f.line !== null && options.lines.has(f.path + ':' + f.line);
+    result.push({ ...f, fingerprint: key, inline, repeated: options.posted.has(key) });
+  }
+  const hasBlocking = result.some((f) => rank[f.severity] >= rank.major);
+  const trimmed = hasBlocking ? result.filter((f) => f.severity !== 'nit') : result;
+  return trimmed.slice(0, Math.max(0, options.settings.maxComments));
+}
+
+export function decide(findings: readonly PreparedFinding[], blockOn: Settings['blockOn'], complete: boolean): Decision {
+  if (findings.some((f) => rank[f.severity] >= rank[blockOn])) return 'REQUEST_CHANGES';
+  if (!complete) return 'COMMENT';
+  return 'APPROVE';
+}
+
+export function applyDecisionMode(decision: Decision, mode: DecisionMode, ownPullRequest: boolean): Decision {
+  if (ownPullRequest || mode === 'comment-only') return 'COMMENT';
+  if (mode === 'never-approve' && decision === 'APPROVE') return 'COMMENT';
+  return decision;
+}
+
+export function applyChecks(decision: Decision, failing: number, mode: CheckFailureMode): Decision {
+  if (!failing) return decision;
+  if (mode === 'request-changes') return 'REQUEST_CHANGES';
+  if (mode === 'no-approve' && decision === 'APPROVE') return 'COMMENT';
+  return decision;
+}
+
+export function checkSummary(checks: readonly CheckRun[]) {
+  const relevant = checks.filter((c) => !c.ignored);
+  return {
+    total: relevant.length,
+    failing: relevant.filter((c) => c.bucket === 'fail' || c.bucket === 'cancel'),
+    pending: relevant.filter((c) => c.bucket === 'pending'),
+    passing: relevant.filter((c) => c.bucket === 'pass' || c.bucket === 'skip'),
+  };
+}
+
+export const confirmationJsonSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['confirmations'],
+  properties: {
+    confirmations: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['index', 'confirmed', 'reason'],
+        properties: { index: { type: 'integer' }, confirmed: { type: 'boolean' }, reason: { type: 'string' } },
+      },
+    },
+  },
+} as const;
+
+const confirmationSchema = z.object({
+  confirmations: z.array(z.object({ index: z.number().int(), confirmed: z.boolean(), reason: z.string().catch('') })),
+});
+
+export function parseConfirmations(value: unknown) {
+  const data = typeof value === 'string' ? JSON.parse(extractJson(value)) : value;
+  return confirmationSchema.parse(data).confirmations;
+}
+
+export function applyConfirmations(findings: PreparedFinding[], blocking: number[], confirmations: { index: number; confirmed: boolean; reason: string }[]) {
+  const refuted = new Set(confirmations.filter((c) => !c.confirmed).map((c) => c.index));
+  const confirmed = new Set(confirmations.filter((c) => c.confirmed).map((c) => c.index));
+  let downgraded = 0;
+  const result = findings.map((f, i) => {
+    const position = blocking.indexOf(i);
+    if (position < 0 || confirmed.has(position) || !refuted.has(position)) return f;
+    downgraded++;
+    return { ...f, severity: 'major' as const };
+  });
+  return { findings: result, downgraded };
+}
+
+export const severityLabel: Record<Severity, string> = {
+  blocker: '🔴 Bloqueante',
+  major: '🟠 Importante',
+  minor: '🟡 Menor',
+  nit: '⚪ Detalhe',
+};
+
+export const decisionLabel: Record<Decision, string> = {
+  APPROVE: '✅ Aprovado',
+  REQUEST_CHANGES: '❌ Mudanças necessárias',
+  COMMENT: '💬 Apenas comentários',
+};
+
+export type FocusNames = Record<string, string>;
+
+function focusTag(f: PreparedFinding, names: FocusNames) {
+  return f.focus && names[f.focus] ? ` · ${names[f.focus]}` : '';
+}
+
+function commentBody(f: PreparedFinding, names: FocusNames) {
+  let text = `**${severityLabel[f.severity]}${focusTag(f, names)} · ${f.title}**`;
+  if (f.body) text += '\n\n' + f.body;
+  if (f.suggestion !== null && f.suggestion.trim() !== '' && !f.suggestion.includes('```'))
+    text += '\n\n```suggestion\n' + f.suggestion.replace(/\n$/, '') + '\n```';
+  return text;
+}
+
+export type ReviewPayload = {
+  event: Decision;
+  body: string;
+  comments: { path: string; line: number; side: 'RIGHT'; body: string }[];
+};
+
+export function buildPayload(input: {
+  summary: string;
+  findings: readonly PreparedFinding[];
+  decision: Decision;
+  notes: readonly string[];
+  footer: string;
+  focusNames?: FocusNames;
+  checks?: readonly CheckRun[] | null;
+}): ReviewPayload {
+  const names = input.focusNames ?? {};
+  const fresh = input.findings.filter((f) => !f.repeated);
+  const inline = fresh.filter((f) => f.inline && f.line !== null);
+  const loose = fresh.filter((f) => !f.inline || f.line === null);
+  const pending = input.findings.filter((f) => f.repeated);
+  const lines = ['## Revisão automática', '', input.summary.trim() || 'Sem resumo.', '', `**Decisão:** ${decisionLabel[input.decision]}`];
+  if (loose.length) {
+    lines.push('', '### Apontamentos');
+    for (const f of loose)
+      lines.push(`- ${severityLabel[f.severity]}${focusTag(f, names)} \`${f.path}${f.line ? ':' + f.line : ''}\` — **${f.title}**${f.body ? ': ' + f.body.replace(/\n+/g, ' ') : ''}`);
+  }
+  if (input.checks && input.checks.some((c) => !c.ignored)) {
+    const summary = checkSummary(input.checks);
+    lines.push('', '### Checks da PR', '', `${summary.passing.length} de ${summary.total} checks passando.`);
+    const label = (c: CheckRun) => {
+      const name = c.name.replace(/[[\]()<>`*_|]/g, '').slice(0, 120);
+      return c.url && /^https:\/\/github\.com\//.test(c.url) ? `[${name}](${c.url})` : name;
+    };
+    for (const c of summary.failing) lines.push(`- ❌ ${label(c)} — ${c.bucket === 'cancel' ? 'cancelado' : 'falhou'}`);
+    for (const c of summary.pending) lines.push(`- ⏳ ${label(c)} — em andamento`);
+  }
+  if (pending.length) {
+    lines.push('', '### Ainda pendentes da revisão anterior');
+    for (const f of pending) lines.push(`- ${severityLabel[f.severity]} \`${f.path}\` — ${f.title}`);
+  }
+  if (input.notes.length) {
+    lines.push('', '### Limitações');
+    for (const note of input.notes) lines.push('- ' + note);
+  }
+  if (input.footer.trim()) lines.push('', '<sub>' + input.footer.trim() + '</sub>');
+  return {
+    event: input.decision,
+    body: lines.join('\n'),
+    comments: inline.map((f) => ({ path: f.path, line: f.line!, side: 'RIGHT', body: commentBody(f, names) })),
+  };
+}
+
+export function payloadWithoutInline(payload: ReviewPayload): ReviewPayload {
+  if (!payload.comments.length) return payload;
+  const extra = payload.comments.map((c) => `#### \`${c.path}:${c.line}\`\n\n${c.body}`).join('\n\n');
+  return { ...payload, body: payload.body + '\n\n### Comentários por linha\n\n' + extra, comments: [] };
+}

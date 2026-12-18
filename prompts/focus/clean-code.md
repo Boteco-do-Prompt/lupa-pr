@@ -1,0 +1,16 @@
+Verifique se o código alterado é o mais simples que resolve o problema atual, sem repetir o que já existe e sem antecipar necessidades que ainda não existem.
+
+Procure:
+- Duplicação de lógica dentro da própria PR, ou de algo que o diff mostra que já existe.
+- Código morto: funções, ramos, variáveis, parâmetros e imports que a PR deixa sem uso; código comentado.
+- Excesso de engenharia: abstração, configuração ou camada genérica criada para um único uso ou para um caso futuro hipotético.
+- Funções com efeitos colaterais inesperados, parâmetros booleanos que mudam o comportamento, listas longas de parâmetros.
+- Tipos frouxos (`any`, cast forçado, `!` sem justificativa) onde um tipo preciso evitaria um erro.
+- Tratamento de erro ou detalhe técnico misturado com a regra de negócio a ponto de esconder o fluxo principal.
+
+Não aponte:
+- Duplicação pequena (duas ou três linhas) em que extrair uma função pioraria a leitura.
+- Pedidos de refatoração de código que a PR não alterou.
+- Escolhas de estilo do projeto que o diff mostra serem consistentes.
+
+Severidade típica: `minor`; `major` quando a duplicação ou o tipo frouxo já esconde um erro.
