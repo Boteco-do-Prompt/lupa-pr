@@ -49,19 +49,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: linux-x64
+          - name: linux
             os: ubuntu-latest
-            arch: x64
-          - name: macos-arm64
+            archs: x64
+            expected: 1
+          - name: macos
             os: macos-latest
-            arch: arm64
-          - name: macos-x64
-            os: macos-latest
-            arch: x64
-          - name: windows-x64
+            archs: arm64 x64
+            expected: 4
+          - name: windows
             os: windows-latest
-            arch: x64
+            archs: x64
+            expected: 3
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -78,26 +79,26 @@ jobs:
       - run: npm ci
       - run: npm version "$VERSION" --no-git-tag-version --allow-same-version
       - run: npx nx run lupa-pr:build
-      - run: npx electron-forge make --arch=${{ matrix.arch }}
-      - name: Collect installer
+      - name: Make installers
         run: |
           mkdir -p release
-          case "${{ matrix.name }}" in
-            linux-*)
-              find out/make -name '*.deb' -exec cp {} "release/lupa-pr_${VERSION}_amd64.deb" \;
-              expected=1 ;;
-            macos-*)
-              find out/make -name '*.dmg' -exec cp {} "release/Lupa-PR-${VERSION}-${{ matrix.name }}.dmg" \;
-              find out/make -name '*.zip' -exec cp {} "release/Lupa-PR-${VERSION}-${{ matrix.name }}.zip" \;
-              expected=2 ;;
-            windows-*)
-              find out/make -name '*Setup.exe' -exec cp {} "release/Lupa-PR-${VERSION}-${{ matrix.name }}-Setup.exe" \;
-              find out/make -name 'RELEASES' -exec cp {} release/ \;
-              find out/make -name '*-full.nupkg' -exec cp {} release/ \;
-              expected=3 ;;
-          esac
+          for arch in ${{ matrix.archs }}; do
+            rm -rf out/make
+            npx electron-forge make --arch="$arch"
+            case "${{ matrix.name }}" in
+              linux)
+                find out/make -name '*.deb' -exec cp {} "release/lupa-pr_${VERSION}_amd64.deb" \; ;;
+              macos)
+                find out/make -name '*.dmg' -exec cp {} "release/Lupa-PR-${VERSION}-macos-${arch}.dmg" \;
+                find out/make -name '*.zip' -exec cp {} "release/Lupa-PR-${VERSION}-macos-${arch}.zip" \; ;;
+              windows)
+                find out/make -name '*Setup.exe' -exec cp {} "release/Lupa-PR-${VERSION}-windows-${arch}-Setup.exe" \;
+                find out/make -name 'RELEASES' -exec cp {} release/ \;
+                find out/make -name '*-full.nupkg' -exec cp {} release/ \; ;;
+            esac
+          done
           ls -la release
-          test "$(ls release | wc -l)" -eq "$expected"
+          test "$(ls release | wc -l)" -eq ${{ matrix.expected }}
       - uses: actions/upload-artifact@v7
         with:
           name: installer-${{ matrix.name }}

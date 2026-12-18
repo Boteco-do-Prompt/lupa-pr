@@ -173,6 +173,6 @@ Quando a atualização fica pronta, sai uma notificação, a bandeja ganha "Inst
 
 1. `test`: lint e testes no Ubuntu.
 2. `version`: `tools/next-version.mjs` lê os commits desde a última tag `v*` e calcula a versão (Conventional Commits; a versão do `package.json` prevalece se for maior). Sem commits novos, não há release.
-3. `build`: matriz Linux x64, macOS arm64, macOS x64 e Windows x64; aplica a versão no `package.json` só no runner e roda `electron-forge make`.
+3. `build`: um runner por sistema (Linux x64, macOS arm64 e x64 no mesmo Mac, Windows x64), para depender de um só Mac livre; aplica a versão no `package.json` só no runner e roda `electron-forge make`.
 4. `release` (só na `main`): junta os instaladores (incluindo o `.zip` do macOS e `RELEASES` + `.nupkg` do Windows, usados pela atualização) e cria a release `vX.Y.Z` com notas geradas pelo GitHub. Execuções na `main` são enfileiradas, para que duas releases não calculem a mesma versão.
 
