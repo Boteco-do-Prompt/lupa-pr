@@ -1,0 +1,124 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NX_DAEMON: 'false'
+  NX_ISOLATE_PLUGINS: 'false'
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npx nx run lupa-pr:lint
+      - run: npx nx run lupa-pr:test
+
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+      release: ${{ steps.next.outputs.release }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: next
+        run: node tools/next-version.mjs
+
+  build:
+    needs: [test, version]
+    if: needs.version.outputs.release == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-latest
+            arch: x64
+          - name: macos-arm64
+            os: macos-latest
+            arch: arm64
+          - name: macos-x64
+            os: macos-latest
+            arch: x64
+          - name: windows-x64
+            os: windows-latest
+            arch: x64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y fakeroot dpkg
+      - run: npm ci
+      - run: npm version "$VERSION" --no-git-tag-version --allow-same-version
+      - run: npx nx run lupa-pr:build
+      - run: npx electron-forge make --arch=${{ matrix.arch }}
+      - name: Collect installer
+        run: |
+          mkdir -p release
+          case "${{ matrix.name }}" in
+            linux-*)
+              find out/make -name '*.deb' -exec cp {} "release/lupa-pr_${VERSION}_amd64.deb" \;
+              expected=1 ;;
+            macos-*)
+              find out/make -name '*.dmg' -exec cp {} "release/Lupa-PR-${VERSION}-${{ matrix.name }}.dmg" \;
+              find out/make -name '*.zip' -exec cp {} "release/Lupa-PR-${VERSION}-${{ matrix.name }}.zip" \;
+              expected=2 ;;
+            windows-*)
+              find out/make -name '*Setup.exe' -exec cp {} "release/Lupa-PR-${VERSION}-${{ matrix.name }}-Setup.exe" \;
+              find out/make -name 'RELEASES' -exec cp {} release/ \;
+              find out/make -name '*-full.nupkg' -exec cp {} release/ \;
+              expected=3 ;;
+          esac
+          ls -la release
+          test "$(ls release | wc -l)" -eq "$expected"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installer-${{ matrix.name }}
+          path: release/*
+          if-no-files-found: error
+
+  release:
+    needs: [version, build]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: installer-*
+          path: release
+          merge-multiple: true
+      - run: ls -la release
+      - run: gh release create "v$VERSION" release/* --target "$GITHUB_SHA" --title "Lupa PR $VERSION" --generate-notes

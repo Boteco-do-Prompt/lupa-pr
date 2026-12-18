@@ -2,7 +2,7 @@
 
 <img src="assets/logo.svg" alt="Mascote do Lupa PR: uma lupa curiosa" width="96" />
 
-Aplicativo para Linux que revisa automaticamente as pull requests em que você foi pedido como revisor. Ele fica na bandeja, procura PRs novas a cada poucos minutos e as analisa com os agentes de IA que você já usa na máquina (Claude Code, Codex ou Ollama). Você confere o resultado, e ele comenta por linha e aprova a PR ou pede mudanças.
+Aplicativo para Linux, macOS e Windows que revisa automaticamente as pull requests em que você foi pedido como revisor. Ele fica na bandeja, procura PRs novas a cada poucos minutos e as analisa com os agentes de IA que você já usa na máquina (Claude Code, Codex ou Ollama). Você confere o resultado, e ele comenta por linha e aprova a PR ou pede mudanças.
 
 Não há servidor, chave de API nem serviço do sistema. O app usa o que já está na sua máquina:
 
@@ -11,13 +11,33 @@ Não há servidor, chave de API nem serviço do sistema. O app usa o que já est
 
 ## Instalar
 
-Baixe o pacote e instale.
+Baixe o instalador do seu sistema na [última release](https://github.com/Boteco-do-Prompt/lupa-pr/releases/latest).
 
-```bash
-sudo apt install ./lupa-pr_0.1.0_amd64.deb
-```
+- **Linux (Debian, Ubuntu e derivados):** `lupa-pr_<versão>_amd64.deb`
 
-Também há um `.zip` com o executável `lupa-pr` para rodar sem instalar. Abra **Lupa PR** no menu de aplicativos.
+  ```bash
+  sudo apt install ./lupa-pr_<versão>_amd64.deb
+  ```
+
+- **macOS:** `Lupa-PR-<versão>-macos-arm64.dmg` (Apple Silicon) ou `-macos-x64.dmg` (Intel). Arraste o app para Aplicativos. O app ainda não é assinado pela Apple, então na primeira vez libere-o com:
+
+  ```bash
+  xattr -dr com.apple.quarantine "/Applications/Lupa PR.app"
+  ```
+
+- **Windows:** `Lupa-PR-<versão>-windows-x64-Setup.exe`. O instalador não é assinado, então o SmartScreen pode avisar: clique em **Mais informações** e **Executar assim mesmo**.
+
+Depois, abra **Lupa PR** pelo menu de aplicativos.
+
+## Atualizações
+
+Depois de instalado, o app se atualiza sozinho: ele procura uma versão nova ao abrir e a cada 6 horas e a baixa em segundo plano. Quando ela fica pronta, aparece o botão **Atualizar para X.Y.Z** no topo.
+
+- **Windows:** a versão nova é usada na próxima vez que o app abrir.
+- **macOS:** a versão nova é instalada quando o app fecha.
+- **Linux (.deb):** clique em **Atualizar** e confirme com sua senha, porque pacotes do sistema exigem permissão de administrador.
+
+Dá para desligar em **Preferências › Atualizações**.
 
 ## Como funciona
 
@@ -49,9 +69,14 @@ npm ci
 npm run lint     # typecheck do serviço e da interface
 npm test         # build + testes offline (gh e agente falsos)
 npm start        # build + abre o app
-npm run package  # gera .deb e .zip em out/make
+npm run package  # gera o instalador do sistema atual em out/make
 ```
 
 Para abrir o app sem tocar nos seus dados, aponte o banco para outra pasta com `LUPA_DATA_DIR=/tmp/lupa-pr npm start`.
 
 Detalhes técnicos em [docs/arquitetura.md](docs/arquitetura.md).
+
+## Releases
+
+Cada push na `main` roda os testes e, se houver commits novos desde a última tag, gera os instaladores de Linux, macOS (Apple Silicon e Intel) e Windows e publica uma release `vX.Y.Z` com eles. A versão sai dos commits (Conventional Commits): `feat` sobe a versão menor, os demais tipos sobem o patch e `!` ou `BREAKING CHANGE` marcam mudança incompatível. Para forçar uma versão, suba-a no `package.json`. Pull requests rodam os testes e os builds, sem publicar.
+

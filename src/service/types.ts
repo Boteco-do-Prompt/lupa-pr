@@ -95,6 +95,7 @@ export type Settings = {
   confirmPrompt: number;
   githubDisconnected: boolean;
   autostart: boolean;
+  autoUpdate: boolean;
   notifications: NotificationMode;
   theme: 'system' | 'light' | 'dark';
 };
@@ -161,6 +162,22 @@ export type Overview = {
   today: { reviewed: number; approved: number; changes: number; failed: number };
   pending: number;
   pulls: number;
+};
+
+export type UiState = AppState & { update: UpdateStatus | null };
+
+export type UpdateKind = 'deb' | 'mac' | 'squirrel' | 'manual';
+
+export type UpdateState = 'idle' | 'checking' | 'up-to-date' | 'downloading' | 'ready' | 'available' | 'installing' | 'error';
+
+export type UpdateStatus = {
+  current: string;
+  kind: UpdateKind;
+  state: UpdateState;
+  latest: string | null;
+  url: string | null;
+  checkedAt: string | null;
+  message: string;
 };
 
 export type AppState = {

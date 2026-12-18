@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect } from 'react';
-import type { AppState } from '../service/types.ts';
+import type { UiState } from '../service/types.ts';
 
-export const AppContext = createContext<AppState | null>(null);
+export const AppContext = createContext<UiState | null>(null);
 
 export function useAppState() {
   const state = useContext(AppContext);

@@ -2,6 +2,7 @@ import clsx from 'clsx';
 import {
   Bot,
   ChevronRight,
+  CircleArrowUp,
   Clock,
   Database,
   FolderGit2,
@@ -17,7 +18,7 @@ import {
   SunMoon,
 } from 'lucide-react';
 import { useCallback, useEffect, useState, type ComponentType } from 'react';
-import type { AppState } from '../service/types.ts';
+import type { AppState, UiState } from '../service/types.ts';
 import { api } from './api.ts';
 import { Button } from './components.tsx';
 import { AppContext, CrumbContext, type Crumb } from './context.ts';
@@ -112,7 +113,7 @@ function applyTheme(theme: AppState['settings']['theme']) {
 }
 
 export function App() {
-  const [state, setState] = useState<AppState | null>(null);
+  const [state, setState] = useState<UiState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem('sidebar') === 'collapsed');
   const [extra, setExtra] = useState<Crumb[]>([]);
@@ -220,6 +221,12 @@ export function App() {
                   </span>
                 ))}
               </nav>
+              {state.update?.state === 'ready' && (
+                <Button size="sm" variant="secondary" title={state.update.message} onClick={() => api.installUpdate()}>
+                  <CircleArrowUp className="size-4 text-brand" />
+                  Atualizar para {state.update.latest}
+                </Button>
+              )}
               <ServiceBadge state={state} />
               <Button size="sm" variant={state.settings.paused ? 'primary' : 'secondary'} onClick={() => api.saveSettings({ paused: !state.settings.paused })}>
                 {state.settings.paused ? <Play className="size-4" /> : <Pause className="size-4" />}

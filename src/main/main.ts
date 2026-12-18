@@ -1,6 +1,7 @@
 import { app, BrowserWindow, ipcMain, Menu, nativeImage, Notification, session, shell, Tray } from 'electron';
 import { execFile } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { accessSync, constants, existsSync, mkdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { GitHub } from '../service/github.ts';
@@ -8,8 +9,10 @@ import { killRunningCommands, runCommand } from '../service/process.ts';
 import { decisionLabel } from '../service/review.ts';
 import { ReviewService } from '../service/service.ts';
 import { copyLegacyDatabase, Store } from '../service/store.ts';
-import type { AgentId, ListName, ListQuery, NotificationMode, RepoOverrides, RoundDetail, RoundEdits, ServiceState, Settings } from '../service/types.ts';
+import { detectUpdateKind } from '../service/update.ts';
+import type { AgentId, ListName, ListQuery, NotificationMode, RepoOverrides, RoundDetail, RoundEdits, ServiceState, Settings, UpdateStatus } from '../service/types.ts';
 import { AUTOSTART_FLAG, replaceLegacyAutostart, setAutostart } from './autostart.ts';
+import { Updater } from './updater.ts';
 
 if (process.platform === 'linux' && process.env.LUPA_USE_GPU !== '1') app.disableHardwareAcceleration();
 app.setName('lupa-pr');
@@ -19,6 +22,14 @@ const distDir = join(import.meta.dirname, '..', '..');
 const uiDir = join(distDir, 'ui');
 const uiUrl = pathToFileURL(join(uiDir, 'index.html')).href;
 const icon = (name: string) => nativeImage.createFromPath(join(distDir, 'icons', name + '.png'));
+const TRAY_SIZE: Partial<Record<NodeJS.Platform, number>> = { darwin: 18, win32: 16, linux: 32 };
+const trayIcon = (name: string) => {
+  const size = TRAY_SIZE[process.platform];
+  return size ? icon(name).resize({ width: size, height: size, quality: 'best' }) : icon(name);
+};
+const WINDOWS_APP_ID = 'com.squirrel.lupa_pr.lupa-pr';
+const isSquirrelEvent = process.platform === 'win32' && (createRequire(import.meta.url)('electron-squirrel-startup') as boolean);
+if (process.platform === 'win32') app.setAppUserModelId(WINDOWS_APP_ID);
 
 const trayIcons: Record<ServiceState, string> = {
   idle: 'active',
@@ -34,13 +45,33 @@ let win: BrowserWindow | undefined;
 let tray: Tray | undefined;
 let trayVisible = false;
 let quitting = false;
+let updater: Updater | undefined;
+
+function writable(dir: string) {
+  try {
+    accessSync(dir, constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function launchCommand() {
   if (process.env.APPIMAGE) return [process.env.APPIMAGE];
   return app.isPackaged ? [process.execPath] : [process.execPath, app.getAppPath()];
 }
 
+function applyAutostart(enabled: boolean) {
+  if (process.platform === 'linux') setAutostart(enabled, launchCommand());
+  else app.setLoginItemSettings({ openAtLogin: enabled, args: [AUTOSTART_FLAG] });
+}
+
+function openedAtLogin() {
+  return process.argv.includes(AUTOSTART_FLAG) || (process.platform === 'darwin' && app.getLoginItemSettings().wasOpenedAtLogin);
+}
+
 function hasTrayHost(): Promise<boolean> {
+  if (process.platform !== 'linux') return Promise.resolve(true);
   return new Promise((resolve) => {
     execFile(
       'gdbus',
@@ -95,7 +126,7 @@ function isTrustedSender(frameUrl: string | undefined) {
   return !!frameUrl && frameUrl.split('#')[0] === uiUrl;
 }
 
-const OPEN_URL = /^https:\/\/github\.com\/(?:login\/device|[\w.-]+\/[\w.-]+(?:\/pull\/\d+(?:#[\w-]+)?)?)$/;
+const OPEN_URL = /^https:\/\/github\.com\/(?:login\/device|[\w.-]+\/[\w.-]+(?:\/pull\/\d+(?:#[\w-]+)?|\/releases\/(?:latest|tag\/v\d+\.\d+\.\d+))?)$/;
 
 const num = (v: unknown) => Number(v);
 const text = (v: unknown) => String(v ?? '');
@@ -108,7 +139,9 @@ const strings = (v: unknown) => (Array.isArray(v) ? v.map(String) : []);
 
 function registerIpc(service: ReviewService) {
   const handlers: Record<string, (...args: never[]) => unknown> = {
-    state: () => service.state(),
+    state: () => ({ ...service.state(), update: updater?.status() ?? null }),
+    checkUpdate: () => updater?.check(),
+    installUpdate: () => updater?.install(),
     list: (name: ListName, query: ListQuery) => service.list(name, query),
     options: () => service.options(),
     pull: (key: string) => service.pull(text(key)),
@@ -116,7 +149,8 @@ function registerIpc(service: ReviewService) {
     repoOverrides: (name: string) => service.repoOverrides(text(name)),
     saveSettings: (patch: Partial<Settings>) => {
       const settings = service.updateSettings(patch);
-      if ('autostart' in patch) setAutostart(settings.autostart, launchCommand());
+      if ('autostart' in patch) applyAutostart(settings.autostart);
+      if (patch.autoUpdate === true) void updater?.check();
       return settings;
     },
     refreshAgents: () => service.refreshAgents(true),
@@ -205,7 +239,8 @@ function navigate(hash: string) {
 function updateTray(service: ReviewService) {
   if (!tray) return;
   const { status, settings } = service.state();
-  tray.setImage(icon(trayIcons[status.state]));
+  const update = updater?.status();
+  tray.setImage(trayIcon(trayIcons[status.state]));
   tray.setToolTip('Lupa PR · ' + status.message);
   tray.setContextMenu(
     Menu.buildFromTemplate([
@@ -215,6 +250,7 @@ function updateTray(service: ReviewService) {
       { label: 'Pendentes de você', click: () => navigate('#/pending') },
       { label: 'Verificar agora', enabled: !settings.paused, click: () => service.checkNow() },
       { label: settings.paused ? 'Retomar' : 'Pausar', click: () => service.updateSettings({ paused: !settings.paused }) },
+      ...(update?.state === 'ready' ? [{ label: `Instalar a versão ${update.latest}`, click: () => void updater?.install() }] : []),
       { type: 'separator' },
       { label: 'Sair', click: () => { quitting = true; app.quit(); } },
     ]),
@@ -230,11 +266,30 @@ async function main() {
   const migrated = !process.env.LUPA_DATA_DIR && copyLegacyDatabase(join(legacyDir, 'reviewer.db'), join(dataDir, 'lupa.db'));
   const store = new Store(join(dataDir, 'lupa.db'));
   if (migrated) store.log('info', `Dados copiados de ${legacyDir}. A pasta antiga foi mantida e pode ser apagada.`);
-  if (!process.env.LUPA_DATA_DIR && replaceLegacyAutostart(launchCommand())) store.log('info', 'Início com o sistema atualizado para o nome Lupa PR.');
+  if (process.platform === 'linux' && !process.env.LUPA_DATA_DIR && replaceLegacyAutostart(launchCommand())) store.log('info', 'Início com o sistema atualizado para o nome Lupa PR.');
   const service = new ReviewService({ store, github: new GitHub(runCommand), run: runCommand });
-  registerIpc(service);
-
   const notify = () => win?.webContents.send('changed');
+  updater = new Updater({
+    run: runCommand,
+    dir: join(dataDir, 'updates'),
+    kind: detectUpdateKind({ platform: process.platform, packaged: app.isPackaged, execPath: process.execPath, exists: existsSync, writable }),
+    enabled: () => store.settings().autoUpdate,
+    log: (level, message) => store.log(level, message),
+    onChange: () => {
+      notify();
+      updateTray(service);
+    },
+    onReady: (update: UpdateStatus) => {
+      if (!Notification.isSupported()) return;
+      const notification = new Notification({ title: `Lupa PR ${update.latest} baixado`, body: update.message });
+      notification.on('click', () => navigate('#/preferences'));
+      notification.show();
+    },
+    beforeQuit: () => {
+      quitting = true;
+    },
+  });
+  registerIpc(service);
   service.on('changed', () => {
     notify();
     updateTray(service);
@@ -251,9 +306,9 @@ async function main() {
     notification.show();
   });
 
-  const startHidden = process.argv.includes(AUTOSTART_FLAG);
+  const startHidden = openedAtLogin();
   try {
-    tray = new Tray(icon('active'));
+    tray = new Tray(trayIcon('active'));
     tray.on('click', showWindow);
     trayVisible = await hasTrayHost();
   } catch {
@@ -262,11 +317,14 @@ async function main() {
   createWindow(startHidden && trayVisible);
   updateTray(service);
   service.start();
+  if (!process.env.LUPA_DATA_DIR) updater.start();
 
   app.on('before-quit', () => {
     quitting = true;
   });
   app.on('will-quit', () => {
+    updater?.stop();
+    updater?.applyOnQuit();
     void service.stop();
     killRunningCommands();
     try {
@@ -277,7 +335,7 @@ async function main() {
   });
 }
 
-if (!app.requestSingleInstanceLock()) app.quit();
+if (isSquirrelEvent || !app.requestSingleInstanceLock()) app.quit();
 else {
   app.on('second-instance', showWindow);
   void main();

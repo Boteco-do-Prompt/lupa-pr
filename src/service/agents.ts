@@ -88,6 +88,7 @@ export function parseRetryAt(text: string, now = new Date()): Date | null {
 export function classify(label: string, detail: string, code: string, now = new Date()): AgentError {
   const line = relevantLine(detail, code);
   if (code === 'MISSING_TOOL') return new AgentError('missing', `${label} não está instalado.`);
+  if (code === 'UNSUPPORTED_TOOL') return new AgentError('missing', `${label} foi encontrado, mas o atalho ${detail} não pode ser executado. Instale a versão nativa (.exe).`);
   if (code === 'TIMEOUT') return new AgentError('timeout', `${label} demorou mais de 15 minutos.`);
   if (/usage limit|rate limit|quota|too many requests|429|credit/i.test(detail))
     return new AgentError('quota', `${label} sem cota: ${line}`, parseRetryAt(detail, now) ?? new Date(now.getTime() + DEFAULT_COOLDOWN_MS));

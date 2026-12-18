@@ -1,6 +1,7 @@
 import type {
   AgentId,
-  AppState,
+  UiState,
+  UpdateStatus,
   DataStats,
   FinalPromptPreview,
   FocusDraft,
@@ -34,7 +35,9 @@ declare global {
 const call = <T>(method: string, ...args: unknown[]) => window.reviewer.call(method, ...args) as Promise<T>;
 
 export const api = {
-  state: () => call<AppState>('state'),
+  state: () => call<UiState>('state'),
+  checkUpdate: () => call<UpdateStatus | null>('checkUpdate'),
+  installUpdate: () => call<UpdateStatus | null>('installUpdate'),
   list: <T>(name: ListName, query: ListQuery) => call<ListResult<T>>('list', name, query),
   options: () =>
     call<{

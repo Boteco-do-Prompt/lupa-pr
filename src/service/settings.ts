@@ -42,6 +42,7 @@ export const defaultSettings: Settings = {
   confirmPrompt: 2,
   githubDisconnected: false,
   autostart: false,
+  autoUpdate: true,
   notifications: 'important',
   theme: 'system',
 };
@@ -109,6 +110,7 @@ const schema = z.object({
   confirmPrompt: z.number().int().positive().catch(2),
   githubDisconnected: z.boolean().catch(false),
   autostart: z.boolean().catch(false),
+  autoUpdate: z.boolean().catch(true),
   notifications: z.enum(notificationModes).catch(defaultSettings.notifications),
   theme: z.enum(['system', 'light', 'dark']).catch('system'),
 });

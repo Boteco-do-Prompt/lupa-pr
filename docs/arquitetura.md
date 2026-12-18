@@ -129,7 +129,7 @@ Fechar a janela só a esconde quando existe um host de bandeja (StatusNotifier).
 
 ## Segurança
 
-Nenhum código da PR é baixado para disco nem executado. O risco que sobra é a injeção de prompt, mitigada assim:
+Nenhum código da PR é baixado para disco nem executado. As únicas coisas baixadas são as atualizações do próprio app, só da release oficial e com o SHA-256 conferido. O risco que sobra é a injeção de prompt, mitigada assim:
 - título, descrição, diff, checks e apontamentos anteriores vão entre `<<<DADOS` e `DADOS>>>`, e os marcadores que aparecem dentro desse conteúdo são neutralizados;
 - as instruções do repositório são lidas só da branch alvo;
 - a decisão é tomada pelo app a partir da severidade dos apontamentos, não por texto livre do agente;
@@ -146,3 +146,33 @@ Os originais em `prompts/` ficam com `body` nulo no banco enquanto não são edi
 Os textos seguem práticas de ferramentas abertas de revisão: o plugin `code-review` e o `pr-review-toolkit` do Claude Code (`anthropics/claude-plugins-official`), o `anthropics/claude-code-security-review`, o PR-Agent da Qodo e o guia de revisão do Google (`google.github.io/eng-practices`).
 
 Com os focos padrão ligados, o prompt tem de 21 a 23 mil caracteres antes do diff. "Ver prompt final", na página Prompts, mostra o tamanho exato.
+
+## Plataformas
+
+- **Comandos externos:** o PATH ganha as pastas comuns de ferramentas de cada sistema (`~/.local/bin`, Homebrew no macOS, `%APPDATA%\npm` e `GitHub CLI` no Windows), porque apps abertos pelo menu não herdam o PATH do terminal. No Windows, nada roda por shell: um `.exe` é chamado direto, e um atalho `.cmd` do npm é lido para achar o script, que roda com `node`. Outros `.cmd` são recusados.
+- **Início com o sistema:** no Linux, arquivo `.desktop` em `~/.config/autostart`; no macOS e no Windows, o item de login nativo (`app.setLoginItemSettings`).
+- **Bandeja:** no Linux o app só esconde a janela ao fechar se houver um host de bandeja; no macOS e no Windows a bandeja sempre existe. Os ícones são gerados em 64 px e reduzidos para 32 (Linux), 18 (macOS) e 16 (Windows).
+- **Instaladores:** `.deb` (Linux), `.dmg` com assinatura ad-hoc (macOS) e Squirrel `Setup.exe` (Windows, que cria os atalhos via `electron-squirrel-startup`). `tools/icons.mjs` gera `logo.png`, `logo.ico` e `logo.icns` a partir de `assets/logo.svg`. Os instaladores não são assinados por certificado nem notarizados.
+
+## Atualizações
+
+`src/main/updater.ts` (Electron) usa `src/service/update.ts` (testável com `gh` falso). Ao abrir (depois de 1 minuto) e a cada 6 horas, se **Atualizar automaticamente** estiver ligado, consulta `gh api repos/Boteco-do-Prompt/lupa-pr/releases/latest`. Se a versão for maior que a do app, baixa com `gh release download` para `~/.config/lupa-pr/updates/<versão>` e confere o SHA-256 de cada arquivo contra o `digest` publicado pelo GitHub; se não bater, descarta. A pasta `updates` é apagada a cada abertura. Com `LUPA_DATA_DIR` a verificação automática fica desligada.
+
+O jeito de instalar depende de como o app foi instalado (`detectUpdateKind`):
+
+- **deb:** o executável está em `/usr/lib/lupa-pr/lupa-pr`. Baixa o `.deb` e, quando o usuário clica em Atualizar, roda `pkexec /usr/bin/apt-get install -y <arquivo>`. O sistema pede a senha; cancelar mantém a atualização pronta. Ao terminar, o app reinicia.
+- **mac:** o `.app` fica numa pasta gravável e fora do AppTranslocation. Baixa o `.zip` da arquitetura, extrai com `ditto` e, ao fechar o app (ou no botão, que reabre), um `sh` destacado (`MAC_SWAP_SCRIPT`) espera o processo sair e troca o pacote, voltando ao antigo se a troca falhar.
+- **squirrel:** existe `Update.exe` na pasta acima do executável. Baixa `RELEASES` e o `.nupkg` e aponta o `autoUpdater` do Electron para essa pasta local. O Squirrel instala lado a lado, e o atalho abre a versão nova na próxima vez; o botão reinicia na hora.
+- **manual:** desenvolvimento, `.zip` do Linux, app sem permissão de escrita. Só avisa e abre a página da release.
+
+Quando a atualização fica pronta, sai uma notificação, a bandeja ganha "Instalar a versão X" e o topo mostra **Atualizar para X**.
+
+## Releases
+
+`.github/workflows/release.yml` roda em push na `main`, em pull requests e manualmente:
+
+1. `test`: lint e testes no Ubuntu.
+2. `version`: `tools/next-version.mjs` lê os commits desde a última tag `v*` e calcula a versão (Conventional Commits; a versão do `package.json` prevalece se for maior). Sem commits novos, não há release.
+3. `build`: matriz Linux x64, macOS arm64, macOS x64 e Windows x64; aplica a versão no `package.json` só no runner e roda `electron-forge make`.
+4. `release` (só na `main`): junta os instaladores (incluindo o `.zip` do macOS e `RELEASES` + `.nupkg` do Windows, usados pela atualização) e cria a release `vX.Y.Z` com notas geradas pelo GitHub. Execuções na `main` são enfileiradas, para que duas releases não calculem a mesma versão.
+
