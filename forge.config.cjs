@@ -1,5 +1,8 @@
 const { execFileSync } = require('node:child_process');
 const { join } = require('node:path');
+const { homepage } = require('./package.json');
+
+const BUNDLED_BY_VITE = ['react', 'react-dom', 'scheduler', 'lucide-react', 'clsx', 'class-variance-authority'];
 
 module.exports = {
   packagerConfig: {
@@ -9,7 +12,11 @@ module.exports = {
     appCategoryType: 'public.app-category.developer-tools',
     asar: true,
     icon: 'dist/icons/logo',
-    ignore: /^\/(?!dist(?:\/|$)|prompts(?:\/|$)|package\.json$|node_modules(?:\/|$))|^\/dist\/tests(?:\/|$)/,
+    ignore: [
+      /^\/(?!dist(?:\/|$)|prompts(?:\/|$)|package\.json$|node_modules(?:\/|$))/,
+      /^\/dist\/tests(?:\/|$)/,
+      new RegExp(`^/node_modules/(?:${BUNDLED_BY_VITE.join('|')})(?:/|$)`),
+    ],
   },
   hooks: {
     postPackage: async (_config, { platform, outputPaths }) => {
@@ -29,7 +36,7 @@ module.exports = {
           categories: ['Development'],
           icon: 'dist/icons/logo.png',
           maintainer: 'Boteco do Prompt',
-          homepage: 'https://github.com/Boteco-do-Prompt/lupa-pr',
+          homepage,
         },
       },
     },
@@ -46,6 +53,7 @@ module.exports = {
         name: 'lupa_pr',
         setupExe: 'Lupa-PR-Setup.exe',
         setupIcon: 'dist/icons/logo.ico',
+        iconUrl: `${homepage}/releases/latest/download/lupa-pr.ico`,
         noMsi: true,
       },
     },

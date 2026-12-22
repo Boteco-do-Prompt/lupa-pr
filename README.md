@@ -13,19 +13,19 @@ Não há servidor, chave de API nem serviço do sistema. O app usa o que já est
 
 Baixe o instalador do seu sistema na [última release](https://github.com/Boteco-do-Prompt/lupa-pr/releases/latest).
 
-- **Linux (Debian, Ubuntu e derivados):** `lupa-pr_<versão>_amd64.deb`
+- **Linux (Debian, Ubuntu e derivados, 64 bits):** `lupa-pr_<versão>_amd64.deb`
 
   ```bash
   sudo apt install ./lupa-pr_<versão>_amd64.deb
   ```
 
-- **macOS:** `Lupa-PR-<versão>-macos-arm64.dmg` (Apple Silicon) ou `-macos-x64.dmg` (Intel). Arraste o app para Aplicativos. O app ainda não é assinado pela Apple, então na primeira vez libere-o com:
+- **macOS 13 ou mais novo:** `Lupa-PR-<versão>-macos-arm64.dmg` (Apple Silicon) ou `-macos-x64.dmg` (Intel). Arraste o app para Aplicativos. O app ainda não é assinado pela Apple, então na primeira vez libere-o com:
 
   ```bash
   xattr -dr com.apple.quarantine "/Applications/Lupa PR.app"
   ```
 
-- **Windows:** `Lupa-PR-<versão>-windows-x64-Setup.exe`. O instalador não é assinado, então o SmartScreen pode avisar: clique em **Mais informações** e **Executar assim mesmo**.
+- **Windows 10 ou 11 (64 bits):** `Lupa-PR-<versão>-windows-x64-Setup.exe`. O instalador não é assinado, então o SmartScreen pode avisar: clique em **Mais informações** e **Executar assim mesmo**.
 
 Depois, abra **Lupa PR** pelo menu de aplicativos.
 

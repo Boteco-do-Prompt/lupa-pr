@@ -60,7 +60,7 @@ jobs:
           - name: windows
             os: windows-latest
             archs: x64
-            expected: 3
+            expected: 4
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -94,7 +94,8 @@ jobs:
               windows)
                 find out/make -name '*Setup.exe' -exec cp {} "release/Lupa-PR-${VERSION}-windows-${arch}-Setup.exe" \;
                 find out/make -name 'RELEASES' -exec cp {} release/ \;
-                find out/make -name '*-full.nupkg' -exec cp {} release/ \; ;;
+                find out/make -name '*-full.nupkg' -exec cp {} release/ \;
+                cp dist/icons/logo.ico release/lupa-pr.ico ;;
             esac
           done
           ls -la release

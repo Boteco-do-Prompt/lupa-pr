@@ -297,7 +297,9 @@ Para avaliar uma mudança nos textos, rode o prompt antigo e o novo no mesmo age
 - **Comandos externos:** o PATH ganha o PATH do shell de login (ou do registro, no Windows) e as pastas comuns de ferramentas de cada sistema (ver Agentes › Detecção), porque apps abertos pelo menu não herdam o PATH do terminal. No Windows, nada roda por shell: um `.exe` é chamado direto, e um atalho `.cmd` do npm é lido para achar o script, que roda com `node`. Outros `.cmd` são recusados.
 - **Início com o sistema:** no Linux, arquivo `.desktop` em `~/.config/autostart`; no macOS e no Windows, o item de login nativo (`app.setLoginItemSettings`).
 - **Bandeja:** no Linux o app só esconde a janela ao fechar se houver um host de bandeja; no macOS e no Windows a bandeja sempre existe. Os ícones são gerados em 64 px e reduzidos para 32 (Linux), 18 (macOS) e 16 (Windows).
-- **Instaladores:** `.deb` (Linux), `.dmg` com assinatura ad-hoc (macOS) e Squirrel `Setup.exe` (Windows, que cria os atalhos via `electron-squirrel-startup`). `tools/icons.mjs` gera `logo.png`, `logo.ico` e `logo.icns` a partir de `assets/logo.svg`. Os instaladores não são assinados por certificado nem notarizados.
+- **Instaladores:** `.deb` (Linux x64), `.dmg` com assinatura ad-hoc (macOS arm64 e x64, a partir do macOS 13, mínimo do Electron) e Squirrel `Setup.exe` (Windows x64, que cria os atalhos via `electron-squirrel-startup`). `tools/icons.mjs` gera `logo.png`, `logo.ico` e `logo.icns` a partir de `assets/logo.svg`. Os instaladores não são assinados por certificado nem notarizados.
+- **Conteúdo do pacote:** o `app.asar` leva só `dist` (sem `dist/tests`), `prompts`, `package.json` e as dependências de produção que o processo principal usa (`zod` e `electron-squirrel-startup`). React, Lucide e as outras bibliotecas da interface ficam fora (`BUNDLED_BY_VITE` em `forge.config.cjs`), porque o Vite já as embute em `dist/ui`; levá-las somava 45 MB ao app instalado.
+- **Ícone no Windows:** o Squirrel baixa, na instalação, o ícone que aparece em Aplicativos instalados a partir de uma URL pública (`iconUrl`). Sem ela, aparece o ícone do Electron. Por isso cada release publica também o `lupa-pr.ico`, gerado a partir do SVG, e o instalador aponta para `releases/latest/download/lupa-pr.ico`.
 
 ## Atualizações
 
@@ -319,5 +321,5 @@ Quando a atualização fica pronta, sai uma notificação, a bandeja ganha "Inst
 1. `test`: lint e testes no Ubuntu.
 2. `version`: `tools/next-version.mjs` lê os commits desde a última tag `v*` e calcula a versão (Conventional Commits; a versão do `package.json` prevalece se for maior). Sem commits novos, não há release.
 3. `build`: um runner por sistema (Linux x64, macOS arm64 e x64 no mesmo Mac, Windows x64), para depender de um só Mac livre; aplica a versão no `package.json` só no runner e roda `electron-forge make`.
-4. `release` (só na `main`): junta os instaladores (incluindo o `.zip` do macOS e `RELEASES` + `.nupkg` do Windows, usados pela atualização) e cria a release `vX.Y.Z` com notas geradas pelo GitHub. Execuções na `main` são enfileiradas, para que duas releases não calculem a mesma versão.
+4. `release` (só na `main`): junta os instaladores (incluindo o `.zip` do macOS e `RELEASES` + `.nupkg` do Windows, usados pela atualização, e o `lupa-pr.ico` usado pelo instalador do Windows) e cria a release `vX.Y.Z` com notas geradas pelo GitHub. Cada runner confere quantos arquivos gerou (1 no Linux, 4 no macOS, 4 no Windows) antes de enviar. Execuções na `main` são enfileiradas, para que duas releases não calculem a mesma versão.
 
