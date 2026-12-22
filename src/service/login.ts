@@ -1,6 +1,5 @@
-import { spawn } from 'node:child_process';
 import { isOutdatedGh, MISSING_GH, OUTDATED_GH } from './github.ts';
-import { toolPath } from './process.ts';
+import { signalTree, startProcess, toolPath } from './process.ts';
 
 export const DEVICE_URL = 'https://github.com/login/device';
 
@@ -12,13 +11,12 @@ export type LoginFlow = { code: string; url: string; done: Promise<boolean>; can
 
 export function startGithubLogin(timeoutMs = 15 * 60_000): Promise<LoginFlow> {
   return new Promise((resolve, reject) => {
-    const child = spawn('gh', ['auth', 'login', '--hostname', 'github.com', '--git-protocol', 'https', '--web'], {
+    const child = startProcess('gh', ['auth', 'login', '--hostname', 'github.com', '--git-protocol', 'https', '--web'], {
       env: { ...process.env, PATH: toolPath(), GH_BROWSER: 'true', BROWSER: 'true', GH_PROMPT_DISABLED: '1', NO_COLOR: '1' },
-      stdio: ['pipe', 'pipe', 'pipe'],
     });
     let output = '';
     let announced = false;
-    const timer = setTimeout(() => child.kill('SIGTERM'), timeoutMs);
+    const timer = setTimeout(() => signalTree(child, 'SIGTERM'), timeoutMs);
     const done = new Promise<boolean>((finish) => {
       child.on('close', (code) => {
         clearTimeout(timer);
@@ -31,7 +29,7 @@ export function startGithubLogin(timeoutMs = 15 * 60_000): Promise<LoginFlow> {
       const code = parseDeviceCode(output);
       if (code && !announced) {
         announced = true;
-        resolve({ code, url: DEVICE_URL, done, cancel: () => child.kill('SIGTERM') });
+        resolve({ code, url: DEVICE_URL, done, cancel: () => signalTree(child, 'SIGTERM') });
       }
     };
     child.stdout.on('data', read);

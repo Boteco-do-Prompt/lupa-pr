@@ -121,7 +121,9 @@ A coluna **Espera** diz por que cada PR ainda não rodou. A fila sobrevive a rei
 
 ## A bandeja
 
-Fechar a janela não fecha o app: ele continua na bandeja. Para encerrar, use **Sair**, no menu do ícone. O rosto da lupa mostra o estado:
+Fechar a janela não fecha o app: ele continua na bandeja. Para encerrar de vez, use **Encerrar aplicativo**, no fim do menu lateral, ou **Encerrar**, no menu do ícone. Isso finaliza também os agentes que estiverem rodando; uma revisão interrompida volta para a fila na próxima abertura.
+
+O rosto da lupa mostra o estado:
 
 | Ícone | Estado |
 | --- | --- |

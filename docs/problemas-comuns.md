@@ -52,7 +52,7 @@ A mensagem em vermelho, logo abaixo, diz o motivo. Se ela falar de conexão ou d
 
 1. [Instale o `gh`](instalacao.md#1-github-cli).
 2. Volte a **Conta GitHub** e clique em **Verificar de novo**.
-3. Se continuar igual, saia do app pela bandeja e abra de novo.
+3. Se continuar igual, clique em **Encerrar aplicativo**, no fim do menu lateral, e abra de novo.
 
 ### O gh é antigo demais
 
@@ -223,6 +223,8 @@ Baixe sempre da [página oficial de versões](https://github.com/Boteco-do-Promp
 Ele continua na bandeja, perto do relógio. No Windows, o ícone pode estar atrás da setinha. Abrir o Lupa PR de novo pelo menu traz a janela de volta.
 
 No Linux, alguns ambientes não têm bandeja, como o GNOME sem a extensão AppIndicator. Neles, fechar a janela **encerra o app**, e nada é revisado. Instale a extensão ou deixe a janela minimizada.
+
+A lista **Aplicativos em segundo plano**, nas configurações rápidas do GNOME, mostra só apps Flatpak. O Lupa PR não aparece nela: procure o ícone na bandeja.
 
 ### A atualização não instala
 

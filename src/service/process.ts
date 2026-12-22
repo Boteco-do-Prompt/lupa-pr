@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { accessSync, constants, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, extname, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 export type RunOptions = {
   input?: string;
@@ -35,10 +36,44 @@ export class CommandError extends Error {
 }
 
 const MAX_OUTPUT_BYTES = 32 * 1024 * 1024;
-const running = new Set<ReturnType<typeof spawn>>();
+const KILL_GRACE_MS = 2_000;
+type Child = ReturnType<typeof spawn>;
+const running = new Set<Child>();
+let refusing = false;
 
-export function killRunningCommands() {
-  for (const child of running) child.kill('SIGTERM');
+export function refuseNewProcesses() {
+  refusing = true;
+}
+
+export function startProcess(command: string, args: string[], options: { cwd?: string; env: NodeJS.ProcessEnv }) {
+  if (refusing) throw new CancelledError();
+  const child = spawn(command, args, { ...options, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' });
+  running.add(child);
+  child.on('error', () => running.delete(child));
+  child.on('close', () => running.delete(child));
+  return child;
+}
+
+export function signalTree(child: Child, signal: 'SIGTERM' | 'SIGKILL') {
+  if (!child.pid) return;
+  if (process.platform === 'win32') {
+    spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => child.kill());
+    return;
+  }
+  try {
+    process.kill(-child.pid, signal);
+  } catch {
+    return;
+  }
+}
+
+export async function stopRunningCommands(graceMs = KILL_GRACE_MS) {
+  const children = [...running];
+  if (!children.length) return;
+  const closed = Promise.all(children.map((child) => new Promise<void>((done) => child.once('close', () => done()))));
+  for (const child of children) signalTree(child, 'SIGTERM');
+  await Promise.race([closed, delay(graceMs)]);
+  for (const child of children) if (process.platform !== 'win32' || running.has(child)) signalTree(child, 'SIGKILL');
 }
 
 type Platform = NodeJS.Platform;
@@ -319,31 +354,25 @@ export const runCommand: Runner = (command, args, options = {}) =>
         return;
       }
     }
-    const child = spawn(target.command, target.args, {
-      cwd: options.cwd ?? tmpdir(),
-      env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-    running.add(child);
+    const child = startProcess(target.command, target.args, { cwd: options.cwd ?? tmpdir(), env });
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
     let size = 0;
     let failure: string | undefined;
     const timer = setTimeout(() => {
       failure = 'TIMEOUT';
-      child.kill('SIGTERM');
+      signalTree(child, 'SIGTERM');
     }, options.timeoutMs ?? 60_000);
     const abort = () => {
       failure = 'ABORTED';
-      child.kill('SIGTERM');
+      signalTree(child, 'SIGTERM');
     };
     options.signal?.addEventListener('abort', abort, { once: true });
     child.stdout.on('data', (chunk: Buffer) => {
       size += chunk.length;
       if (size > MAX_OUTPUT_BYTES) {
         failure = 'OUTPUT_LIMIT';
-        child.kill('SIGTERM');
+        signalTree(child, 'SIGTERM');
       } else stdout.push(chunk);
     });
     child.stderr.on('data', (chunk: Buffer) => {
@@ -351,14 +380,12 @@ export const runCommand: Runner = (command, args, options = {}) =>
     });
     child.stdin.on('error', () => undefined);
     child.on('error', (error: NodeJS.ErrnoException) => {
-      running.delete(child);
       clearTimeout(timer);
       options.signal?.removeEventListener('abort', abort);
       const code = error.code === 'ENOENT' ? 'MISSING_TOOL' : error.code === 'EACCES' ? 'NOT_EXECUTABLE' : 'SPAWN_FAILED';
       reject(new CommandError(code, command));
     });
     child.on('close', (code) => {
-      running.delete(child);
       clearTimeout(timer);
       options.signal?.removeEventListener('abort', abort);
       const detail = Buffer.concat(stderr).toString('utf8').trim();

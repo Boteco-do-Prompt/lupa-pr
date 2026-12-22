@@ -99,6 +99,72 @@ test('cenário 3: prioridade alta passa na frente e mudar prioridade não interr
   }
 });
 
+test('encerrar o app no meio de uma revisão devolve a PR para a fila; cancelar antes de encerrar não', async () => {
+  const t = two();
+  const startReview = async () => {
+    t.behavior.gate = new Promise(() => undefined);
+    const started = new Promise<void>((resolve) => (t.behavior.started = resolve));
+    t.service.start();
+    await started;
+  };
+  try {
+    await t.cycle();
+    assert.equal(t.rounds(KEY)[0]!.status, 'pending', 'já existe uma revisão concluída antes da interrompida');
+    t.store.saveSettings({ paused: true });
+    await t.service.pullAction([KEY], 'full-review');
+    await startReview();
+    await t.service.stop();
+    assert.equal(t.lastRound().status, 'cancelled');
+    assert.equal(t.lastRound().error, 'Interrompida ao fechar o aplicativo.');
+    const entry = t.store.queueEntry(KEY);
+    assert.deepEqual([entry?.manual, entry?.full, entry?.startedAt], [true, true, null], 'o pedido manual continua na fila, como foi feito');
+    t.restart();
+    await startReview();
+    t.service.cancel(KEY);
+    await t.service.stop();
+    assert.equal(t.store.queueEntry(KEY), null, 'o cancelamento do usuário continua valendo');
+    assert.equal(t.lastRound().error, 'Cancelada por você.');
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('encerrar durante a busca ou antes de a revisão começar não registra falha nem perde o pedido manual', async () => {
+  const t = two();
+  let quit = () => undefined as void;
+  const startUntilQuit = async () => {
+    const asked = new Promise<void>((resolve) => (quit = resolve));
+    t.service.start();
+    await asked;
+    await t.service.stop();
+  };
+  const stopping = () => {
+    void t.service.stop();
+    quit();
+  };
+  const failures = () => t.store.listLogs({ page: 1, pageSize: 100 }).rows.filter((l) => l.level !== 'info').map((l) => l.message);
+  try {
+    t.hub.failSearch = () => (stopping(), true);
+    await startUntilQuit();
+    assert.equal(t.hub.queries.length, 1, 'para na busca interrompida');
+    assert.deepEqual(failures(), []);
+    t.hub.failSearch = () => false;
+    t.store.saveSettings({ paused: true });
+    await t.sync();
+    await t.service.pullAction([KEY], 'full-review');
+    for (const failure of [null, 'gh: interrompido']) {
+      t.hub.failApi = (path) => (path.endsWith('/pulls/7') ? (stopping(), failure) : null);
+      await startUntilQuit();
+      assert.equal(t.calls.length, 0, 'nenhum agente é chamado depois do pedido de saída');
+      const entry = t.store.queueEntry(KEY);
+      assert.deepEqual([entry?.manual, entry?.full, entry?.startedAt, entry?.notBefore], [true, true, null, null]);
+    }
+    assert.deepEqual(failures(), []);
+  } finally {
+    t.cleanup();
+  }
+});
+
 test('cenários 4 e 6: sem alteração efetiva (rebase, commit vazio, merge da base) não revisa de novo', async () => {
   const t = setup();
   try {

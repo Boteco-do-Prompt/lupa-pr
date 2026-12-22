@@ -29,8 +29,8 @@ flowchart LR
   - `diff.ts`: separação por arquivo, arquivos ignorados, linhas comentáveis, assinatura do diff por arquivo, comparação entre assinaturas e recorte do diff para a revisão incremental;
   - `prompt.ts`: montagem do prompt (base, blocos por foco, bloco da revisão incremental e moldura fixa) e do prompt de confirmação. Os textos originais ficam em `prompts/review.md`, `prompts/confirm.md` e `prompts/focus/<slug>.md`;
   - `store.ts`: SQLite, migrações, fila, situação de cada PR, listas paginadas com contagem por filtro, sugestões, uso do disco e limpezas;
-  - `process.ts`: execução de comandos com timeout e cancelamento, PATH do shell de login, pastas conhecidas de instalação e localização de executáveis.
-- `src/main/` — Electron: janela, IPC (só aceita a própria página), bandeja, notificações, autostart (`~/.config/autostart/lupa-pr.desktop`) e a limpeza do cache e do armazenamento da janela.
+  - `process.ts`: execução de comandos com timeout e cancelamento, encerramento da árvore de processos, PATH do shell de login, pastas conhecidas de instalação e localização de executáveis.
+- `src/main/` — Electron: janela, IPC (só aceita a própria página), bandeja (`tray.ts`, sem dependência do Electron para ser testável), notificações, autostart (`~/.config/autostart/lupa-pr.desktop`) e a limpeza do cache e do armazenamento da janela.
 - `src/ui/` — interface React + Tailwind:
   - `App.tsx` traz o menu lateral com três grupos e o roteamento por hash;
   - `DataTable.tsx` é a tabela paginada usada em todas as listas, com busca, filtros com contagem e seleção para ações em lote;
@@ -130,7 +130,7 @@ Cada apontamento guarda o `focus` que o agente indicou.
 
 A migração 6 troca, nas rodadas, o identificador do agente pelo nome dele (o nome fica gravado, para o histórico continuar legível depois de excluir ou renomear um agente) e copia a descrição de cada foco original para o prompt dele.
 
-Uma rodada que estava `running` quando o app fechou vira `cancelled` ("Interrompida ao fechar o aplicativo") na próxima abertura, e o item da fila volta a esperar. Cancelamentos não contam como falha.
+Uma rodada que estava `running` quando o app fechou vira `cancelled` ("Interrompida ao fechar o aplicativo") na próxima abertura, e o item da fila volta a esperar. Ao encerrar pelo app, isso já acontece na saída, e um pedido manual continua manual (e completo, se foi pedido assim). Cancelamentos não contam como falha.
 
 ## Ciclo de revisão
 
@@ -303,7 +303,27 @@ Limpar o cache não pede confirmação, porque nada se perde. As outras pedem, c
 
 ## Bandeja e janela
 
-Fechar a janela só a esconde quando existe um host de bandeja (StatusNotifier). Sem bandeja, fechar encerra o app. Com **Iniciar com o sistema** ligado, o app abre escondido na bandeja ao entrar na sessão.
+Fechar a janela só a esconde quando existe um host de bandeja (StatusNotifier). Sem bandeja, fechar encerra o app. A consulta é feita na hora de fechar, não só na abertura, porque o host pode subir ou cair com o app aberto. Com **Iniciar com o sistema** ligado, o app abre escondido na bandeja ao entrar na sessão; se nenhum host aparecer em 15 s, a janela é mostrada.
+
+`AppTray` (`src/main/tray.ts`) cuida do ícone:
+
+- **Só troca o que mudou, com 1 s de intervalo entre trocas de ícone.** No Linux, o Chromium grava cada ícone num arquivo temporário novo e apaga o anterior. A extensão AppIndicator do GNOME descarta um aviso de ícone novo que chega enquanto ainda processa o anterior e fica com o nome do arquivo apagado. Quando o painel redesenha, o ícone some ou vira um genérico (`Impossible to lookup icon for 'status_icon_N'` no journal). Antes, cada evento `changed` do serviço regravava o ícone, mesmo sem mudar de estado.
+- **Espera o host.** Se o app abre antes do painel, o Electron cai para o ícone legado (XEmbed), que não existe no Wayland, e não volta a tentar. O app consulta o host a cada segundo, por até 15 s, e recria o ícone quando ele aparece, inclusive depois, ao fechar a janela.
+- **Consulta o host** com `gdbus` ou, se ele não estiver instalado, com `busctl`.
+
+A lista "Aplicativos em segundo plano" das configurações rápidas do GNOME não é a bandeja: ela vem do `org.freedesktop.background.Monitor`, do xdg-desktop-portal, que só enxerga apps Flatpak. Um `.deb` não aparece nela.
+
+## Encerramento
+
+**Encerrar aplicativo** (no menu lateral, com confirmação), **Encerrar** (na bandeja) e o pedido de saída do sistema passam pelo mesmo caminho, no `will-quit`: o ícone sai da bandeja, a revisão em andamento é cancelada, os comandos em execução são encerrados e o processo termina. Cuidados dessa ordem:
+
+- **O banco só fecha no evento `quit`**, o último do app. O que ainda estava em andamento (ciclo, detecção de agentes, login) pode gravar até o fim; fechar antes causava `database is not open`.
+- **A saída final é pedida com `setImmediate`.** Sem nada em execução, a parada termina ainda dentro do `will-quit`, e o Electron ignora um `app.quit()` feito dali: o processo ficava vivo, sem janela nem ícone.
+- **Depois do pedido de saída nada novo começa:** `refuseNewProcesses` recusa comandos, a fila não inicia outra revisão, os temporizadores da atualização param e uma busca interrompida não vira falha no registro.
+
+No Linux e no macOS, cada comando roda num grupo de processos próprio, e o sinal vai para o grupo: `SIGTERM` e, depois de até 2 s, `SIGKILL`. No Windows, `taskkill /T /F` encerra a árvore. Sem isso, só o processo direto recebia o sinal, e o que o CLI do agente tivesse aberto continuava rodando depois de o app sair. Cancelar uma revisão e estourar o tempo limite também encerram a árvore, sem a etapa do `SIGKILL`.
+
+Continuam vivos de propósito: a troca do `.app` no macOS, que só acontece depois que o app sai; o `apt-get` de uma atualização já autorizada, que roda como root e não pode ser interrompido no meio; e o servidor do Ollama, que é do usuário.
 
 ## Erros e registros
 
@@ -360,7 +380,7 @@ Ao mudar um texto ou uma tela, confira se os guias ainda batem: eles citam os bo
 - **GitHub CLI:** precisa da versão 2.45 ou mais nova, a do Ubuntu 24.04. As leituras paginadas usam `gh api --paginate --jq '.[]'`, que devolve um item em JSON por linha, em vez de `--slurp`, que só existe a partir da 2.48. O login usa `--git-protocol https` e não passa `--skip-ssh-key`, que a 2.45 não tem e só vale para o protocolo SSH. Uma opção que o `gh` não conhece vira `OUTDATED_GH`, que interrompe o ciclo e aparece no Painel (ou na Conta GitHub, no login), em vez de ficar só no registro. Conferido com os binários 2.4.0, 2.23.0, 2.45.0, 2.46.0 e 2.96.0 contra um servidor local: a leitura paginada funciona em todos; a 2.4.0 não faz o login pelo app, e a 2.23.0 não tem o `--user` usado em "Sair do gh".
 - **Comandos externos:** o PATH ganha o PATH do shell de login (ou do registro, no Windows) e as pastas comuns de ferramentas de cada sistema (ver Agentes › Detecção), porque apps abertos pelo menu não herdam o PATH do terminal. No Windows, nada roda por shell: um `.exe` é chamado direto, e um atalho `.cmd` do npm é lido para achar o script, que roda com `node`. Outros `.cmd` são recusados.
 - **Início com o sistema:** no Linux, arquivo `.desktop` em `~/.config/autostart`; no macOS e no Windows, o item de login nativo (`app.setLoginItemSettings`).
-- **Bandeja:** no Linux o app só esconde a janela ao fechar se houver um host de bandeja; no macOS e no Windows a bandeja sempre existe. Os ícones são gerados em 64 px e reduzidos para 32 (Linux), 18 (macOS) e 16 (Windows).
+- **Bandeja:** no Linux o app só esconde a janela ao fechar se houver um host de bandeja; no macOS e no Windows a bandeja sempre existe. Os ícones são gerados em 64 px e reduzidos para 32 (Linux), 18 com uma versão de 36 para telas Retina (macOS) e 16 vezes a escala do monitor principal (Windows, redesenhado quando a escala muda). No macOS, clicar no ícone do Dock traz de volta a janela escondida.
 - **Instaladores:** `.deb` (Linux x64), `.dmg` com assinatura ad-hoc (macOS arm64 e x64, a partir do macOS 13, mínimo do Electron) e Squirrel `Setup.exe` (Windows x64, que cria os atalhos via `electron-squirrel-startup`). `tools/icons.mjs` gera `logo.png`, `logo.ico` e `logo.icns` a partir de `assets/logo.svg`. Os instaladores não são assinados por certificado nem notarizados.
 - **Conteúdo do pacote:** o `app.asar` leva só `dist` (sem `dist/tests`), `prompts`, `package.json` e as dependências de produção que o processo principal usa (`zod` e `electron-squirrel-startup`). React, Lucide e as outras bibliotecas da interface ficam fora (`BUNDLED_BY_VITE` em `forge.config.cjs`), porque o Vite já as embute em `dist/ui`; levá-las somava 45 MB ao app instalado.
 - **Ícone no Windows:** o Squirrel baixa, na instalação, o ícone que aparece em Aplicativos instalados a partir de uma URL pública (`iconUrl`). Sem ela, aparece o ícone do Electron. Por isso cada release publica também o `lupa-pr.ico`, gerado a partir do SVG, e o instalador aponta para `releases/latest/download/lupa-pr.ico`.

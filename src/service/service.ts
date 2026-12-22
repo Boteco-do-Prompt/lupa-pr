@@ -166,6 +166,7 @@ const REFRESH_MAX_AGE_MS = 30 * 60_000;
 const UNMATCHED_MAX_AGE_MS = 3 * 3_600_000;
 const UNMATCHED_PER_CYCLE = 10;
 const CHECKS_RETRY_MS = 60_000;
+const INTERRUPTED_BY_QUIT = 'Interrompida ao fechar o aplicativo.';
 const QUEUE_RETRY_MS = 5 * 60_000;
 const HOUR_MS = 3_600_000;
 const MAX_DIFF_CACHE = 5;
@@ -282,7 +283,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     this.stopped = true;
     clearTimeout(this.timer);
     this.flow?.cancel();
-    this.current?.controller.abort('Interrompida ao fechar o aplicativo.');
+    this.current?.controller.abort(INTERRUPTED_BY_QUIT);
     return this.busy ?? Promise.resolve();
   }
 
@@ -1537,6 +1538,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       this.failures = 0;
       this.lastFailure = null;
     } catch (error) {
+      if (this.stopped) return;
       const message = errorText(error);
       const disconnected = error instanceof GitHubError && (error.code === 'AUTH' || error.code === 'MISSING_GH');
       if (disconnected) this.account = { ...this.account, state: error.code === 'AUTH' ? 'logged-out' : 'missing-gh', login: null };
@@ -1566,7 +1568,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
         results.push({ source: query.source, hits });
         if (truncated) this.store.log('warn', `A busca “${query.label}” trouxe resultados demais; só as primeiras ${hits.length} PRs foram consideradas.`);
       } catch (error) {
-        if (fatal(error)) throw error;
+        if (this.stopped || fatal(error)) throw error;
         failed.push(query.source);
         this.store.log('warn', `A busca “${query.label}” falhou: ${errorText(error)}`);
       }
@@ -1827,7 +1829,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     try {
       pull = await this.refreshPull(ref, login);
     } catch (error) {
-      if (fatal(error)) throw error;
+      if (this.stopped || fatal(error)) throw error;
       this.store.setQueueWait(key, new Date(this.now().getTime() + QUEUE_RETRY_MS).toISOString(), `Falha ao consultar a PR: ${errorText(error)}`.slice(0, 300));
       return false;
     }
@@ -1860,6 +1862,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
         }
       }
     }
+    if (this.stopped) return false;
     this.waiting.delete(key);
     const own = pull.author.toLowerCase() === login.toLowerCase();
     const controller = new AbortController();
@@ -1875,7 +1878,9 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       });
     } finally {
       this.current = undefined;
-      this.store.dequeue(key, true);
+      const interrupted = controller.signal.reason === INTERRUPTED_BY_QUIT && this.store.roundFacts(key).at(-1)?.status === 'cancelled';
+      if (interrupted) this.store.markQueueStarted(key, false);
+      else this.store.dequeue(key, true);
       if (facts) await this.evaluate(key, { network: false }).catch(() => undefined);
     }
     return true;

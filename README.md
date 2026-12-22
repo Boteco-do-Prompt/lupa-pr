@@ -100,6 +100,7 @@ A assinatura "Revisão gerada automaticamente por IA (Lupa PR)" vai no fim. Dá 
 | Ver o que precisa de mim | **Pendentes de você** |
 | Revisar uma PR agora | **Painel › Revisar uma PR específica**, ou **Revisar agora** no menu da PR |
 | Parar tudo por um tempo | **Pausar**, no topo ou na bandeja |
+| Fechar o app de vez | **Encerrar aplicativo**, no fim do menu lateral |
 | Que o app esqueça uma PR | Menu da PR › **Ignorar PR** (nada muda no GitHub) |
 | Revisar só alguns repositórios | **Repositórios › Só os que eu ligar** |
 | Testar sem publicar nada | **Automação › Regras de revisão › Só simular** |

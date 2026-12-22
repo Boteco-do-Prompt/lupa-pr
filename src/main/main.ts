@@ -1,11 +1,11 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Notification, session, shell, Tray } from 'electron';
-import { execFile } from 'node:child_process';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Notification, screen, session, shell, Tray } from 'electron';
 import { accessSync, constants, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { GitHub } from '../service/github.ts';
-import { killRunningCommands, runCommand } from '../service/process.ts';
+import { refuseNewProcesses, runCommand, stopRunningCommands } from '../service/process.ts';
 import { decisionLabel } from '../service/review.ts';
 import { ReviewService } from '../service/service.ts';
 import { copyLegacyDatabase, Store } from '../service/store.ts';
@@ -35,6 +35,7 @@ import {
   type UpdateStatus,
 } from '../service/types.ts';
 import { AUTOSTART_FLAG, replaceLegacyAutostart, setAutostart } from './autostart.ts';
+import { AppTray, hasTrayHost, type TrayHandle, type TrayView } from './tray.ts';
 import { Updater } from './updater.ts';
 
 if (process.platform === 'linux' && process.env.LUPA_USE_GPU !== '1') app.disableHardwareAcceleration();
@@ -49,10 +50,22 @@ const uiDir = join(distDir, 'ui');
 const uiUrl = pathToFileURL(join(uiDir, 'index.html')).href;
 const icon = (name: string) => nativeImage.createFromPath(join(distDir, 'icons', name + '.png'));
 const TRAY_SIZE: Partial<Record<NodeJS.Platform, number>> = { darwin: 18, win32: 16, linux: 32 };
-const trayIcon = (name: string) => {
-  const size = TRAY_SIZE[process.platform];
-  return size ? icon(name).resize({ width: size, height: size, quality: 'best' }) : icon(name);
-};
+const RETINA_SCALE = 2;
+function trayIcon(name: string) {
+  const source = icon(name);
+  const base = TRAY_SIZE[process.platform];
+  if (!base) return source;
+  const resized = (scale: number) => {
+    const size = Math.round(base * scale);
+    return source.resize({ width: size, height: size, quality: 'best' });
+  };
+  if (process.platform === 'win32') return resized(screen.getPrimaryDisplay().scaleFactor);
+  const image = resized(1);
+  if (process.platform === 'darwin') image.addRepresentation({ scaleFactor: RETINA_SCALE, dataURL: resized(RETINA_SCALE).toDataURL() });
+  return image;
+}
+const TRAY_HOST_WAIT_MS = 15_000;
+const SERVICE_STOP_WAIT_MS = 1_000;
 const WINDOWS_APP_ID = 'com.squirrel.lupa_pr.lupa-pr';
 const isSquirrelEvent = process.platform === 'win32' && (createRequire(import.meta.url)('electron-squirrel-startup') as boolean);
 if (process.platform === 'win32') app.setAppUserModelId(WINDOWS_APP_ID);
@@ -68,8 +81,7 @@ const trayIcons: Record<ServiceState, string> = {
 };
 
 let win: BrowserWindow | undefined;
-let tray: Tray | undefined;
-let trayVisible = false;
+let tray: AppTray | undefined;
 let quitting = false;
 let updater: Updater | undefined;
 
@@ -96,23 +108,15 @@ function openedAtLogin() {
   return process.argv.includes(AUTOSTART_FLAG) || (process.platform === 'darwin' && app.getLoginItemSettings().wasOpenedAtLogin);
 }
 
-function hasTrayHost(): Promise<boolean> {
-  if (process.platform !== 'linux') return Promise.resolve(true);
-  return new Promise((resolve) => {
-    execFile(
-      'gdbus',
-      ['call', '--session', '--timeout', '2', '--dest', 'org.kde.StatusNotifierWatcher', '--object-path', '/StatusNotifierWatcher',
-        '--method', 'org.freedesktop.DBus.Properties.Get', 'org.kde.StatusNotifierWatcher', 'IsStatusNotifierHostRegistered'],
-      { timeout: 2500 },
-      (error, output) => resolve(!error && /\btrue\b/.test(output)),
-    );
-  });
-}
-
 function showWindow() {
   if (!win) return;
   win.show();
   win.focus();
+}
+
+async function hideOrQuit() {
+  if (await tray?.available()) win?.hide();
+  else app.quit();
 }
 
 function createWindow(hidden: boolean) {
@@ -136,10 +140,9 @@ function createWindow(hidden: boolean) {
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event) => event.preventDefault());
   win.on('close', (event) => {
-    if (!quitting && tray && trayVisible) {
-      event.preventDefault();
-      win?.hide();
-    }
+    if (quitting) return;
+    event.preventDefault();
+    void hideOrQuit();
   });
   win.on('closed', () => {
     win = undefined;
@@ -333,7 +336,7 @@ function registerIpc(service: ReviewService, paths: Paths) {
         includeRepoSettings: options?.includeRepoSettings === true,
       });
       await clearElectronData(chosen, paths);
-      if (chosen === 'factory') updateTray(service);
+      if (chosen === 'factory') tray?.update();
       return result;
     },
     openUrl: (url: string) => {
@@ -345,6 +348,7 @@ function registerIpc(service: ReviewService, paths: Paths) {
       if (!content || content.length > MAX_CLIPBOARD_CHARS) throw Error('Nada para copiar.');
       clipboard.writeText(content);
     },
+    quit: () => void setImmediate(() => app.quit()),
     reportUiError: (message: string) => service.reportUiError(text(message).slice(0, MAX_UI_ERROR_CHARS)),
   };
   ipcMain.handle('call', async (event, method: string, args: unknown[]) => {
@@ -371,14 +375,13 @@ function navigate(hash: string) {
   win?.webContents.send('navigate', hash);
 }
 
-function updateTray(service: ReviewService) {
-  if (!tray) return;
+function trayView(service: ReviewService): TrayView {
   const { status, settings } = service.state();
   const update = updater?.status();
-  tray.setImage(trayIcon(trayIcons[status.state]));
-  tray.setToolTip('Lupa PR · ' + status.message);
-  tray.setContextMenu(
-    Menu.buildFromTemplate([
+  return {
+    icon: trayIcons[status.state],
+    toolTip: 'Lupa PR · ' + status.message,
+    items: [
       { label: status.message, enabled: false },
       { type: 'separator' },
       { label: 'Abrir', click: showWindow },
@@ -387,13 +390,34 @@ function updateTray(service: ReviewService) {
       { label: settings.paused ? 'Retomar' : 'Pausar', click: () => service.updateSettings({ paused: !settings.paused }) },
       ...(update?.state === 'ready' ? [{ label: `Instalar a versão ${update.latest}`, click: () => void updater?.install() }] : []),
       { type: 'separator' },
-      { label: 'Sair', click: () => { quitting = true; app.quit(); } },
-    ]),
-  );
+      { label: 'Encerrar', click: () => app.quit() },
+    ],
+  };
+}
+
+function createTray(name: string): TrayHandle {
+  const native = new Tray(trayIcon(name));
+  native.on('click', showWindow);
+  return {
+    setIcon: (next) => native.setImage(trayIcon(next)),
+    setToolTip: (text) => native.setToolTip(text),
+    setItems: (items) => native.setContextMenu(Menu.buildFromTemplate(items)),
+    destroy: () => native.destroy(),
+  };
 }
 
 function dataDirectory() {
   return process.env.LUPA_DATA_DIR || join(app.getPath('appData'), 'lupa-pr');
+}
+
+async function stopEverything(service: ReviewService) {
+  tray?.close();
+  updater?.stop();
+  updater?.applyOnQuit();
+  refuseNewProcesses();
+  const stopped = service.stop().catch(() => undefined);
+  await stopRunningCommands();
+  await Promise.race([stopped, delay(SERVICE_STOP_WAIT_MS)]);
 }
 
 async function main() {
@@ -416,7 +440,7 @@ async function main() {
     log: (level, message) => store.log(level, message),
     onChange: () => {
       notify();
-      updateTray(service);
+      tray?.update();
     },
     onReady: (update: UpdateStatus) => {
       if (!Notification.isSupported()) return;
@@ -431,7 +455,7 @@ async function main() {
   registerIpc(service, { dataDir, dbFile: join(dataDir, 'lupa.db'), updatesDir: join(dataDir, 'updates') });
   service.on('changed', () => {
     notify();
-    updateTray(service);
+    tray?.update();
   });
   service.on('round', (round) => {
     if (!Notification.isSupported() || !shouldNotify(store.settings().notifications, round)) return;
@@ -446,32 +470,30 @@ async function main() {
   });
 
   const startHidden = openedAtLogin();
-  try {
-    tray = new Tray(trayIcon('active'));
-    tray.on('click', showWindow);
-    trayVisible = await hasTrayHost();
-  } catch {
-    tray = undefined;
-  }
-  createWindow(startHidden && trayVisible);
-  updateTray(service);
+  tray = new AppTray({ create: createTray, view: () => trayView(service), hasHost: hasTrayHost });
+  if (process.platform === 'win32') screen.on('display-metrics-changed', () => tray?.redraw());
+  createWindow(startHidden);
   service.start();
   if (!process.env.LUPA_DATA_DIR) updater.start();
+  void tray.waitForHost(TRAY_HOST_WAIT_MS).then((available) => {
+    if (startHidden && !available) showWindow();
+  });
 
+  app.on('activate', showWindow);
   app.on('before-quit', () => {
     quitting = true;
   });
-  app.on('will-quit', () => {
-    updater?.stop();
-    updater?.applyOnQuit();
-    void service.stop();
-    killRunningCommands();
-    try {
-      store.close();
-    } catch {
-      return;
-    }
+  let shutdown: Promise<void> | undefined;
+  let finished = false;
+  app.on('will-quit', (event) => {
+    if (finished) return;
+    event.preventDefault();
+    shutdown ??= stopEverything(service).finally(() => {
+      finished = true;
+      setImmediate(() => app.quit());
+    });
   });
+  app.on('quit', () => store.close());
 }
 
 if (isSquirrelEvent || !app.requestSingleInstanceLock()) app.quit();

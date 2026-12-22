@@ -84,6 +84,7 @@ export const api = {
   providerModels: (id: ProviderId, refresh = false) => call<ModelList>('providerModels', id, refresh),
   checkNow: () => call('checkNow'),
   copyText: (text: string) => call<void>('copyText', text),
+  quit: () => call<void>('quit'),
   reportUiError: (message: string) => call<void>('reportUiError', message),
   reviewUrl: (url: string) => call<string>('reviewUrl', url),
   rerun: (repo: string, number: number, full = false) => call<string>('rerun', repo, number, full),

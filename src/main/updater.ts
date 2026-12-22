@@ -41,6 +41,7 @@ export type UpdaterOptions = {
 export class Updater {
   private current: UpdateStatus;
   private staged: string[] = [];
+  private first: ReturnType<typeof setTimeout> | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private busy = false;
 
@@ -58,11 +59,12 @@ export class Updater {
   }
 
   start() {
-    setTimeout(() => void this.automatic(), FIRST_CHECK_MS);
+    this.first = setTimeout(() => void this.automatic(), FIRST_CHECK_MS);
     this.timer = setInterval(() => void this.automatic(), CHECK_EVERY_MS);
   }
 
   stop() {
+    clearTimeout(this.first);
     clearInterval(this.timer);
   }
 

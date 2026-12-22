@@ -26,7 +26,7 @@ const unsaved = () => [...drafts].flatMap(([key, entry]) => (entry.settled ? [] 
 
 export function useUnsaved() {
   const keys = useSyncExternalStore(subscribe, unsaved);
-  return (prefix: string) => keys.split(' ').some((key) => key.startsWith(prefix));
+  return (prefix: string) => keys !== '' && keys.split(' ').some((key) => key.startsWith(prefix));
 }
 
 export function useDraft<T extends object>(key: string, saved: T) {

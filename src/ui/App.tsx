@@ -44,6 +44,7 @@ import { RoundPage } from './pages/Round.tsx';
 import { RunsPage } from './pages/Runs.tsx';
 import { go, href, useRoute } from './router.ts';
 import { Logo } from './Mascot.tsx';
+import { QuitButton } from './QuitButton.tsx';
 import { ServiceBadge } from './Status.tsx';
 
 type NavItem = { id: string; label: string; icon: ComponentType<{ className?: string }>; badge?: (s: AppState) => number; inside?: string[]; draft?: string };
@@ -234,10 +235,11 @@ export function App() {
               ))}
             </nav>
             <div className="border-t border-line p-2">
-              <button type="button" onClick={toggleSidebar} className="flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-sm text-muted hover:bg-soft hover:text-fg" aria-expanded={!collapsed} aria-label={collapsed ? 'Expandir menu' : 'Recolher menu'} title={collapsed ? 'Expandir menu' : undefined}>
+              <button type="button" onClick={toggleSidebar} className="flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-sm text-muted hover:bg-soft hover:text-fg short:h-8" aria-expanded={!collapsed} aria-label={collapsed ? 'Expandir menu' : 'Recolher menu'} title={collapsed ? 'Expandir menu' : undefined}>
                 <PanelLeft className="size-4" />
                 {!collapsed && 'Recolher menu'}
               </button>
+              <QuitButton collapsed={collapsed} />
             </div>
           </aside>
           <div className="flex min-w-0 flex-1 flex-col">

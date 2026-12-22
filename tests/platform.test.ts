@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { CommandError, resolveWindowsCommand, toolPath } from '../src/service/process.ts';
+import { setTimeout as delay } from 'node:timers/promises';
+import { CommandError, isCancelled, refuseNewProcesses, resolveWindowsCommand, runCommand, stopRunningCommands, toolPath } from '../src/service/process.ts';
 
 const fakeFs = (files: Record<string, string>) => ({
   exists: (file: string) => file in files,
@@ -70,4 +71,66 @@ test('versão da release segue os Conventional Commits desde a última tag', () 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+const isAlive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return !/^\d+ \(.*\) Z/.test(existsSync(`/proc/${pid}/stat`) ? readFileSync(`/proc/${pid}/stat`, 'utf8') : '');
+  } catch {
+    return false;
+  }
+};
+
+async function until(condition: () => boolean, timeoutMs = 3_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition() && Date.now() < deadline) await delay(20);
+  return condition();
+}
+
+const posixOnly = { skip: process.platform === 'win32' && 'usa sh' };
+
+async function commandWithChild(prefix: string, signal?: AbortSignal) {
+  const dir = mkdtempSync(join(tmpdir(), 'lupa-tree-'));
+  const file = join(dir, 'pid');
+  const outcome = runCommand('/bin/sh', ['-c', `${prefix} sleep 30 & echo $! > "$0"; wait; wait`, file], { signal }).then(
+    () => 'terminou',
+    (error: unknown) => error,
+  );
+  assert.ok(await until(() => existsSync(file) && readFileSync(file, 'utf8').trim() !== ''));
+  const pid = Number(readFileSync(file, 'utf8'));
+  assert.ok(isAlive(pid));
+  rmSync(dir, { recursive: true });
+  return { pid, outcome };
+}
+
+test('encerrar o app derruba o comando e os processos que ele abriu', posixOnly, async () => {
+  const [first, second] = await Promise.all([commandWithChild(''), commandWithChild('')]);
+  await stopRunningCommands();
+  assert.ok(await until(() => !isAlive(first.pid) && !isAlive(second.pid)));
+  assert.ok((await first.outcome) instanceof CommandError);
+  await stopRunningCommands();
+});
+
+test('processo que ignora o pedido de saída é forçado depois da espera', posixOnly, async () => {
+  const { pid, outcome } = await commandWithChild(`trap '' TERM;`);
+  const started = Date.now();
+  await stopRunningCommands(200);
+  assert.ok(Date.now() - started >= 190);
+  assert.ok(await until(() => !isAlive(pid)));
+  assert.ok((await outcome) instanceof CommandError);
+});
+
+test('cancelar uma revisão também derruba os processos filhos do agente', posixOnly, async () => {
+  const controller = new AbortController();
+  const { pid, outcome } = await commandWithChild('', controller.signal);
+  controller.abort();
+  assert.ok(isCancelled(await outcome));
+  assert.ok(await until(() => !isAlive(pid)));
+});
+
+test('depois do pedido de saída nenhum processo novo é aberto', posixOnly, async () => {
+  assert.equal(await runCommand('/bin/echo', ['antes']), 'antes\n');
+  refuseNewProcesses();
+  await assert.rejects(runCommand('/bin/echo', ['depois']), (error) => isCancelled(error));
 });
