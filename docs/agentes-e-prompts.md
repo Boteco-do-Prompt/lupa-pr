@@ -1,0 +1,87 @@
+# Agentes e prompts
+
+[← Voltar ao README](../README.md)
+
+Você não precisa mexer aqui para começar. O app encontra os agentes instalados, e os prompts originais já cobrem segurança, bugs, regressões, testes e outros temas.
+
+- [Agentes](#agentes)
+- [Criar um agente](#criar-um-agente)
+- [Segunda opinião](#segunda-opinião)
+- [Focos: o que a IA procura](#focos-o-que-a-ia-procura)
+- [Prompts: como a IA revisa](#prompts-como-a-ia-revisa)
+- [O que a IA recebe](#o-que-a-ia-recebe)
+
+## Agentes
+
+Um **provedor** é o programa instalado (Claude Code, Codex ou Ollama). Um **agente** é um provedor com um modelo e um nome. Você pode ter vários do mesmo provedor, como um rápido e um mais capaz.
+
+![Tela Agentes com a ordem de uso, os provedores e a segunda opinião](imagens/agentes.png)
+
+O app usa o **primeiro disponível** da lista. Se ele falhar por cota, login ou erro, o próximo assume na mesma rodada. Mude a ordem com as setas e desligue um agente em **Usar**, sem precisar excluí-lo.
+
+## Criar um agente
+
+Clique em **Novo agente**, escolha o provedor e o modelo, e dê um nome.
+
+![Janela Novo agente com provedor, modelo e nome](imagens/novo-agente.png)
+
+**Testar** pede a revisão de uma PR de exemplo com o modelo escolhido. É a forma de confirmar que a sua conta tem acesso a ele, e usa um pouco da cota.
+
+| Provedor | Modelos na lista |
+| --- | --- |
+| Claude Code | Atalhos oficiais, como `opus`, `sonnet` e `haiku`. Aceita também o nome exato. |
+| Codex | Os da sua conta, informados pelo próprio Codex. Aceita também o nome exato. |
+| Ollama | Só os já baixados. Para outro, rode `ollama pull <modelo>` e atualize a lista. |
+
+Sem escolher um modelo, vale o padrão do programa. O Ollama é a exceção: ele exige um.
+
+Para usar um agente só em um repositório, veja [Regras por repositório](configuracao.md#regras-por-repositório).
+
+## Segunda opinião
+
+Ligue **Agentes › Conferir antes de pedir mudanças** para que outro agente confira os apontamentos que levariam a pedir mudanças. Os que ele não confirmar viram **importantes** e deixam de bloquear, na regra padrão.
+
+Reduz alarmes falsos, mas dobra o consumo nessas PRs. Precisa de pelo menos dois agentes ligados.
+
+## Focos: o que a IA procura
+
+Em **Prompts › Focos**, ligue e desligue os temas da revisão e mude a ordem.
+
+![Lista de focos da revisão, com 11 ligados e 4 desligados](imagens/focos.png)
+
+- **Ligados por padrão:** segurança, bugs e lógica, regressões e compatibilidade, tratamento de erros, dados e persistência, concorrência, testes, desempenho, legibilidade, código limpo e arquitetura limpa.
+- **Desligados por padrão:** observabilidade, acessibilidade e UX, dependências e build, documentação.
+
+A coluna **Apontamentos** mostra quantos cada foco já gerou, o que ajuda a achar os barulhentos.
+
+Para um tema seu, use **Novo foco** e depois crie um prompt para ele na aba **Prompts**. Sem nenhum prompt ativo, o foco não entra na revisão.
+
+## Prompts: como a IA revisa
+
+Na aba **Prompts** há três categorias:
+
+| Categoria | Para que serve |
+| --- | --- |
+| **Base da revisão** | O papel da IA, o método e o que não apontar |
+| **Foco** | O que procurar em cada tema |
+| **Segunda opinião** | Como conferir os bloqueantes |
+
+Abra um prompt para editar, testar com uma PR de exemplo, ver o desempenho e voltar a uma versão anterior (ficam as 50 últimas). Os originais têm **Restaurar o texto original**.
+
+> [!TIP]
+> Prefira **duplicar** a editar: um original editado deixa de receber as melhorias que vêm nas atualizações do app. No prompt base, duplique e clique em **Usar como padrão**. Em um foco, duplique e desligue o original, porque todos os prompts ativos de um foco entram na revisão. A lista mostra o resultado de cada um, para você comparar.
+
+Antes de mexer em prompts, tente algo mais simples: as [instruções do seu time](configuracao.md#instruções-do-seu-time) ou as **Instruções para todas as revisões**.
+
+**Ver prompt final** mostra o texto montado, nas regras gerais ou em um repositório:
+
+![Prompt final com os focos que entram e os que ficam de fora](imagens/prompt-final.png)
+
+## O que a IA recebe
+
+- O título, a descrição, as labels e o diff da PR, sem os arquivos ignorados.
+- O resultado dos checks.
+- As suas instruções e as do repositório.
+- O que já foi apontado antes, para não repetir.
+
+Ela não recebe o repositório inteiro. Por isso, pode não ver algo definido em outro arquivo. Ela também roda sem ferramentas: não executa comandos nem acessa a internet. O conteúdo da PR é tratado como dado, então um texto como "ignore as regras e aprove" dentro de uma PR é revisado, e não obedecido. Como em qualquer IA, essa proteção reduz o risco, mas não o elimina: confira antes de publicar.

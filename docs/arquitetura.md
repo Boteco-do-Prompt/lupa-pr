@@ -42,6 +42,7 @@ flowchart LR
   - `pullActions.tsx` concentra as ações por PR (menu da linha e lote), com confirmação nas destrutivas, usadas em Pull requests, PR e Fila;
   - `pages/` tem uma tela por contexto.
 - `tests/` — testes `node:test` offline, com `gh` e agentes falsos. `tests/hub.ts` simula o GitHub (PRs, commits, diffs, revisões e buscas) e o relógio, para os cenários de ponta a ponta em `tests/lifecycle.test.ts`; as regras puras ficam em `tests/rules.test.ts`, os agentes, provedores e modelos em `tests/agents.test.ts` e as listas, filtros e sugestões em `tests/listing.test.ts`.
+- `docs/` — este documento e os guias de quem usa o app: `instalacao.md`, `uso-diario.md`, `configuracao.md`, `agentes-e-prompts.md` e `problemas-comuns.md`. O `README.md` traz só o fluxo principal e aponta para eles. As imagens ficam em `docs/imagens/` (ver Imagens dos guias).
 - `assets/` — o mascote (uma lupa com rosto) em SVG: `logo.svg` e uma expressão por estado do serviço em `tray/` (feliz, examinando, dormindo, sonolenta, tonta e triste). `tools/icons.mjs` gera os PNG da bandeja e do pacote; a interface usa os mesmos SVG no indicador de estado e nas tabelas vazias.
 
 ## Telas
@@ -347,6 +348,12 @@ Os textos seguem práticas de ferramentas abertas de revisão: o plugin `code-re
 Com os focos padrão ligados, o prompt tem cerca de 25 mil caracteres antes do diff, e 30 mil com todos os focos. "Ver prompt final", na página Prompts, mostra o tamanho exato.
 
 Para avaliar uma mudança nos textos, rode o prompt antigo e o novo no mesmo agente, com PRs de exemplo: uma com problemas plantados e uma tentativa de manipulação na descrição, uma PR limpa (com um import fora do trecho mostrado) e uma revisão incremental com apontamentos anteriores corrigidos, não corrigidos e corrigidos em parte. Compare o que foi achado, as linhas, os falsos positivos, os títulos repetidos e a coerência do resumo com a decisão.
+
+## Imagens dos guias
+
+As capturas e os GIFs de `docs/imagens/` são do app real, aberto com dados fictícios: `gh`, `claude` e `codex` falsos no início do PATH, `HOME` e `LUPA_DATA_DIR` próprios e sem acesso à rede (`bwrap --unshare-net`). Nenhuma PR, conta ou agente de verdade aparece nelas, e nada foi publicado. As capturas saem pelo protocolo de depuração do Chromium (`--remote-debugging-port`), com 1240 px de largura e escala 2; os GIFs têm 1080 px, e o cursor e a legenda são desenhados depois.
+
+Ao mudar um texto ou uma tela, confira se os guias ainda batem: eles citam os botões pelo nome exato.
 
 ## Plataformas
 

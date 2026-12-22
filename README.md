@@ -1,71 +1,134 @@
-# Lupa PR
-
 <img src="assets/logo.svg" alt="Mascote do Lupa PR: uma lupa curiosa" width="96" />
 
-Aplicativo para Linux, macOS e Windows que revisa automaticamente as pull requests em que você foi pedido como revisor (ou outras que você escolher). Ele fica na bandeja, procura PRs novas a cada poucos minutos e as analisa com os agentes de IA que você já usa na máquina (Claude Code, Codex ou Ollama). Você confere o resultado, e ele comenta por linha e aprova a PR ou pede mudanças.
+# Lupa PR
 
-Não há servidor, chave de API nem serviço do sistema. O app usa o que já está na sua máquina:
+O Lupa PR revisa por você as pull requests em que pediram a sua revisão. Ele fica na bandeja do computador, encontra as PRs, analisa o código com a IA que você já usa (Claude Code, Codex ou Ollama) e deixa a revisão pronta. **Você confere e publica com um clique.**
 
-- **GitHub CLI (`gh`)** autenticado (o próprio app faz o login pelo navegador, em Conta GitHub), para ler as PRs e publicar a revisão na sua conta;
-- **um agente de IA** autenticado: `claude` (Claude Code), `codex` (Codex CLI) ou um modelo rodando no Ollama.
+Funciona em Linux, macOS e Windows. Não precisa de servidor nem de chave de API.
 
-## Instalar
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/imagens/painel-escuro.png" />
+  <img src="docs/imagens/painel.png" alt="Painel do Lupa PR: uma PR em revisão, três revisões pendentes, a fila e a atividade recente" />
+</picture>
 
-Baixe o instalador do seu sistema na [última release](https://github.com/Boteco-do-Prompt/lupa-pr/releases/latest).
+## Veja funcionando
 
-- **Linux (Debian, Ubuntu e derivados, 64 bits):** `lupa-pr_<versão>_amd64.deb`
+![Fluxo completo: o app revisa a PR, você abre a revisão pendente, remove um apontamento, publica e ela vai para o GitHub](docs/imagens/fluxo-principal.gif)
 
-  ```bash
-  sudo apt install ./lupa-pr_<versão>_amd64.deb
-  ```
+1. Alguém pede a sua revisão no GitHub.
+2. O app encontra a PR em até 2 minutos e a analisa.
+3. A revisão aparece em **Pendentes de você**, com uma decisão sugerida (aprovar, pedir mudanças ou comentar), um resumo e comentários por linha.
+4. Você ajusta o que quiser e clica em **Publicar**.
 
-- **macOS 13 ou mais novo:** `Lupa-PR-<versão>-macos-arm64.dmg` (Apple Silicon) ou `-macos-x64.dmg` (Intel). Arraste o app para Aplicativos. O app ainda não é assinado pela Apple, então na primeira vez libere-o com:
+**Nada vai para o GitHub sem o seu clique**, a menos que você ligue a publicação direta.
 
-  ```bash
-  xattr -dr com.apple.quarantine "/Applications/Lupa PR.app"
-  ```
+## Comece em 4 passos
 
-- **Windows 10 ou 11 (64 bits):** `Lupa-PR-<versão>-windows-x64-Setup.exe`. O instalador não é assinado, então o SmartScreen pode avisar: clique em **Mais informações** e **Executar assim mesmo**.
+### 1. Instale o que o app usa
 
-Depois, abra **Lupa PR** pelo menu de aplicativos.
+Você precisa de dois programas:
 
-## Atualizações
+**O GitHub CLI (`gh`)**, versão 2.45 ou mais nova, para ler as PRs e publicar na sua conta.
 
-Depois de instalado, o app se atualiza sozinho: ele procura uma versão nova ao abrir e a cada 6 horas e a baixa em segundo plano. Quando ela fica pronta, aparece o botão **Atualizar para X.Y.Z** no topo.
+| Sistema | Como instalar |
+| --- | --- |
+| macOS | `brew install gh` |
+| Windows | `winget install --id GitHub.cli --source winget` |
+| Linux | `sudo apt install gh` no Ubuntu 24.04, no Debian 13 e nos mais novos. Em um sistema mais antigo, veja [gh no Linux](docs/instalacao.md#gh-no-linux). |
 
-- **Windows:** a versão nova é usada na próxima vez que o app abrir.
-- **macOS:** a versão nova é instalada quando o app fecha.
-- **Linux (.deb):** clique em **Atualizar** e confirme com sua senha, porque pacotes do sistema exigem permissão de administrador.
+**Um agente de IA**, à sua escolha. Um só já basta.
 
-Dá para desligar em **Preferências › Atualizações**.
+| Agente | O que precisa | Como preparar |
+| --- | --- | --- |
+| [Claude Code](https://code.claude.com/docs/en/setup) | Conta paga do Claude ou do Claude Console | Instale, abra o terminal, rode `claude` e faça login |
+| [Codex](https://developers.openai.com/codex/cli) | Conta do ChatGPT com acesso ao Codex | Instale e rode `codex login` |
+| [Ollama](https://ollama.com/download) | Um computador que rode modelos locais | Instale e rode `ollama pull qwen2.5-coder:7b` |
 
-## Como funciona
+### 2. Instale o Lupa PR
 
-1. A cada 2 minutos (configurável) o app busca as PRs abertas pelos **critérios de descoberta** que você escolher: pedidos de revisão para você ou para suas equipes, menções, PRs atribuídas a você, criadas por você ou em que você já revisou ou comentou. Dá para filtrar por organização, repositório, label, autor, rascunho e atividade recente, escolhendo de listas que vêm do seu GitHub, e testar os critérios antes de salvar.
-2. Você decide quais repositórios revisar: **todos** ou **só os selecionados**, ligando um por um ou a organização inteira. Cada repositório pode ter regras próprias.
-3. Cada PR mostra a situação, o motivo (por exemplo, "commits novos, mas o código não mudou") e a próxima ação. Você pode ignorar uma PR, desligar a revisão automática dela, mudar a prioridade, pedir uma revisão agora ou cancelar, uma a uma ou em lote. Nada disso mexe no GitHub.
-4. O app reconhece as suas revisões no GitHub, inclusive as feitas à mão, e só revisa de novo quando o código muda de verdade: rebase, merge da base, commit vazio ou revert não disparam revisão. Com commits novos, a revisão é **incremental**: foca no que mudou desde a última revisão concluída.
-5. Ele lê o diff com `gh pr diff`, ignora lockfiles e arquivos gerados e lê `AGENTS.md`, `CLAUDE.md` e `.lupa.md` da branch alvo.
-6. Você monta a lista de agentes, cada um com um nome, um provedor e um modelo escolhido entre os que ele oferece. O primeiro disponível recebe só texto, sem nenhuma ferramenta, e responde em JSON. Se ele estiver sem cota ou sem login, entra em pausa e o próximo assume na mesma rodada. O app encontra os agentes mesmo quando aberto pelo menu (lê o PATH do seu shell e as pastas de nvm, asdf, mise, Volta, Homebrew e outras), e a tela Agentes mostra o que falta para usar cada provedor.
-7. O prompt junta o prompt base com um bloco para cada **foco** ligado (segurança, bugs, regressões, testes, desempenho, legibilidade, código limpo, arquitetura limpa e outros que você criar). Cada apontamento volta marcado com o foco dele.
-8. O app lê os **checks da PR** (GitHub Actions e outros CIs). Ele espera os que estão rodando até um prazo, mostra o resultado ao agente e no texto da revisão e, por padrão, não aprova uma PR com check falhando.
-9. O app filtra o ruído e decide entre **pedir mudanças**, **aprovar** ou **só comentar**, respeitando o modo de decisão (por exemplo, "nunca aprovar").
-10. Ele nunca repete um comentário já publicado. Depois que você aprova, o acompanhamento para; a PR só volta se um critério a encontrar de novo (por exemplo, um novo pedido de revisão).
+Baixe o arquivo do seu sistema na [última versão](https://github.com/Boteco-do-Prompt/lupa-pr/releases/latest):
 
-**Nada é publicado sem você.** O padrão é **Esperar minha aprovação**: cada rodada vai para **Pendentes de você**, onde você pode editar o resumo, a decisão e os apontamentos, e então publicar ou descartar. Em **Automação › Regras de revisão** dá para trocar por **Só simular** ou por **Publicar direto**.
+| Sistema | Arquivo | Como abrir |
+| --- | --- | --- |
+| Windows 10 ou 11 | `...-windows-x64-Setup.exe` | Execute. Se o SmartScreen avisar, clique em **Mais informações** e **Executar assim mesmo**. |
+| macOS 13 ou mais novo | `...-macos-arm64.dmg` (Apple Silicon) ou `...-macos-x64.dmg` (Intel) | Arraste para Aplicativos e rode o comando abaixo. |
+| Ubuntu, Debian e derivados | `lupa-pr_..._amd64.deb` | `sudo apt install ./lupa-pr_*_amd64.deb`, na pasta do download. |
 
-## Telas
+No macOS, libere o app na primeira vez, porque ele ainda não é assinado pela Apple:
 
-- **Revisão:** Painel (o que está acontecendo e o que precisa de você), Pull requests (uma lista com filtros por situação, repositório, autor e outros, e ações por linha e em lote; cada PR abre com a situação, a próxima ação, o resultado e o histórico), Pendentes de você, Fila (ordem de execução, revisão em andamento, cancelar e esvaziar) e Execuções (todas as rodadas, com etapas, duração e revisar de novo).
-- **Configuração:**
-  - **Automação:** quais PRs entram (Descoberta de PRs), como são revisadas (Regras de revisão) e quando (Agenda e limites);
-  - **Repositórios:** onde o app revisa sozinho e as regras próprias de cada um;
-  - **Agentes:** a tabela de agentes (ordem, provedor, modelo, situação, ligar e desligar), os provedores desta máquina, com teste, diagnóstico, caminho manual e como instalar, e a segunda opinião;
-  - **Prompts:** na aba Focos, escolha quais focos são usados na revisão, crie e ordene focos; com "Ver prompt final", veja o prompt montado; na aba Prompts, ative ou desative prompts de cada foco, edite o prompt base, crie variações por repositório, teste com uma PR de exemplo, volte a versões anteriores e compare os resultados;
-  - **Conta GitHub:** conectar, desconectar, permissões do token e cota da API.
-- **Sistema:** Dados locais (quanto o app ocupa, o que guarda e a limpeza de cada tipo de dado, com o que não dá para desfazer em separado), Registro de atividade e Preferências (tema, notificações, início com o sistema e atualizações).
+```bash
+xattr -dr com.apple.quarantine "/Applications/Lupa PR.app"
+```
 
-Todas as listas são tabelas paginadas, com busca, filtros e ordenação.
+### 3. Conecte o GitHub
+
+Abra o Lupa PR e clique em **Conectar**, no Painel. Ele abre a **Conta GitHub**: clique em **Conectar** de novo e o app mostra um código: copie, abra o GitHub pelo botão, cole e autorize. Se você já usa o `gh` no terminal, a conta aparece conectada e não há nada a fazer.
+
+![Conectar o GitHub: Conectar no Painel, Conectar na Conta GitHub, copiar o código, autorizar no navegador](docs/imagens/conectar-github.gif)
+
+> [!TIP]
+> Depois de conectar, o app já começa a revisar as PRs que esperam por você, e isso usa a cota do seu agente. Para configurar antes, clique em **Pausar**, no topo, e em **Retomar** quando terminar.
+
+### 4. Confira se o agente está pronto
+
+Abra **Agentes**. O app encontra sozinho os programas instalados. Se pelo menos um estiver **Disponível**, está tudo certo.
+
+![Tela Agentes com Claude Code e Codex disponíveis e o Ollama não encontrado](docs/imagens/agentes.png)
+
+Agora é só esperar: a primeira revisão aparece em **Pendentes de você**. Para ver um resultado na hora, cole o link de qualquer PR no Painel:
+
+![Colar o link de uma PR no Painel e receber a revisão](docs/imagens/revisar-por-link.gif)
+
+## O que chega ao GitHub
+
+A revisão sai na sua conta, como uma revisão normal: o resumo no corpo e cada apontamento como comentário na linha do código. Um comentário fica assim:
+
+> **🔴 Bloqueante · Bugs e lógica · O total fica negativo quando o cupom vale mais que a compra**
+>
+> Com um subtotal de R$ 20 e um cupom de R$ 50, a função devolve -30, e o pagamento é criado com esse valor.
+>
+> ```suggestion
+>   return Math.max(0, subtotal - cupom.desconto);
+> ```
+
+A assinatura "Revisão gerada automaticamente por IA (Lupa PR)" vai no fim. Dá para trocar ou tirar em **Automação › Regras de revisão**.
+
+## O que você quer fazer?
+
+| Quero... | Onde |
+| --- | --- |
+| Ver o que precisa de mim | **Pendentes de você** |
+| Revisar uma PR agora | **Painel › Revisar uma PR específica**, ou **Revisar agora** no menu da PR |
+| Parar tudo por um tempo | **Pausar**, no topo ou na bandeja |
+| Que o app esqueça uma PR | Menu da PR › **Ignorar PR** (nada muda no GitHub) |
+| Revisar só alguns repositórios | **Repositórios › Só os que eu ligar** |
+| Testar sem publicar nada | **Automação › Regras de revisão › Só simular** |
+| Que ele nunca aprove sozinho | **Automação › Regras de revisão › O que o app pode decidir** |
+| Que ele siga as regras do meu time | Crie um `AGENTS.md`, `CLAUDE.md` ou `.lupa.md` no repositório |
+| Rodar só em horário comercial | **Automação › Agenda e limites** |
+
+## Guias
+
+| Guia | Para quando você quiser |
+| --- | --- |
+| [Instalação e atualização](docs/instalacao.md) | O passo a passo por sistema, atualizar e desinstalar |
+| [Uso no dia a dia](docs/uso-diario.md) | Entender as telas, as situações de cada PR, a fila e as novas rodadas |
+| [Configurações](docs/configuracao.md) | Escolher quais PRs entram, como e quando são revisadas, e regras por repositório |
+| [Agentes e prompts](docs/agentes-e-prompts.md) | Trocar de modelo, usar vários agentes, pedir segunda opinião e ajustar o que a IA procura |
+| [Problemas comuns](docs/problemas-comuns.md) | Resolver um erro ou entender por que uma PR não foi revisada |
+| [Arquitetura](docs/arquitetura.md) | Conhecer o projeto por dentro |
+
+## Perguntas rápidas
+
+**Ele publica sem eu ver?** Não por padrão. Toda revisão espera em **Pendentes de você**. A opção **Publicar direto** existe, mas só vale se você ligar e confirmar.
+
+**Para onde vai o código da PR?** Para o agente que você escolheu: Anthropic no Claude Code, OpenAI no Codex. Com um modelo local do Ollama, a análise fica na sua máquina. O Lupa PR não tem servidor, e o histórico fica só no seu computador.
+
+**Ele roda o código da PR?** Não. O agente recebe apenas texto e trabalha sem ferramentas. Nada da PR é baixado para o disco nem executado.
+
+**Quanto custa?** O app é gratuito. As revisões usam a cota da sua conta no agente, com um limite de 10 por hora, que você pode mudar.
+
+**Ele revisa de novo quando chegam commits?** Sim, se o código mudou de verdade, e olhando só para o que mudou. Rebase e merge da base não disparam outra revisão. Depois de aprovar, ele só volta se pedirem a sua revisão outra vez.
 
 ## Desenvolvimento
 
@@ -79,11 +142,8 @@ npm start        # build + abre o app
 npm run package  # gera o instalador do sistema atual em out/make
 ```
 
-Para abrir o app sem tocar nos seus dados, aponte o banco para outra pasta com `LUPA_DATA_DIR=/tmp/lupa-pr npm start`. Os registros internos do Chromium ficam desligados; para vê-los, use `ELECTRON_ENABLE_LOGGING=1 npm start`.
+Para abrir o app sem tocar nos seus dados, use outra pasta com `LUPA_DATA_DIR=/tmp/lupa-pr npm start`. A pasta nova separa os dados, mas o app usa o mesmo `gh` e os mesmos agentes: pause o serviço se não quiser que ele revise. Para ver os registros internos do Chromium, use `ELECTRON_ENABLE_LOGGING=1 npm start`.
 
-Detalhes técnicos em [docs/arquitetura.md](docs/arquitetura.md).
+### Releases
 
-## Releases
-
-Cada push na `main` roda os testes e, se houver commits novos desde a última tag, gera os instaladores de Linux, macOS (Apple Silicon e Intel) e Windows e publica uma release `vX.Y.Z` com eles. A versão sai dos commits (Conventional Commits): `feat` sobe a versão menor, os demais tipos sobem o patch e `!` ou `BREAKING CHANGE` marcam mudança incompatível. Para forçar uma versão, suba-a no `package.json`. Pull requests rodam os testes e os builds, sem publicar.
-
+Cada push na `main` roda os testes e, se houver commits novos desde a última tag, gera os instaladores de Linux, macOS (Apple Silicon e Intel) e Windows e publica uma release `vX.Y.Z`. A versão sai dos commits (Conventional Commits): `feat` sobe a versão menor, os demais tipos sobem o patch e `!` ou `BREAKING CHANGE` marcam mudança incompatível. Para forçar uma versão, suba-a no `package.json`. Pull requests rodam os testes e os builds, sem publicar.
