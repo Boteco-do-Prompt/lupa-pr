@@ -1,7 +1,10 @@
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import type { Snapshot } from './diff.ts';
+import type { SearchHit } from './discovery.ts';
+import type { RoundFact } from './eligibility.ts';
 import { builtinFocusSql } from './focuses.ts';
-import { normalizeOverrides, normalizeSettings, slugify } from './settings.ts';
+import { LEGACY_SETTING_KEYS, normalizeOverrides, normalizeSettings, slugify } from './settings.ts';
 import type {
   AgentAttempt,
   AgentId,
@@ -9,22 +12,31 @@ import type {
   FocusRow,
   DataStats,
   Decision,
+  DiscoverySource,
+  Eligibility,
+  EligibilityCode,
   FindingRow,
+  GithubReview,
+  GithubReviewRow,
   ListQuery,
   ListResult,
   LogRow,
   Overview,
   PreparedFinding,
+  Priority,
   PromptKind,
   PromptRow,
   PromptVersionRow,
   PullRequest,
   PullRow,
+  PullView,
+  QueueRow,
   RepoOverrides,
   RepoRow,
   RoundDetail,
   RoundRow,
   RoundStatus,
+  RoundStep,
   Settings,
   Severity,
 } from './types.ts';
@@ -110,9 +122,65 @@ const MIGRATIONS: string[] = [
   alter table rounds add column prompt_ids text not null default '[]';
   update rounds set prompt_ids = json_array(prompt_id) where prompt_id is not null;
   ` + builtinFocusSql(),
+  `
+  alter table prs add column disabled integer not null default 0;
+  alter table prs add column priority integer not null default 0;
+  alter table prs add column head_ref text not null default '';
+  alter table prs add column base_ref text not null default '';
+  alter table prs add column base_sha text not null default '';
+  alter table prs add column draft integer not null default 0;
+  alter table prs add column merged integer not null default 0;
+  alter table prs add column additions integer;
+  alter table prs add column deletions integer;
+  alter table prs add column changed_files integer;
+  alter table prs add column commits integer;
+  alter table prs add column created_at text;
+  alter table prs add column remote_updated_at text;
+  alter table prs add column seen_updated_at text;
+  alter table prs add column synced_at text;
+  alter table prs add column sources text not null default '[]';
+  alter table prs add column matched_at text;
+  alter table prs add column eligibility text;
+  alter table prs add column eligibility_ok integer not null default 0;
+  alter table prs add column eligibility_note text;
+  alter table prs add column evaluated_at text;
+  alter table prs add column skip_sha text;
+  alter table prs add column settled_sha text;
+  alter table prs add column baseline text;
+  alter table rounds add column trigger text not null default 'auto';
+  alter table rounds add column scope text not null default 'full';
+  alter table rounds add column base_sha text;
+  alter table rounds add column scope_files text not null default '[]';
+  alter table rounds add column steps text not null default '[]';
+  alter table rounds add column github_review_id integer;
+  create table if not exists queue (
+    pr_key text primary key references prs(key) on delete cascade, head_sha text not null, manual integer not null default 0,
+    enqueued_at text not null, not_before text, note text, started_at text, checks_since text, full integer not null default 0
+  );
+  create table if not exists github_reviews (
+    id integer primary key, pr_key text not null references prs(key) on delete cascade, state text not null, commit_id text,
+    submitted_at text, has_body integer not null default 0
+  );
+  create index if not exists github_reviews_pr on github_reviews(pr_key, submitted_at);
+  create table if not exists snapshots (
+    pr_key text not null references prs(key) on delete cascade, sha text not null, files text not null, created_at text not null,
+    primary key (pr_key, sha)
+  );
+  update prs set sources = '["direct"]' where open = 1 and ignored = 0;
+  delete from settings where key = 'triggers' and exists (select 1 from settings where key = 'discovery');
+  `,
 ];
 
+const RESEED_SQL = `
+  insert or ignore into prompts(id, builtin, name, kind, description, body, created_at, updated_at) values
+    (1, 'review', 'Revisão padrão', 'review', 'Diretrizes originais do aplicativo para revisar PRs.', null, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    (2, 'confirm', 'Segunda opinião padrão', 'confirm', 'Diretrizes originais para confirmar apontamentos bloqueantes.', null, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+` + builtinFocusSql();
+
+export const PRESERVED_ON_RESET: (keyof Settings)[] = ['paused', 'githubDisconnected', 'autostart'];
+
 const MAX_PROMPT_VERSIONS = 50;
+const MAX_SNAPSHOTS_PER_PULL = 10;
 
 export type PromptRecord = {
   id: number;
@@ -129,9 +197,11 @@ export type PromptRecord = {
 export type FocusRecord = { id: number; slug: string; name: string; description: string; builtin: boolean; enabled: boolean; position: number };
 
 const PR_VIEW = `
-  select p.key, p.repo, p.number, p.title, p.author, p.url, p.ignored, p.updated_at,
+  select p.*,
     (select count(*) from rounds r where r.pr_key = p.key) as rounds,
-    l.status as last_status, l.decision as last_decision, coalesce(l.started_at, p.updated_at) as last_at,
+    l.id as last_round_id, l.status as last_status, l.decision as last_decision, coalesce(l.started_at, p.updated_at) as last_at,
+    q.manual as q_manual, q.enqueued_at as q_enqueued_at, q.not_before as q_not_before, q.note as q_note, q.started_at as q_started_at,
+    case when q.pr_key is null then null when q.started_at is not null then 'running' else 'queued' end as q_status,
     case
       when l.status = 'running' then 'reviewing'
       when p.open = 0 then 'closed'
@@ -141,8 +211,60 @@ const PR_VIEW = `
       when l.status = 'published' then 'commented'
       else l.status
     end as state
-  from prs p left join rounds l on l.id = (select max(id) from rounds where pr_key = p.key)
+  from prs p
+  left join rounds l on l.id = (select max(id) from rounds where pr_key = p.key)
+  left join queue q on q.pr_key = p.key
 `;
+
+const QUEUE_ORDER = `(q.started_at is null), q.manual desc, p.priority desc, q.enqueued_at, q.pr_key`;
+
+const VIEW_FILTERS: Record<PullView, string | null> = {
+  active: 'open = 1 and ignored = 0',
+  queue: 'q_status is not null',
+  blocked: 'open = 1 and ignored = 0 and disabled = 0 and eligibility_ok = 0 and q_status is null',
+  disabled: 'disabled = 1 and ignored = 0',
+  ignored: 'ignored = 1',
+  closed: 'open = 0',
+  all: null,
+};
+
+export type PullFacts = {
+  key: string;
+  repo: string;
+  number: number;
+  author: string;
+  labels: string[];
+  draft: boolean;
+  open: boolean;
+  headSha: string;
+  baseRef: string;
+  ignored: boolean;
+  disabled: boolean;
+  priority: Priority;
+  skipSha: string | null;
+  settledSha: string | null;
+  sources: DiscoverySource[];
+  eligibility: EligibilityCode | null;
+};
+
+export type BaselineRecord = { kind: 'github' | 'app'; sha: string; at: string; state: string | null; roundId: number | null };
+
+export type QueueEntry = {
+  key: string;
+  repo: string;
+  number: number;
+  headSha: string;
+  manual: boolean;
+  full: boolean;
+  priority: Priority;
+  enqueuedAt: string;
+  notBefore: string | null;
+  note: string | null;
+  startedAt: string | null;
+  checksSince: string | null;
+};
+
+const REVIEWED = `('pending','simulated','published','discarded')`;
 
 type Row = Record<string, unknown>;
 
@@ -188,13 +310,26 @@ export class Store {
   readonly db: DatabaseSync;
 
   constructor(
-    file: string,
+    readonly file: string,
     private readonly now: () => Date = () => new Date(),
   ) {
     this.db = new DatabaseSync(file);
     this.db.exec('pragma journal_mode = wal; pragma foreign_keys = on;');
     this.migrate();
-    this.db.prepare(`update rounds set status = 'failed', error = 'Interrompida ao fechar o aplicativo.', finished_at = ? where status = 'running'`).run(this.iso());
+    this.db.prepare(`update rounds set status = 'cancelled', error = 'Interrompida ao fechar o aplicativo.', finished_at = ? where status = 'running'`).run(this.iso());
+    this.db.exec('update queue set started_at = null where started_at is not null');
+  }
+
+  transaction<T>(work: () => T): T {
+    this.db.exec('begin');
+    try {
+      const result = work();
+      this.db.exec('commit');
+      return result;
+    } catch (error) {
+      this.db.exec('rollback');
+      throw error;
+    }
   }
 
   private iso() {
@@ -242,58 +377,336 @@ export class Store {
   saveSettings(patch: Partial<Settings>) {
     const next = normalizeSettings({ ...this.settings(), ...patch });
     const insert = this.db.prepare('insert into settings(key, value) values (?, ?) on conflict(key) do update set value = excluded.value');
-    this.db.exec('begin');
-    for (const [key, value] of Object.entries(next)) insert.run(key, JSON.stringify(value));
-    this.run(`delete from settings where key = 'publish'`);
-    this.db.exec('commit');
+    this.transaction(() => {
+      for (const [key, value] of Object.entries(next)) insert.run(key, JSON.stringify(value));
+      this.run(`delete from settings where key in (${LEGACY_SETTING_KEYS.map(() => '?').join(',')})`, ...LEGACY_SETTING_KEYS);
+    });
     return next;
   }
 
-  resetSettings() {
-    this.run('delete from settings');
+  resetSettings(preserved: Partial<Settings>, includeRepos = false) {
+    const insert = this.db.prepare('insert into settings(key, value) values (?, ?)');
+    this.transaction(() => {
+      this.run('delete from settings');
+      for (const [key, value] of Object.entries(preserved)) if (value !== undefined) insert.run(key, JSON.stringify(value));
+      if (includeRepos) this.run(`update repos set enabled = null, overrides = '{}'`);
+    });
   }
 
-  upsertPull(pull: PullRequest) {
+  upsertPull(pull: PullRequest, seenUpdatedAt?: string | null) {
+    const now = this.iso();
     this.run(
-      `insert into prs(key, repo, number, title, author, url, head_sha, open, labels, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `insert into prs(key, repo, number, title, author, url, head_sha, open, labels, updated_at, head_ref, base_ref, base_sha, draft, merged,
+         additions, deletions, changed_files, commits, created_at, remote_updated_at, synced_at, seen_updated_at)
+       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        on conflict(key) do update set title = excluded.title, author = excluded.author, url = excluded.url, head_sha = excluded.head_sha,
-         open = excluded.open, labels = excluded.labels, updated_at = excluded.updated_at`,
-      prKey(pull.repo, pull.number), pull.repo, pull.number, pull.title, pull.author, pull.url, pull.headSha, pull.open ? 1 : 0, JSON.stringify(pull.labels), this.iso(),
+         open = excluded.open, labels = excluded.labels, updated_at = excluded.updated_at, head_ref = excluded.head_ref, base_ref = excluded.base_ref,
+         base_sha = excluded.base_sha, draft = excluded.draft, merged = excluded.merged, additions = excluded.additions, deletions = excluded.deletions,
+         changed_files = excluded.changed_files, commits = excluded.commits, created_at = excluded.created_at, remote_updated_at = excluded.remote_updated_at,
+         synced_at = excluded.synced_at, seen_updated_at = coalesce(excluded.seen_updated_at, prs.seen_updated_at)`,
+      prKey(pull.repo, pull.number), pull.repo, pull.number, pull.title, pull.author, pull.url, pull.headSha, pull.open ? 1 : 0, JSON.stringify(pull.labels), now,
+      pull.headRef, pull.baseRef, pull.baseSha, pull.draft ? 1 : 0, pull.merged ? 1 : 0, pull.additions, pull.deletions, pull.changedFiles, pull.commits,
+      pull.createdAt, pull.updatedAt, now, seenUpdatedAt ?? pull.updatedAt ?? null,
     );
     this.seeRepo(pull.repo);
   }
 
-  setPullOpen(key: string, open: boolean) {
-    this.run('update prs set open = ? where key = ?', open ? 1 : 0, key);
+  touchFromHit(hit: SearchHit) {
+    this.run(
+      'update prs set title = ?, labels = ?, draft = ?, author = case when ? != \'\' then ? else author end where key = ?',
+      hit.title, JSON.stringify(hit.labels), hit.draft ? 1 : 0, hit.author, hit.author, prKey(hit.repo, hit.number),
+    );
+  }
+
+  needsRefresh(key: string, remoteUpdatedAt: string | null, maxAgeMs: number) {
+    const row = this.get('select open, synced_at, seen_updated_at from prs where key = ?', key);
+    if (!row || row.open !== 1 || !row.synced_at) return true;
+    if (remoteUpdatedAt && remoteUpdatedAt !== str(row.seen_updated_at)) return true;
+    return this.now().getTime() - Date.parse(String(row.synced_at)) > maxAgeMs;
+  }
+
+  setPullOpen(key: string, open: boolean, merged = false) {
+    this.run('update prs set open = ?, merged = ?, synced_at = ? where key = ?', open ? 1 : 0, merged ? 1 : 0, this.iso(), key);
+  }
+
+  setSources(found: Map<string, DiscoverySource[]>) {
+    const lost: string[] = [];
+    const update = this.db.prepare('update prs set sources = ?, matched_at = ? where key = ?');
+    this.transaction(() => {
+      for (const row of this.all(`select key from prs where sources != '[]'`)) {
+        const key = String(row.key);
+        if (!found.has(key)) {
+          lost.push(key);
+          update.run('[]', null, key);
+        }
+      }
+      for (const [key, sources] of found) update.run(JSON.stringify(sources), this.iso(), key);
+    });
+    return lost;
+  }
+
+  addSource(key: string, source: DiscoverySource) {
+    const facts = this.facts(key);
+    if (!facts || facts.sources.includes(source)) return;
+    this.run('update prs set sources = ?, matched_at = ? where key = ?', JSON.stringify([...facts.sources, source]), this.iso(), key);
+  }
+
+  clearSources() {
+    this.run(`update prs set sources = '[]', matched_at = null where sources != '[]'`);
+  }
+
+  private toFacts(row: Row): PullFacts {
+    return {
+      key: String(row.key),
+      repo: String(row.repo),
+      number: Number(row.number),
+      author: String(row.author),
+      labels: json(row.labels, []),
+      draft: row.draft === 1,
+      open: row.open === 1,
+      headSha: String(row.head_sha),
+      baseRef: String(row.base_ref ?? ''),
+      ignored: row.ignored === 1,
+      disabled: row.disabled === 1,
+      priority: Math.max(-1, Math.min(1, Number(row.priority ?? 0))) as Priority,
+      skipSha: str(row.skip_sha),
+      settledSha: str(row.settled_sha),
+      sources: json(row.sources, []),
+      eligibility: (str(row.eligibility) as EligibilityCode | null) ?? null,
+    };
+  }
+
+  facts(key: string): PullFacts | null {
+    const row = this.get('select * from prs where key = ?', key);
+    return row ? this.toFacts(row) : null;
+  }
+
+  evaluationKeys() {
+    return this.all(`select key from prs where open = 1 or key in (select pr_key from queue) order by key`).map((r) => String(r.key));
   }
 
   setIgnored(key: string, ignored: boolean) {
-    this.run('update prs set ignored = ? where key = ?', ignored ? 1 : 0, key);
+    this.transaction(() => {
+      this.run('update prs set ignored = ? where key = ?', ignored ? 1 : 0, key);
+      if (ignored) this.run('delete from queue where pr_key = ? and started_at is null', key);
+    });
   }
 
-  isIgnored(key: string) {
-    return this.get('select ignored from prs where key = ?', key)?.ignored === 1;
+  setDisabled(key: string, disabled: boolean) {
+    this.transaction(() => {
+      this.run('update prs set disabled = ? where key = ?', disabled ? 1 : 0, key);
+      if (disabled) this.run('delete from queue where pr_key = ? and started_at is null and manual = 0', key);
+    });
   }
 
-  hasRound(key: string, headSha: string) {
-    return !!this.get(`select 1 from rounds where pr_key = ? and head_sha = ? and status != 'failed'`, key, headSha);
+  setPriority(key: string, priority: Priority) {
+    this.run('update prs set priority = ? where key = ?', priority, key);
   }
 
-  failedAttempts(key: string, headSha: string) {
-    return Number(this.get(`select count(*) as n from rounds where pr_key = ? and head_sha = ? and status = 'failed'`, key, headSha)!.n);
+  setSkipSha(key: string, sha: string | null) {
+    this.run('update prs set skip_sha = ? where key = ?', sha, key);
+  }
+
+  setEligibility(key: string, value: Eligibility, baseline: BaselineRecord | null) {
+    this.run(
+      'update prs set eligibility = ?, eligibility_ok = ?, eligibility_note = ?, evaluated_at = ?, baseline = ? where key = ?',
+      value.code, value.eligible ? 1 : 0, value.message.slice(0, 1000), value.checkedAt, baseline ? JSON.stringify(baseline) : null, key,
+    );
   }
 
   roundsSince(since: Date) {
-    return Number(this.get(`select count(*) as n from rounds where started_at >= ? and status != 'failed'`, since.toISOString())!.n);
+    return Number(this.get(`select count(*) as n from rounds where started_at >= ? and status not in ('failed', 'cancelled')`, since.toISOString())!.n);
   }
 
-  trackedPulls(since: Date) {
+  oldestRoundSince(since: Date) {
+    return str(this.get(`select min(started_at) as at from rounds where started_at >= ? and status not in ('failed', 'cancelled')`, since.toISOString())?.at);
+  }
+
+  roundFacts(key: string): RoundFact[] {
     return this.all(
-      `select p.repo, p.number from prs p
-       where p.open = 1 and p.ignored = 0 and p.updated_at >= ?
-         and coalesce((select r.decision from rounds r where r.pr_key = p.key and r.status = 'published' order by r.id desc limit 1), 'APPROVE') != 'APPROVE'`,
-      since.toISOString(),
-    ).map((r) => ({ repo: String(r.repo), number: Number(r.number) }));
+      `select r.id, r.head_sha, r.status, r.decision, r.started_at, r.finished_at, r.published_at, r.github_review_id,
+         (select count(*) from rounds x where x.pr_key = r.pr_key and x.id <= r.id) as seq
+       from rounds r where r.pr_key = ? order by r.id`,
+      key,
+    ).map((r) => ({
+      id: Number(r.id),
+      seq: Number(r.seq),
+      headSha: String(r.head_sha),
+      status: String(r.status) as RoundStatus,
+      decision: (str(r.decision) as Decision | null) ?? null,
+      startedAt: String(r.started_at),
+      finishedAt: str(r.finished_at),
+      publishedAt: str(r.published_at),
+      githubReviewId: r.github_review_id === null || r.github_review_id === undefined ? null : Number(r.github_review_id),
+    }));
+  }
+
+  replaceGithubReviews(key: string, reviews: GithubReview[]) {
+    const insert = this.db.prepare('insert or replace into github_reviews(id, pr_key, state, commit_id, submitted_at, has_body) values (?, ?, ?, ?, ?, ?)');
+    this.transaction(() => {
+      this.run('delete from github_reviews where pr_key = ?', key);
+      for (const r of reviews) insert.run(r.id, key, r.state, r.commitId, r.submittedAt, r.hasBody ? 1 : 0);
+    });
+  }
+
+  githubReviews(key: string): GithubReview[] {
+    return this.all('select * from github_reviews where pr_key = ? order by submitted_at, id', key).map((r) => ({
+      id: Number(r.id),
+      state: String(r.state),
+      commitId: str(r.commit_id),
+      submittedAt: str(r.submitted_at),
+      hasBody: r.has_body === 1,
+    }));
+  }
+
+  listGithubReviews(query: ListQuery): ListResult<GithubReviewRow> {
+    const base = `select g.*, (select x.id from rounds x where x.github_review_id = g.id limit 1) as round_id from github_reviews g`;
+    const where: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (query.filters?.pr) where.push('pr_key = ?') && params.push(query.filters.pr);
+    const order = orderBy(query, { submittedAt: 'submitted_at', state: 'state' }, 'submitted_at desc, id desc');
+    return this.paged(base, where, params, order, query, (r) => ({
+      id: Number(r.id),
+      prKey: String(r.pr_key),
+      state: String(r.state),
+      commitId: str(r.commit_id),
+      submittedAt: str(r.submitted_at),
+      hasBody: r.has_body === 1,
+      roundId: r.round_id === null ? null : Number(r.round_id),
+    }));
+  }
+
+  saveSnapshot(key: string, sha: string, snapshot: Snapshot) {
+    this.transaction(() => {
+      this.run(
+        'insert into snapshots(pr_key, sha, files, created_at) values (?, ?, ?, ?) on conflict(pr_key, sha) do update set files = excluded.files, created_at = excluded.created_at',
+        key, sha, JSON.stringify(snapshot), this.iso(),
+      );
+      this.run(
+        'delete from snapshots where pr_key = ? and sha not in (select sha from snapshots where pr_key = ? order by created_at desc limit ?)',
+        key, key, MAX_SNAPSHOTS_PER_PULL,
+      );
+    });
+  }
+
+  snapshot(key: string, sha: string): Snapshot | null {
+    const row = this.get('select files from snapshots where pr_key = ? and sha = ?', key, sha);
+    return row ? json<Snapshot | null>(row.files, null) : null;
+  }
+
+  enqueue(key: string, headSha: string, options: { manual?: boolean; full?: boolean; notBefore?: string | null; note?: string | null } = {}) {
+    this.run(
+      `insert into queue(pr_key, head_sha, manual, full, enqueued_at, not_before, note) values (?, ?, ?, ?, ?, ?, ?)
+       on conflict(pr_key) do update set
+         checks_since = case when queue.started_at is null and queue.head_sha != excluded.head_sha then null else queue.checks_since end,
+         note = case when queue.started_at is not null then queue.note when queue.head_sha = excluded.head_sha then coalesce(excluded.note, queue.note) else excluded.note end,
+         head_sha = case when queue.started_at is null then excluded.head_sha else queue.head_sha end,
+         manual = max(queue.manual, excluded.manual),
+         full = max(queue.full, excluded.full),
+         not_before = case when queue.started_at is null then excluded.not_before else queue.not_before end`,
+      key, headSha, options.manual ? 1 : 0, options.full ? 1 : 0, this.iso(), options.notBefore ?? null, options.note ?? null,
+    );
+  }
+
+  addGithubReview(key: string, review: GithubReview) {
+    this.run(
+      'insert or replace into github_reviews(id, pr_key, state, commit_id, submitted_at, has_body) values (?, ?, ?, ?, ?, ?)',
+      review.id, key, review.state, review.commitId, review.submittedAt, review.hasBody ? 1 : 0,
+    );
+  }
+
+  dequeue(key: string, includeRunning = false) {
+    return Number(this.run(`delete from queue where pr_key = ?${includeRunning ? '' : ' and started_at is null'}`, key).changes);
+  }
+
+  private toQueueEntry(r: Row): QueueEntry {
+    return {
+      key: String(r.pr_key),
+      repo: String(r.repo),
+      number: Number(r.number),
+      headSha: String(r.head_sha),
+      manual: r.manual === 1,
+      full: r.full === 1,
+      priority: Number(r.priority ?? 0) as Priority,
+      enqueuedAt: String(r.enqueued_at),
+      notBefore: str(r.not_before),
+      note: str(r.note),
+      startedAt: str(r.started_at),
+      checksSince: str(r.checks_since),
+    };
+  }
+
+  queueEntries(): QueueEntry[] {
+    return this.all(`select q.*, p.priority, p.repo, p.number from queue q join prs p on p.key = q.pr_key order by ${QUEUE_ORDER}`).map((r) => this.toQueueEntry(r));
+  }
+
+  queueEntry(key: string): QueueEntry | null {
+    const row = this.get('select q.*, p.priority, p.repo, p.number from queue q join prs p on p.key = q.pr_key where q.pr_key = ?', key);
+    return row ? this.toQueueEntry(row) : null;
+  }
+
+  hasManualReady(now: Date) {
+    return !!this.get('select 1 from queue where manual = 1 and started_at is null and (not_before is null or not_before <= ?)', now.toISOString());
+  }
+
+  markQueueStarted(key: string, started: boolean) {
+    this.run('update queue set started_at = ? where pr_key = ?', started ? this.iso() : null, key);
+  }
+
+  setQueueWait(key: string, notBefore: string | null, note: string | null, checksSince?: string | null) {
+    this.run(
+      'update queue set not_before = ?, note = ?, checks_since = coalesce(?, checks_since) where pr_key = ? and started_at is null',
+      notBefore, note, checksSince ?? null, key,
+    );
+  }
+
+  private queuePositions() {
+    const positions = new Map<string, number>();
+    let n = 0;
+    for (const entry of this.queueEntries()) if (!entry.startedAt) positions.set(entry.key, ++n);
+    return positions;
+  }
+
+  listQueue(query: ListQuery): ListResult<QueueRow> {
+    const positions = this.queuePositions();
+    const base = `select q.*, p.priority, p.repo, p.number, p.title, p.author, p.eligibility, p.eligibility_ok, p.eligibility_note, p.evaluated_at,
+        (select r.started_at from rounds r where r.pr_key = q.pr_key and r.status = 'running' order by r.id desc limit 1) as round_started
+      from queue q join prs p on p.key = q.pr_key`;
+    const where: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (query.search?.trim()) {
+      const like = '%' + query.search.trim() + '%';
+      where.push('(title like ? or repo like ? or author like ?)');
+      params.push(like, like, like);
+    }
+    const order = `(started_at is null), manual desc, priority desc, enqueued_at, pr_key`;
+    return this.paged(base, where, params, order, { ...query, sort: undefined }, (r) => ({
+      key: String(r.pr_key),
+      repo: String(r.repo),
+      number: Number(r.number),
+      title: String(r.title),
+      author: String(r.author),
+      headSha: String(r.head_sha),
+      priority: Number(r.priority ?? 0) as Priority,
+      status: r.started_at ? 'running' : 'queued',
+      position: positions.get(String(r.pr_key)) ?? null,
+      manual: r.manual === 1,
+      enqueuedAt: String(r.enqueued_at),
+      notBefore: str(r.not_before),
+      note: str(r.note),
+      startedAt: str(r.round_started) ?? str(r.started_at),
+      eligibility: this.eligibilityOf(r),
+    }));
+  }
+
+  private eligibilityOf(r: Row): Eligibility {
+    const code = (str(r.eligibility) as EligibilityCode | null) ?? 'unknown';
+    return {
+      code,
+      eligible: r.eligibility_ok === 1,
+      message: str(r.eligibility_note) ?? 'Ainda não avaliada: a avaliação acontece na próxima verificação.',
+      checkedAt: str(r.evaluated_at),
+    };
   }
 
   postedFindings(key: string) {
@@ -311,8 +724,37 @@ export class Store {
     );
   }
 
-  startRound(key: string, headSha: string) {
-    return Number(this.run(`insert into rounds(pr_key, head_sha, status, started_at) values (?, ?, 'running', ?)`, key, headSha, this.iso()).lastInsertRowid);
+  startRound(key: string, headSha: string, trigger: 'auto' | 'manual' = 'auto') {
+    const at = this.iso();
+    return Number(
+      this.run(
+        `insert into rounds(pr_key, head_sha, status, started_at, trigger, steps) values (?, ?, 'running', ?, ?, ?)`,
+        key, headSha, at, trigger, JSON.stringify([{ at, label: trigger === 'manual' ? 'Pedido manual iniciado' : 'Revisão iniciada' }]),
+      ).lastInsertRowid,
+    );
+  }
+
+  addStep(id: number, label: string) {
+    this.run(`update rounds set steps = json_insert(steps, '$[#]', json_object('at', ?, 'label', ?)) where id = ?`, this.iso(), label.slice(0, 300), id);
+  }
+
+  setRoundScope(id: number, scope: 'full' | 'incremental', baseSha: string | null, files: string[]) {
+    this.run('update rounds set scope = ?, base_sha = ?, scope_files = ? where id = ?', scope, baseSha, JSON.stringify(files.slice(0, 500)), id);
+  }
+
+  cancelRound(id: number, reason: string, attempts: AgentAttempt[] = [], agent = '') {
+    const finished = this.iso();
+    const started = String(this.get('select started_at from rounds where id = ?', id)?.started_at ?? finished);
+    this.addStep(id, reason);
+    this.run(
+      `update rounds set status = 'cancelled', error = ?, attempts = ?, agent = ?, finished_at = ?, duration_ms = ? where id = ? and status = 'running'`,
+      reason.slice(0, 1000), JSON.stringify(attempts), agent, finished, Date.parse(finished) - Date.parse(started), id,
+    );
+  }
+
+  runningRound(key: string) {
+    const row = this.get(`select id from rounds where pr_key = ? and status = 'running' order by id desc limit 1`, key);
+    return row ? Number(row.id) : null;
   }
 
   finishRound(
@@ -328,22 +770,29 @@ export class Store {
       notes: string[];
       findings: PreparedFinding[];
       githubUrl?: string;
+      githubReviewId?: number;
       checks?: CheckRun[];
       focuses?: { slug: string; name: string }[];
       promptIds?: number[];
     },
   ) {
     const finished = this.iso();
-    const started = String(this.get('select started_at from rounds where id = ?', id)?.started_at ?? finished);
+    const current = this.get('select started_at, pr_key from rounds where id = ?', id);
+    const started = String(current?.started_at ?? finished);
     this.db.exec('begin');
     try {
       this.run(
         `update rounds set status = ?, decision = ?, summary = ?, body = ?, payload = ?, agent = ?, attempts = ?, notes = ?, error = null,
-           finished_at = ?, duration_ms = ?, published_at = ?, github_url = ?, checks = ?, focuses = ?, prompt_ids = ? where id = ?`,
+           finished_at = ?, duration_ms = ?, published_at = ?, github_url = ?, github_review_id = ?, checks = ?, focuses = ?, prompt_ids = ? where id = ?`,
         data.status, data.decision, data.summary, data.body, data.payload, data.agent, JSON.stringify(data.attempts), JSON.stringify(data.notes),
-        finished, Date.parse(finished) - Date.parse(started), data.status === 'published' ? finished : null, data.githubUrl ?? null,
+        finished, Date.parse(finished) - Date.parse(started), data.status === 'published' ? finished : null, data.githubUrl ?? null, data.githubReviewId ?? null,
         JSON.stringify(data.checks ?? []), JSON.stringify(data.focuses ?? []), JSON.stringify(data.promptIds ?? []), id,
       );
+      if (current)
+        this.run(
+          `update rounds set status = 'discarded', notes = json_insert(notes, '$[#]', ?) where pr_key = ? and id < ? and status = 'pending'`,
+          'Descartada automaticamente: uma rodada mais nova desta PR terminou.', String(current.pr_key), id,
+        );
       const insert = this.db.prepare(
         'insert into findings(round_id, fingerprint, path, line, severity, title, body, suggestion, confidence, inline, repeated, focus) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       );
@@ -370,8 +819,12 @@ export class Store {
     );
   }
 
-  markPublished(id: number, githubUrl: string, body: string, payload: string) {
-    this.run(`update rounds set status = 'published', published_at = ?, github_url = ?, body = ?, payload = ? where id = ?`, this.iso(), githubUrl, body, payload, id);
+  markPublished(id: number, githubUrl: string, body: string, payload: string, reviewId: number | null = null) {
+    this.run(
+      `update rounds set status = 'published', published_at = ?, github_url = ?, github_review_id = ?, body = ?, payload = ? where id = ?`,
+      this.iso(), githubUrl, reviewId, body, payload, id,
+    );
+    this.addStep(id, 'Publicada no GitHub');
     this.recordPosted(id);
   }
 
@@ -432,10 +885,13 @@ export class Store {
       error: str(row.error),
       promptId: row.prompt_id === null || row.prompt_id === undefined ? null : Number(row.prompt_id),
       promptName: str(row.prompt_name),
+      trigger: row.trigger === 'manual' ? 'manual' : 'auto',
+      scope: row.scope === 'incremental' ? 'incremental' : 'full',
+      outdated: (row.status === 'pending' || row.status === 'simulated') && String(row.head_sha) !== String(row.current_sha),
     };
   }
 
-  private roundSelect = `select r.*, p.repo, p.number, p.title, p.author, p.url,
+  private roundSelect = `select r.*, p.repo, p.number, p.title, p.author, p.url, p.head_sha as current_sha,
       (select count(*) from rounds x where x.pr_key = r.pr_key and x.id <= r.id) as seq,
       (select count(*) from findings f where f.round_id = r.id) as finding_count
     from rounds r join prs p on p.key = r.pr_key`;
@@ -455,6 +911,10 @@ export class Store {
       edited: row.edited === 1,
       checks: json(row.checks, []),
       focuses: json(row.focuses, []),
+      baseSha: str(row.base_sha),
+      scopeFiles: json(row.scope_files, []),
+      steps: json<RoundStep[]>(row.steps, []),
+      finishedAt: str(row.finished_at),
     };
   }
 
@@ -484,19 +944,56 @@ export class Store {
     return row ? this.toPull(row) : null;
   }
 
-  private toPull(row: Row): PullRow {
+  private toPull(row: Row, positions?: Map<string, number>): PullRow {
+    const baseline = json<BaselineRecord | null>(row.baseline, null);
+    const num = (v: unknown) => (v === null || v === undefined ? null : Number(v));
+    const key = String(row.key);
     return {
-      key: String(row.key),
+      key,
       repo: String(row.repo),
       number: Number(row.number),
       title: String(row.title),
       author: String(row.author),
       url: String(row.url),
+      branch: String(row.head_ref ?? ''),
+      baseRef: String(row.base_ref ?? ''),
+      headSha: String(row.head_sha),
+      draft: row.draft === 1,
+      open: row.open === 1,
+      merged: row.merged === 1,
+      labels: json(row.labels, []),
+      additions: num(row.additions),
+      deletions: num(row.deletions),
+      changedFiles: num(row.changed_files),
+      commits: num(row.commits),
+      createdAt: str(row.created_at),
+      remoteUpdatedAt: str(row.remote_updated_at),
+      syncedAt: str(row.synced_at),
       state: String(row.state) as PullRow['state'],
       decision: (str(row.last_decision) as Decision | null) ?? null,
       rounds: Number(row.rounds),
+      lastRoundId: num(row.last_round_id),
       updatedAt: String(row.last_at),
+      reviewedSha: baseline?.sha ?? null,
+      reviewedAt: baseline?.at ?? null,
+      reviewedState: baseline?.state ?? null,
+      reviewedBy: baseline ? (baseline.kind === 'github' && baseline.roundId === null ? 'github' : 'app') : null,
+      newCommits: !!baseline && baseline.sha !== String(row.head_sha),
       ignored: row.ignored === 1,
+      disabled: row.disabled === 1,
+      priority: Math.max(-1, Math.min(1, Number(row.priority ?? 0))) as Priority,
+      sources: json(row.sources, []),
+      eligibility: this.eligibilityOf(row),
+      queue: row.q_status
+        ? {
+            status: row.q_status === 'running' ? 'running' : 'queued',
+            position: (positions ?? this.queuePositions()).get(key) ?? null,
+            manual: row.q_manual === 1,
+            enqueuedAt: String(row.q_enqueued_at),
+            notBefore: str(row.q_not_before),
+            note: str(row.q_note),
+          }
+        : null,
     };
   }
 
@@ -512,16 +1009,35 @@ export class Store {
     const where: string[] = [];
     const params: SQLInputValue[] = [];
     const f = query.filters ?? {};
+    const view = (f.view && f.view in VIEW_FILTERS ? f.view : 'all') as PullView;
+    const viewFilter = VIEW_FILTERS[view];
+    if (viewFilter) where.push(viewFilter);
     if (query.search?.trim()) {
-      where.push(`(title like ? or repo like ? or author like ? or cast(number as text) = ?)`);
+      where.push(`(title like ? or repo like ? or author like ? or head_ref like ? or cast(number as text) = ?)`);
       const like = '%' + query.search.trim() + '%';
-      params.push(like, like, like, query.search.trim().replace(/^#/, ''));
+      params.push(like, like, like, like, query.search.trim().replace(/^#/, ''));
     }
     if (f.repo) where.push('repo = ?') && params.push(f.repo);
     if (f.state) where.push('state = ?') && params.push(f.state);
     if (f.decision) where.push('last_decision = ?') && params.push(f.decision);
-    const order = orderBy(query, { repo: 'repo', title: 'title', author: 'author', state: 'state', rounds: 'rounds', updatedAt: 'last_at' }, 'last_at desc');
-    return this.paged(PR_VIEW, where, params, order, query, (r) => this.toPull(r));
+    if (f.source) where.push('exists (select 1 from json_each(sources) j where j.value = ?)') && params.push(f.source);
+    if (f.eligibility) where.push('eligibility = ?') && params.push(f.eligibility);
+    if (f.priority) where.push('priority = ?') && params.push(Number(f.priority));
+    const size = `coalesce(additions, 0) + coalesce(deletions, 0)`;
+    const order = orderBy(
+      query,
+      { repo: 'repo', title: 'title', author: 'author', state: 'state', rounds: 'rounds', updatedAt: 'last_at', priority: 'priority', size, remoteUpdatedAt: 'remote_updated_at', eligibility: 'eligibility_ok' },
+      'priority desc, last_at desc',
+    );
+    const positions = this.queuePositions();
+    return this.paged(PR_VIEW, where, params, order, query, (r) => this.toPull(r, positions));
+  }
+
+  pullCounts() {
+    const counts = {} as Record<PullView, number>;
+    for (const [view, filter] of Object.entries(VIEW_FILTERS) as [PullView, string | null][])
+      counts[view] = Number(this.get(`select count(*) as n from (${PR_VIEW})${filter ? ' where ' + filter : ''}`)!.n);
+    return counts;
   }
 
   listRounds(query: ListQuery): ListResult<RoundRow> {
@@ -532,11 +1048,14 @@ export class Store {
     if (f.status) where.push('status = ?') && params.push(f.status);
     if (f.decision) where.push('decision = ?') && params.push(f.decision);
     if (f.repo) where.push('repo = ?') && params.push(f.repo);
+    if (f.trigger) where.push('trigger = ?') && params.push(f.trigger);
+    if (f.scope) where.push('scope = ?') && params.push(f.scope);
+    if (f.agent) where.push('agent like ?') && params.push('%' + f.agent + '%');
     if (f.prompt) where.push('(prompt_id = ? or exists (select 1 from json_each(prompt_ids) j where j.value = ?))') && params.push(Number(f.prompt), Number(f.prompt));
     if (query.search?.trim()) {
       const like = '%' + query.search.trim() + '%';
-      where.push('(title like ? or repo like ? or agent like ?)');
-      params.push(like, like, like);
+      where.push('(title like ? or repo like ? or agent like ? or cast(number as text) = ?)');
+      params.push(like, like, like, query.search.trim().replace(/^#/, ''));
     }
     const order = orderBy(query, { seq: 'id', startedAt: 'id', status: 'status', decision: 'decision', agent: 'agent', findings: 'finding_count', durationMs: 'duration_ms', title: 'title' }, 'id desc');
     return this.paged(this.roundSelect, where, params, order, query, (r) => this.toRound(r));
@@ -662,7 +1181,9 @@ export class Store {
     return {
       today: { reviewed: Number(today.reviewed ?? 0), approved: Number(today.approved ?? 0), changes: Number(today.changes ?? 0), failed: Number(today.failed ?? 0) },
       pending: Number(this.get(`select count(*) as n from rounds where status = 'pending'`)!.n),
-      pulls: Number(this.get('select count(*) as n from prs where open = 1')!.n),
+      pulls: Number(this.get('select count(*) as n from prs where open = 1 and ignored = 0')!.n),
+      queued: Number(this.get('select count(*) as n from queue')!.n),
+      lastHour: this.roundsSince(new Date(this.now().getTime() - 3_600_000)),
     };
   }
 
@@ -683,27 +1204,128 @@ export class Store {
   stats(): DataStats {
     const pageCount = Number(this.get('pragma page_count')!.page_count);
     const pageSize = Number(this.get('pragma page_size')!.page_size);
-    const count = (table: string) => Number(this.get(`select count(*) as n from ${table}`)!.n);
-    return { bytes: pageCount * pageSize, pulls: count('prs'), rounds: count('rounds'), findings: count('findings'), logs: count('log'), repos: count('repos'), prompts: count('prompts') };
+    const count = (table: string, where = '') => Number(this.get(`select count(*) as n from ${table}${where ? ' where ' + where : ''}`)!.n);
+    let walBytes = 0;
+    try {
+      walBytes = statSync(this.file + '-wal').size;
+    } catch {
+      walBytes = 0;
+    }
+    return {
+      bytes: pageCount * pageSize,
+      walBytes,
+      pulls: count('prs'),
+      rounds: count('rounds'),
+      findings: count('findings'),
+      logs: count('log'),
+      repos: count('repos'),
+      prompts: count('prompts'),
+      customPrompts: count('prompts', 'builtin is null or body is not null'),
+      promptVersions: count('prompt_versions'),
+      focuses: count('focuses', 'builtin = 0'),
+      queue: count('queue'),
+      githubReviews: count('github_reviews'),
+      snapshots: count('snapshots'),
+      posted: count('posted'),
+      agentStatus: count('agent_status'),
+      settings: count('settings'),
+      preferences: count('prs', 'ignored = 1 or disabled = 1 or priority != 0'),
+    };
   }
 
-  clearRoundsOlderThan(days: number) {
-    const cutoff = new Date(this.now().getTime() - days * 86_400_000).toISOString();
-    const removed = Number(this.run(`delete from rounds where started_at < ? and status != 'running'`, cutoff).changes);
-    this.run(`delete from prs where ignored = 0 and open = 0 and not exists (select 1 from rounds r where r.pr_key = prs.key)`);
+  private settleAnalyzedHeads() {
+    this.run(
+      `update prs set settled_sha = head_sha where exists (select 1 from rounds r where r.pr_key = prs.key and r.head_sha = prs.head_sha and r.status in ${REVIEWED})`,
+    );
+  }
+
+  private dropOrphanPulls(closedOnly: boolean) {
+    return Number(
+      this.run(
+        `delete from prs where ignored = 0 and disabled = 0 and priority = 0 and settled_sha is null ${closedOnly ? 'and open = 0' : ''}
+           and not exists (select 1 from rounds r where r.pr_key = prs.key)
+           and not exists (select 1 from queue q where q.pr_key = prs.key and q.started_at is not null)`,
+      ).changes,
+    );
+  }
+
+  clearCache() {
+    const removed = this.transaction(() => {
+      const agents = Number(this.run('delete from agent_status').changes);
+      const snapshots = Number(this.run('delete from snapshots').changes);
+      this.run('update prs set seen_updated_at = null, synced_at = null');
+      return agents + snapshots;
+    });
     this.vacuum();
     return removed;
   }
 
-  clearHistory() {
-    const removed = Number(this.run(`delete from rounds where status != 'running'`).changes);
-    this.run(`delete from prs where ignored = 0 and not exists (select 1 from rounds r where r.pr_key = prs.key)`);
+  clearRoundsOlderThan(days: number) {
+    const cutoff = new Date(this.now().getTime() - days * 86_400_000).toISOString();
+    const removed = this.transaction(() => {
+      this.run(
+        `update prs set settled_sha = head_sha where exists (select 1 from rounds r where r.pr_key = prs.key and r.head_sha = prs.head_sha and r.status in ${REVIEWED} and r.started_at < ?)`,
+        cutoff,
+      );
+      const n = Number(this.run(`delete from rounds where started_at < ? and status != 'running'`, cutoff).changes);
+      this.dropOrphanPulls(true);
+      return n;
+    });
+    this.vacuum();
+    return removed;
+  }
+
+  clearHistory(forgetPosted: boolean) {
+    const removed = this.transaction(() => {
+      this.settleAnalyzedHeads();
+      const n = Number(this.run(`delete from rounds where status != 'running'`).changes);
+      this.run('delete from queue where started_at is null');
+      if (forgetPosted) this.run('delete from posted');
+      return n;
+    });
     this.vacuum();
     return removed;
   }
 
   clearLogs() {
     const removed = Number(this.run('delete from log').changes);
+    this.vacuum();
+    return removed;
+  }
+
+  clearQueue() {
+    return this.transaction(() => {
+      this.run(`update prs set skip_sha = head_sha where key in (select pr_key from queue where started_at is null and manual = 0)`);
+      return Number(this.run('delete from queue where started_at is null').changes);
+    });
+  }
+
+  clearSynced() {
+    const removed = this.transaction(() => {
+      this.run('delete from github_reviews');
+      this.run('delete from snapshots');
+      const pulls = this.dropOrphanPulls(false);
+      this.run(`update prs set seen_updated_at = null, synced_at = null, sources = '[]', matched_at = null`);
+      const repos = Number(
+        this.run(`delete from repos where enabled is null and overrides = '{}' and not exists (select 1 from prs p where p.repo = repos.name collate nocase)`).changes,
+      );
+      return pulls + repos;
+    });
+    this.vacuum();
+    return removed;
+  }
+
+  factoryReset(preserved: Partial<Settings>) {
+    const insert = this.db.prepare('insert into settings(key, value) values (?, ?)');
+    const removed = this.transaction(() => {
+      const before = Number(this.get('select count(*) as n from rounds')!.n) + Number(this.get('select count(*) as n from prs')!.n);
+      for (const table of ['findings', 'rounds', 'queue', 'github_reviews', 'snapshots', 'prs', 'posted', 'repos', 'agent_status', 'log', 'prompt_versions', 'prompts', 'focuses', 'settings'])
+        this.run(`delete from ${table}`);
+      this.run('delete from sqlite_sequence');
+      this.db.exec(RESEED_SQL);
+      for (const [key, value] of Object.entries(preserved)) if (value !== undefined) insert.run(key, JSON.stringify(value));
+      return before;
+    });
     this.vacuum();
     return removed;
   }

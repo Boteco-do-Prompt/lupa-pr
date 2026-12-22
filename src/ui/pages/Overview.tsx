@@ -1,12 +1,12 @@
 import clsx from 'clsx';
-import { Bot, FolderGit2, Hourglass, KeyRound, RefreshCw, Send } from 'lucide-react';
+import { Bot, FolderGit2, Gauge, Hourglass, KeyRound, RefreshCw, Send } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import type { RoundRow } from '../../service/types.ts';
 import { api } from '../api.ts';
 import { Button, Card, inputClass, PageHeader, Stat } from '../components.tsx';
 import { useAppState } from '../context.ts';
 import { DataTable } from '../DataTable.tsx';
-import { duration, time } from '../format.ts';
+import { duration, relative, scopeText, time } from '../format.ts';
 import { go } from '../router.ts';
 import { Mascot, serviceMood } from '../Mascot.tsx';
 import { DecisionBadge, RoundStatusBadge } from '../Status.tsx';
@@ -32,14 +32,16 @@ function Hero() {
           <p className={clsx('text-sm', status.state === 'error' ? 'text-bad' : 'text-muted')}>
             {status.state === 'error'
               ? status.message
-              : `Última verificação ${time(status.lastCheck)}${status.nextCheck ? ` · próxima ${time(status.nextCheck)}` : ''}${github.login ? ` · @${github.login}` : ''} · publicação: ${
-                  { simulate: 'simulação', review: 'revisar antes', auto: 'direta' }[settings.publishMode]
-                }`}
+              : status.state === 'reviewing' && status.step
+                ? `${status.step}${status.runningSince ? ` · começou ${time(status.runningSince)}` : ''}`
+                : `Última verificação ${time(status.lastCheck)}${status.nextCheck ? ` · próxima ${time(status.nextCheck)}` : ''}${github.login ? ` · @${github.login}` : ''} · publicação: ${
+                    { simulate: 'simulação', review: 'revisar antes', auto: 'direta' }[settings.publishMode]
+                  }`}
           </p>
         </div>
-        <Button onClick={() => api.checkNow()} disabled={busy || settings.paused || settings.githubDisconnected}>
+        <Button onClick={() => api.checkNow()} disabled={busy || github.state !== 'connected'} title="Busca as PRs no GitHub agora, mesmo com o serviço pausado.">
           <RefreshCw className="size-4" />
-          Verificar agora
+          Sincronizar agora
         </Button>
       </div>
     </Card>
@@ -95,6 +97,12 @@ function Alerts() {
         . A revisão começa quando o CI responder ou o prazo de espera acabar.
       </Alert>,
     );
+  if (state.status.limitUntil && Date.parse(state.status.limitUntil) > Date.now())
+    items.push(
+      <Alert key="limit" icon={<Gauge className="size-4" />} title={`Limite de ${state.settings.maxReviewsPerHour} rodadas por hora atingido`} action={<Button size="sm" onClick={() => go(['rules'])}>Ajustar</Button>}>
+        A fila automática volta {relative(state.status.limitUntil)}. Pedidos manuais não esperam.
+      </Alert>,
+    );
   if (state.settings.publishMode === 'simulate')
     items.push(
       <Alert key="sim" icon={<Send className="size-4" />} title="Modo simulação: nada é publicado no GitHub" action={<Button size="sm" onClick={() => go(['rules'])}>Mudar</Button>}>
@@ -115,9 +123,9 @@ function ManualReview() {
         e.preventDefault();
         api
           .reviewUrl(url)
-          .then(() => {
+          .then((result) => {
             setUrl('');
-            setMessage('Revisão adicionada. Ela aparece nas tabelas em instantes.');
+            setMessage(result);
           })
           .catch((err: Error) => setMessage(err.message));
       }}
@@ -134,16 +142,18 @@ function ManualReview() {
 }
 
 export function OverviewPage() {
-  const { overview } = useAppState();
+  const { overview, settings } = useAppState();
   return (
     <>
       <PageHeader title="Painel" description="Situação do serviço e o que aconteceu hoje." />
       <Hero />
       <Alerts />
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-8">
         <Stat label="Pendentes de você" value={overview.pending} tone={overview.pending ? 'brand' : undefined} onClick={() => go(['pending'])} />
         <Stat label="PRs abertas acompanhadas" value={overview.pulls} onClick={() => go(['pulls'])} />
-        <Stat label="Rodadas hoje" value={overview.today.reviewed} />
+        <Stat label="Na fila" value={overview.queued} tone={overview.queued ? 'brand' : undefined} onClick={() => go(['queue'])} />
+        <Stat label="Na última hora" value={`${overview.lastHour}/${settings.maxReviewsPerHour}`} onClick={() => go(['runs'])} />
+        <Stat label="Rodadas hoje" value={overview.today.reviewed} onClick={() => go(['runs'])} />
         <Stat label="Aprovações hoje" value={overview.today.approved} tone="ok" />
         <Stat label="Mudanças pedidas hoje" value={overview.today.changes} tone="bad" />
         <Stat label="Falhas hoje" value={overview.today.failed} tone={overview.today.failed ? 'warn' : undefined} />
@@ -161,6 +171,7 @@ export function OverviewPage() {
           { key: 'status', header: 'Estado', render: (r) => <RoundStatusBadge status={r.status} /> },
           { key: 'title', header: 'Pull request', render: (r) => <PrCell repo={r.repo} number={r.number} title={r.title} /> },
           { key: 'seq', header: 'Rodada', render: (r) => '#' + r.seq },
+          { key: 'scope', header: 'Escopo', render: (r) => <span className="text-xs">{scopeText[r.scope]}</span> },
           { key: 'decision', header: 'Decisão', render: (r) => <DecisionBadge decision={r.decision} /> },
           { key: 'agent', header: 'Agente', render: (r) => r.agent || '—' },
           { key: 'durationMs', header: 'Duração', className: 'whitespace-nowrap', render: (r) => duration(r.durationMs) },

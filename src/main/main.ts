@@ -1,6 +1,6 @@
-import { app, BrowserWindow, ipcMain, Menu, nativeImage, Notification, session, shell, Tray } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Notification, session, shell, Tray } from 'electron';
 import { execFile } from 'node:child_process';
-import { accessSync, constants, existsSync, mkdirSync } from 'node:fs';
+import { accessSync, constants, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -10,11 +10,33 @@ import { decisionLabel } from '../service/review.ts';
 import { ReviewService } from '../service/service.ts';
 import { copyLegacyDatabase, Store } from '../service/store.ts';
 import { detectUpdateKind } from '../service/update.ts';
-import type { AgentId, ListName, ListQuery, NotificationMode, RepoOverrides, RoundDetail, RoundEdits, ServiceState, Settings, UpdateStatus } from '../service/types.ts';
+import {
+  agentIds,
+  dataScopes,
+  pullActions,
+  type AgentId,
+  type ClearOptions,
+  type DataScope,
+  type DiscoverySettings,
+  type ListName,
+  type ListQuery,
+  type NotificationMode,
+  type PullAction,
+  type RepoOverrides,
+  type RoundDetail,
+  type RoundEdits,
+  type ServiceState,
+  type Settings,
+  type StorageInfo,
+  type UpdateStatus,
+} from '../service/types.ts';
 import { AUTOSTART_FLAG, replaceLegacyAutostart, setAutostart } from './autostart.ts';
 import { Updater } from './updater.ts';
 
 if (process.platform === 'linux' && process.env.LUPA_USE_GPU !== '1') app.disableHardwareAcceleration();
+const CHROMIUM_LOG_SWITCHES = ['enable-logging', 'log-level', 'v', 'vmodule'];
+const CHROMIUM_FATAL_ONLY = '3';
+if (!process.env.ELECTRON_ENABLE_LOGGING && !CHROMIUM_LOG_SWITCHES.some((name) => app.commandLine.hasSwitch(name))) app.commandLine.appendSwitch('log-level', CHROMIUM_FATAL_ONLY);
 app.setName('lupa-pr');
 if (process.env.LUPA_DATA_DIR) app.setPath('userData', join(process.env.LUPA_DATA_DIR, 'electron'));
 
@@ -127,6 +149,27 @@ function isTrustedSender(frameUrl: string | undefined) {
 }
 
 const OPEN_URL = /^https:\/\/github\.com\/(?:login\/device|[\w.-]+\/[\w.-]+(?:\/pull\/\d+(?:#[\w-]+)?|\/releases\/(?:latest|tag\/v\d+\.\d+\.\d+))?)$/;
+const DOC_URLS = new Set(['https://code.claude.com/docs/en/setup', 'https://developers.openai.com/codex/cli', 'https://ollama.com/download', 'https://cli.github.com/']);
+const MAX_SCAN_ENTRIES = 20_000;
+
+function dirSize(dir: string) {
+  let total = 0;
+  let seen = 0;
+  const walk = (path: string) => {
+    for (const entry of readdirSync(path, { withFileTypes: true })) {
+      if (++seen > MAX_SCAN_ENTRIES) return;
+      const full = join(path, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile()) total += statSync(full).size;
+    }
+  };
+  try {
+    walk(dir);
+    return total;
+  } catch {
+    return null;
+  }
+}
 
 const num = (v: unknown) => Number(v);
 const text = (v: unknown) => String(v ?? '');
@@ -136,8 +179,35 @@ const promptTarget = (v: { promptId?: unknown; focusId?: unknown } | undefined) 
   focusId: v?.focusId ? num(v.focusId) : undefined,
 });
 const strings = (v: unknown) => (Array.isArray(v) ? v.map(String) : []);
+const MAX_CLIPBOARD_CHARS = 100_000;
+const MAX_UI_ERROR_CHARS = 500;
+const agentId = (v: unknown): AgentId => {
+  if (!agentIds.includes(v as AgentId)) throw Error('Agente desconhecido.');
+  return v as AgentId;
+};
+const dataScope = (v: unknown): DataScope => {
+  if (!dataScopes.includes(v as DataScope)) throw Error('Escopo de limpeza desconhecido.');
+  return v as DataScope;
+};
+const pullAction = (v: unknown): PullAction => {
+  if (!pullActions.includes(v as PullAction)) throw Error('Ação desconhecida.');
+  return v as PullAction;
+};
+const draft = (v: unknown) => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Partial<DiscoverySettings>) : undefined);
 
-function registerIpc(service: ReviewService) {
+type Paths = { dataDir: string; dbFile: string; updatesDir: string };
+
+async function clearElectronData(scope: DataScope, paths: Paths) {
+  if (scope !== 'cache' && scope !== 'factory') return;
+  await session.defaultSession.clearCache();
+  await session.defaultSession.clearCodeCaches({});
+  if (scope !== 'factory') return;
+  await session.defaultSession.clearStorageData();
+  const update = updater?.status();
+  if (!update || !['downloading', 'ready', 'installing'].includes(update.state)) rmSync(paths.updatesDir, { recursive: true, force: true });
+}
+
+function registerIpc(service: ReviewService, paths: Paths) {
   const handlers: Record<string, (...args: never[]) => unknown> = {
     state: () => ({ ...service.state(), update: updater?.status() ?? null }),
     checkUpdate: () => updater?.check(),
@@ -154,11 +224,20 @@ function registerIpc(service: ReviewService) {
       return settings;
     },
     refreshAgents: () => service.refreshAgents(true),
-    testAgent: (id: AgentId) => service.testAgent(id),
+    rediscoverAgents: () => service.rediscoverAgents(),
+    testAgent: (id: AgentId) => service.testAgent(agentId(id)),
+    setAgentPath: (id: AgentId, path: string) => service.setAgentPath(agentId(id), text(path)),
+    setDefaultAgent: (id: AgentId) => service.setDefaultAgent(agentId(id)),
+    agentDiagnostics: (id: AgentId) => service.agentDiagnostics(agentId(id)),
     checkNow: () => service.checkNow(),
     reviewUrl: (url: string) => service.reviewUrl(text(url)),
-    rerun: (repo: string, number: number) => service.rerun({ repo: text(repo), number: num(number) }),
+    rerun: (repo: string, number: number, full?: boolean) => service.rerun({ repo: text(repo), number: num(number) }, full === true),
     ignore: (key: string, ignored: boolean) => service.ignore(text(key), ignored === true),
+    pullAction: (keys: string[], action: string, value?: number) => service.pullAction(strings(keys), pullAction(action), value === undefined ? undefined : num(value)),
+    cancel: (key: string) => service.cancel(text(key)),
+    discoveryPlan: (value?: unknown) => service.discoveryPlan(draft(value)),
+    previewDiscovery: (value?: unknown) => service.previewDiscovery(draft(value)),
+    githubDetails: () => service.githubDetails(),
     editRound: (id: number, edits: RoundEdits) => service.editRound(num(id), edits),
     publish: (id: number) => service.publish(num(id)),
     discard: (id: number) => service.discard(num(id)),
@@ -206,11 +285,38 @@ function registerIpc(service: ReviewService) {
     moveFocus: (id: number, delta: number) => service.moveFocus(num(id), num(delta)),
     deleteFocus: (id: number) => service.deleteFocus(num(id)),
     stats: () => service.stats(),
-    clearData: (kind: Parameters<ReviewService['clearData']>[0], days: number) => service.clearData(kind, num(days)),
+    storageInfo: (): StorageInfo => ({
+      dataDir: paths.dataDir,
+      dbFile: paths.dbFile,
+      profileDir: app.getPath('userData'),
+      profileBytes: dirSize(app.getPath('userData')),
+      updatesDir: paths.updatesDir,
+    }),
+    openDataDir: async () => {
+      const error = await shell.openPath(paths.dataDir);
+      if (error) throw Error(error);
+    },
+    clearData: async (scope: string, options?: ClearOptions) => {
+      const chosen = dataScope(scope);
+      const result = await service.clearData(chosen, {
+        days: options?.days === undefined ? undefined : num(options.days),
+        forgetPosted: options?.forgetPosted === true,
+        includeRepoSettings: options?.includeRepoSettings === true,
+      });
+      await clearElectronData(chosen, paths);
+      if (chosen === 'factory') updateTray(service);
+      return result;
+    },
     openUrl: (url: string) => {
-      if (!OPEN_URL.test(text(url))) throw Error('Endereço não permitido.');
+      if (!OPEN_URL.test(text(url)) && !DOC_URLS.has(text(url))) throw Error('Endereço não permitido.');
       return shell.openExternal(text(url));
     },
+    copyText: (value: string) => {
+      const content = text(value);
+      if (!content || content.length > MAX_CLIPBOARD_CHARS) throw Error('Nada para copiar.');
+      clipboard.writeText(content);
+    },
+    reportUiError: (message: string) => service.reportUiError(text(message).slice(0, MAX_UI_ERROR_CHARS)),
   };
   ipcMain.handle('call', async (event, method: string, args: unknown[]) => {
     try {
@@ -225,7 +331,7 @@ function registerIpc(service: ReviewService) {
 }
 
 function shouldNotify(mode: NotificationMode, round: RoundDetail) {
-  if (mode === 'none') return false;
+  if (mode === 'none' || round.status === 'cancelled') return false;
   if (mode === 'all') return true;
   if (round.status === 'failed') return true;
   return mode === 'important' && (round.status === 'pending' || round.decision === 'REQUEST_CHANGES');
@@ -248,7 +354,7 @@ function updateTray(service: ReviewService) {
       { type: 'separator' },
       { label: 'Abrir', click: showWindow },
       { label: 'Pendentes de você', click: () => navigate('#/pending') },
-      { label: 'Verificar agora', enabled: !settings.paused, click: () => service.checkNow() },
+      { label: settings.paused ? 'Sincronizar a lista agora' : 'Verificar agora', click: () => service.checkNow() },
       { label: settings.paused ? 'Retomar' : 'Pausar', click: () => service.updateSettings({ paused: !settings.paused }) },
       ...(update?.state === 'ready' ? [{ label: `Instalar a versão ${update.latest}`, click: () => void updater?.install() }] : []),
       { type: 'separator' },
@@ -257,10 +363,14 @@ function updateTray(service: ReviewService) {
   );
 }
 
+function dataDirectory() {
+  return process.env.LUPA_DATA_DIR || join(app.getPath('appData'), 'lupa-pr');
+}
+
 async function main() {
   await app.whenReady();
   session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
-  const dataDir = process.env.LUPA_DATA_DIR || join(app.getPath('appData'), 'lupa-pr');
+  const dataDir = dataDirectory();
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const legacyDir = join(app.getPath('appData'), 'ai-reviewer');
   const migrated = !process.env.LUPA_DATA_DIR && copyLegacyDatabase(join(legacyDir, 'reviewer.db'), join(dataDir, 'lupa.db'));
@@ -289,7 +399,7 @@ async function main() {
       quitting = true;
     },
   });
-  registerIpc(service);
+  registerIpc(service, { dataDir, dbFile: join(dataDir, 'lupa.db'), updatesDir: join(dataDir, 'updates') });
   service.on('changed', () => {
     notify();
     updateTray(service);
@@ -338,5 +448,9 @@ async function main() {
 if (isSquirrelEvent || !app.requestSingleInstanceLock()) app.quit();
 else {
   app.on('second-instance', showWindow);
-  void main();
+  main().catch((error: unknown) => {
+    const detail = error instanceof Error ? error.message : String(error);
+    dialog.showErrorBox('Não foi possível abrir o Lupa PR', `${detail}\n\nPasta de dados: ${dataDirectory()}\nConfira se a pasta existe e se você pode gravar nela.`);
+    app.exit(1);
+  });
 }

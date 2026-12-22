@@ -1,9 +1,9 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { z } from 'zod';
-import { CommandError, type Runner } from './process.ts';
-import { agentIds, type AgentAttempt, type AgentId, type AgentInfo, type AgentSetting } from './types.ts';
+import { CancelledError, checkExecutable, CommandError, isCancelled, locateExecutable, pathWith, type Located, type Runner } from './process.ts';
+import { agentIds, type AgentAttempt, type AgentId, type AgentInfo, type AgentProbe, type AgentSetting } from './types.ts';
 
 const AGENT_TIMEOUT_MS = 15 * 60_000;
 const OLLAMA_URL = 'http://127.0.0.1:11434';
@@ -22,9 +22,39 @@ export const loginCommands: Record<AgentId, string | null> = {
   ollama: null,
 };
 
+export const installUrls: Record<AgentId, string> = {
+  claude: 'https://code.claude.com/docs/en/setup',
+  codex: 'https://developers.openai.com/codex/cli',
+  ollama: 'https://ollama.com/download',
+};
+
+export const agentCapabilities: Record<AgentId, string[]> = {
+  claude: ['Resposta em JSON validada por schema', 'Roda sem ferramentas e sem MCP', 'Não guarda sessão', 'Modelo configurável'],
+  codex: ['Resposta em JSON validada por schema', 'Sandbox somente leitura, sem shell', 'Sem busca na web, plugins e apps', 'Modelo configurável'],
+  ollama: ['Roda na sua máquina, sem conta', 'Resposta em JSON por schema', 'Usa os modelos já baixados'],
+};
+
 export type JsonSchema = Record<string, unknown>;
-export type AgentCall = { agent: AgentId; prompt: string; model: string; schema: JsonSchema };
+export type AgentCall = { agent: AgentId; prompt: string; model: string; schema: JsonSchema; signal?: AbortSignal };
 export type AgentExecutor = (call: AgentCall) => Promise<unknown>;
+export type CommandResolver = (agent: AgentId) => string | null;
+
+const SECRET_PATTERNS: [RegExp, string][] = [
+  [/\b(sk|rk|pk)-[A-Za-z0-9_-]{8,}/g, '[chave oculta]'],
+  [/\bsk-ant-[A-Za-z0-9_-]{8,}/g, '[chave oculta]'],
+  [/\b(gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})/g, '[token oculto]'],
+  [/\bxox[abprs]-[A-Za-z0-9-]{8,}/g, '[token oculto]'],
+  [/\bAKIA[0-9A-Z]{16}\b/g, '[chave oculta]'],
+  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [oculto]'],
+  [/\b(api[_-]?key|token|secret|password|senha)(\s*[:=]\s*)\S+/gi, '$1$2[oculto]'],
+  [/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[e-mail oculto]'],
+];
+
+export function redact(text: string) {
+  let result = text;
+  for (const [pattern, replacement] of SECRET_PATTERNS) result = result.replace(pattern, replacement);
+  return result;
+}
 
 export type FailureKind = 'quota' | 'auth' | 'missing' | 'timeout' | 'invalid' | 'other';
 
@@ -86,8 +116,9 @@ export function parseRetryAt(text: string, now = new Date()): Date | null {
 }
 
 export function classify(label: string, detail: string, code: string, now = new Date()): AgentError {
-  const line = relevantLine(detail, code);
+  const line = redact(relevantLine(detail, code));
   if (code === 'MISSING_TOOL') return new AgentError('missing', `${label} não está instalado.`);
+  if (code === 'NOT_EXECUTABLE') return new AgentError('missing', `${label} foi encontrado, mas o arquivo não tem permissão de execução.`);
   if (code === 'UNSUPPORTED_TOOL') return new AgentError('missing', `${label} foi encontrado, mas o atalho ${detail} não pode ser executado. Instale a versão nativa (.exe).`);
   if (code === 'TIMEOUT') return new AgentError('timeout', `${label} demorou mais de 15 minutos.`);
   if (/usage limit|rate limit|quota|too many requests|429|credit/i.test(detail))
@@ -97,17 +128,25 @@ export function classify(label: string, detail: string, code: string, now = new 
   return new AgentError('other', `${label} falhou: ${line}`);
 }
 
-export function createExecutor(run: Runner, fetchImpl: Fetch = fetch): AgentExecutor {
-  return async ({ agent, prompt, model, schema }) => {
+function commandFor(agent: AgentId, resolve: CommandResolver) {
+  const path = resolve(agent);
+  return path ? { command: path, env: pathWith(dirname(path)) } : { command: agent, env: undefined };
+}
+
+export function createExecutor(run: Runner, fetchImpl: Fetch = fetch, resolve: CommandResolver = () => null): AgentExecutor {
+  return async ({ agent, prompt, model, schema, signal }) => {
     const label = agentLabels[agent];
+    if (signal?.aborted) throw new CancelledError();
     const workdir = mkdtempSync(join(tmpdir(), 'lupa-pr-'));
     const fail = (error: unknown): never => {
+      if (isCancelled(error)) throw new CancelledError();
       if (error instanceof CommandError) throw classify(label, error.detail, error.code);
       throw error;
     };
     try {
       if (agent === 'claude') {
-        const out = await run('claude', claudeArgs(model, schema), { input: prompt, cwd: workdir, timeoutMs: AGENT_TIMEOUT_MS }).catch(fail);
+        const target = commandFor('claude', resolve);
+        const out = await run(target.command, claudeArgs(model, schema), { input: prompt, cwd: workdir, timeoutMs: AGENT_TIMEOUT_MS, env: target.env, signal }).catch(fail);
         const data = claudeEnvelope.parse(JSON.parse(out));
         if (data.is_error) throw classify(label, String(data.result ?? data.subtype ?? ''), 'EXIT_1');
         return data.structured_output ?? data.result;
@@ -116,7 +155,8 @@ export function createExecutor(run: Runner, fetchImpl: Fetch = fetch): AgentExec
         const schemaFile = join(workdir, 'schema.json');
         const outputFile = join(workdir, 'output.json');
         writeFileSync(schemaFile, JSON.stringify(schema));
-        const out = await run('codex', codexArgs(model, schemaFile, outputFile), { input: prompt, cwd: workdir, timeoutMs: AGENT_TIMEOUT_MS }).catch(fail);
+        const target = commandFor('codex', resolve);
+        const out = await run(target.command, codexArgs(model, schemaFile, outputFile), { input: prompt, cwd: workdir, timeoutMs: AGENT_TIMEOUT_MS, env: target.env, signal }).catch(fail);
         if (!existsSync(outputFile)) throw classify(label, out, 'NO_OUTPUT');
         return readFileSync(outputFile, 'utf8');
       }
@@ -126,9 +166,11 @@ export function createExecutor(run: Runner, fetchImpl: Fetch = fetch): AgentExec
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ model: model || 'qwen2.5-coder:7b', prompt, stream: false, format: schema, options: { temperature: 0, num_ctx: 32768 } }),
-          signal: AbortSignal.timeout(AGENT_TIMEOUT_MS),
+          signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(AGENT_TIMEOUT_MS)]) : AbortSignal.timeout(AGENT_TIMEOUT_MS),
         });
-      } catch {
+      } catch (error) {
+        if (signal?.aborted) throw new CancelledError();
+        if (error instanceof Error && error.name === 'TimeoutError') throw new AgentError('timeout', `${label} demorou mais de 15 minutos.`);
         throw new AgentError('missing', 'Ollama não está rodando.');
       }
       if (!response.ok) throw new AgentError('other', `Ollama respondeu ${response.status}: ${(await response.text()).slice(0, 200)}`);
@@ -139,34 +181,190 @@ export function createExecutor(run: Runner, fetchImpl: Fetch = fetch): AgentExec
   };
 }
 
-export async function detectAgents(run: Runner, fetchImpl: Fetch = fetch): Promise<Omit<AgentInfo, 'cooldownUntil' | 'lastError' | 'available'>[]> {
-  const probe = async (id: AgentId) => {
-    const base = { id, label: agentLabels[id], loginCommand: loginCommands[id] };
-    if (id === 'ollama') {
-      try {
-        const response = await fetchImpl(OLLAMA_URL + '/api/tags', { signal: AbortSignal.timeout(2000) });
-        const data = z.object({ models: z.array(z.object({ name: z.string() })) }).parse(await response.json());
-        return { ...base, installed: true, authenticated: data.models.length > 0, detail: data.models.length ? data.models.map((m) => m.name).join(', ') : 'Nenhum modelo baixado' };
-      } catch {
-        return { ...base, installed: false, authenticated: false, detail: 'Não está rodando' };
-      }
-    }
-    let version: string;
+const VERSION_TIMEOUT_MS = 20_000;
+const AUTH_TIMEOUT_MS = 20_000;
+const OLLAMA_PROBE_MS = 3_000;
+
+export type DetectOptions = {
+  run: Runner;
+  fetchImpl?: Fetch;
+  settings?: AgentSetting[];
+  now?: () => Date;
+  locate?: (name: string) => Located | null;
+  check?: (file: string) => string | null;
+};
+
+const claudeAuthSchema = z.object({ loggedIn: z.boolean(), authMethod: z.string().optional(), apiProvider: z.string().optional() });
+
+const authMethodText: Record<string, string> = {
+  'claude.ai': 'conta Claude (claude.ai)',
+  oauth_token: 'token OAuth',
+  api_key: 'chave de API',
+  console: 'Claude Console',
+  bedrock: 'Amazon Bedrock',
+  vertex: 'Google Vertex AI',
+  foundry: 'Microsoft Foundry',
+};
+
+function versionError(label: string, error: unknown) {
+  if (!(error instanceof CommandError)) return `${label} falhou ao informar a versão.`;
+  if (error.code === 'TIMEOUT') return `${label} não respondeu ao --version em ${VERSION_TIMEOUT_MS / 1000} s. Pode ser a primeira execução depois de uma atualização; tente de novo.`;
+  if (error.code === 'NOT_EXECUTABLE') return `${label} foi encontrado, mas o arquivo não tem permissão de execução.`;
+  if (error.code === 'MISSING_TOOL') return `${label} foi encontrado, mas não pôde ser iniciado.`;
+  if (/env: .?node.?: No such file|node: not found|node: command not found/i.test(error.detail))
+    return `${label} precisa do Node.js, que não foi encontrado junto do executável nem no PATH.`;
+  return `${label} falhou ao informar a versão: ${redact(relevantLine(error.detail, error.code))}`;
+}
+
+async function probeCli(id: 'claude' | 'codex', options: DetectOptions, setting: AgentSetting | undefined): Promise<Partial<AgentProbe>> {
+  const label = agentLabels[id];
+  const custom = setting?.path.trim() ?? '';
+  let located: Located | null;
+  if (custom) {
+    const problem = (options.check ?? checkExecutable)(custom);
+    if (problem) return { installed: false, path: custom, source: 'custom', error: `Caminho informado para ${label}: ${problem}`, detail: 'Caminho manual inválido' };
+    located = { path: custom, source: 'custom' };
+  } else located = (options.locate ?? locateExecutable)(id);
+  if (!located) return { installed: false, error: null, detail: 'Não encontrado no PATH nem nas pastas de instalação conhecidas' };
+  const env = pathWith(dirname(located.path));
+  let version: string;
+  try {
+    version = (await options.run(located.path, ['--version'], { timeoutMs: VERSION_TIMEOUT_MS, env })).trim().split('\n')[0]?.trim() ?? '';
+  } catch (error) {
+    return { installed: true, path: located.path, source: located.source, error: versionError(label, error), detail: 'Encontrado, mas não respondeu' };
+  }
+  const versionText = (/\d+\.\d+[\w.+-]*/.exec(version)?.[0] ?? version).slice(0, 60);
+  let authenticated: boolean | null = null;
+  let authDetail: string | null = null;
+  if (id === 'claude') {
+    let out = '';
     try {
-      version = (await run(id, ['--version'], { timeoutMs: 10_000 })).trim().split('\n')[0] ?? '';
-    } catch {
-      return { ...base, installed: false, authenticated: false, detail: 'Não instalado' };
-    }
-    let authenticated = false;
-    try {
-      if (id === 'claude') authenticated = z.object({ loggedIn: z.boolean() }).parse(JSON.parse(await run('claude', ['auth', 'status'], { timeoutMs: 15_000 }))).loggedIn;
-      else authenticated = /logged in/i.test(await run('codex', ['login', 'status'], { timeoutMs: 15_000, mergeStderr: true }));
+      out = await options.run(located.path, ['auth', 'status'], { timeoutMs: AUTH_TIMEOUT_MS, env });
     } catch (error) {
-      authenticated = error instanceof CommandError && /logged in/i.test(error.detail) && !/not logged/i.test(error.detail);
+      out = error instanceof CommandError ? error.detail : '';
     }
-    return { ...base, installed: true, authenticated, detail: version };
+    const parsed = claudeAuthSchema.safeParse((() => {
+      try {
+        return JSON.parse(out.slice(out.indexOf('{')));
+      } catch {
+        return null;
+      }
+    })());
+    if (parsed.success) {
+      authenticated = parsed.data.loggedIn;
+      const method = parsed.data.authMethod ?? parsed.data.apiProvider;
+      authDetail = authenticated ? (method ? `Login com ${authMethodText[method] ?? 'outro método'}` : 'Login ativo') : 'Sem login';
+    } else authDetail = 'Não foi possível confirmar o login (versão antiga do Claude Code?).';
+  } else {
+    let out = '';
+    let ok = false;
+    try {
+      out = await options.run(located.path, ['login', 'status'], { timeoutMs: AUTH_TIMEOUT_MS, env, mergeStderr: true });
+      ok = true;
+    } catch (error) {
+      out = error instanceof CommandError ? error.detail : '';
+    }
+    if (/not logged in/i.test(out)) {
+      authenticated = false;
+      authDetail = 'Sem login';
+    } else if (/logged in/i.test(out) || ok) {
+      authenticated = /logged in/i.test(out) ? true : null;
+      authDetail = /chatgpt/i.test(out) ? 'Login com ChatGPT' : /api key/i.test(out) ? 'Login com chave de API' : authenticated ? 'Login ativo' : 'Não foi possível confirmar o login.';
+    } else authDetail = 'Não foi possível confirmar o login.';
+  }
+  return { installed: true, path: located.path, source: located.source, version: versionText || null, authenticated, authDetail, detail: version.slice(0, 120), error: null };
+}
+
+async function probeOllama(options: DetectOptions): Promise<Partial<AgentProbe>> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const located = (options.locate ?? locateExecutable)('ollama');
+  try {
+    const response = await fetchImpl(OLLAMA_URL + '/api/tags', { signal: AbortSignal.timeout(OLLAMA_PROBE_MS) });
+    const data = z.object({ models: z.array(z.object({ name: z.string() })) }).parse(await response.json());
+    let version: string | null = null;
+    try {
+      const info = z.object({ version: z.string() }).parse(await (await fetchImpl(OLLAMA_URL + '/api/version', { signal: AbortSignal.timeout(OLLAMA_PROBE_MS) })).json());
+      version = info.version.slice(0, 40);
+    } catch {
+      version = null;
+    }
+    const models = data.models.map((m) => m.name).slice(0, 100);
+    return {
+      installed: true,
+      path: located?.path ?? null,
+      source: located ? located.source : 'service',
+      version,
+      authenticated: true,
+      authDetail: 'Não precisa de login',
+      models,
+      detail: models.length ? `${models.length} modelo(s) baixado(s)` : 'Nenhum modelo baixado',
+      error: null,
+    };
+  } catch {
+    return {
+      installed: !!located,
+      path: located?.path ?? null,
+      source: located?.source ?? null,
+      authenticated: null,
+      detail: located ? 'Instalado, mas o serviço não está rodando' : 'Não encontrado e o serviço não responde em 127.0.0.1:11434',
+      error: null,
+    };
+  }
+}
+
+export async function detectAgents(options: DetectOptions): Promise<AgentProbe[]> {
+  const now = options.now ?? (() => new Date());
+  const probe = async (id: AgentId): Promise<AgentProbe> => {
+    const started = Date.now();
+    const base: AgentProbe = {
+      id,
+      label: agentLabels[id],
+      installed: false,
+      authenticated: null,
+      version: null,
+      path: null,
+      source: null,
+      detail: '',
+      error: null,
+      authDetail: null,
+      models: [],
+      checkedAt: null,
+      durationMs: null,
+      loginCommand: loginCommands[id],
+      installUrl: installUrls[id],
+      capabilities: agentCapabilities[id],
+    };
+    let found: Partial<AgentProbe>;
+    try {
+      found = id === 'ollama' ? await probeOllama(options) : await probeCli(id, options, options.settings?.find((s) => s.id === id));
+    } catch (error) {
+      found = { error: redact(`Falha inesperada ao verificar ${agentLabels[id]}: ${error instanceof Error ? error.message : String(error)}`) };
+    }
+    return { ...base, ...found, checkedAt: now().toISOString(), durationMs: Date.now() - started };
   };
-  return Promise.all(agentIds.map(probe));
+  const settled = await Promise.allSettled(agentIds.map(probe));
+  return settled.map((result, i) =>
+    result.status === 'fulfilled'
+      ? result.value
+      : {
+          id: agentIds[i]!,
+          label: agentLabels[agentIds[i]!],
+          installed: false,
+          authenticated: null,
+          version: null,
+          path: null,
+          source: null,
+          detail: '',
+          error: 'Falha inesperada na verificação.',
+          authDetail: null,
+          models: [],
+          checkedAt: now().toISOString(),
+          durationMs: null,
+          loginCommand: loginCommands[agentIds[i]!],
+          installUrl: installUrls[agentIds[i]!],
+          capabilities: agentCapabilities[agentIds[i]!],
+        },
+  );
 }
 
 export type RankedResult = { value: unknown; agent: AgentId; attempts: AgentAttempt[] };
@@ -182,19 +380,22 @@ export async function runRanked(input: {
   parse: (value: unknown) => unknown;
   onFailure: (agent: AgentId, error: AgentError) => void;
   now: Date;
+  signal?: AbortSignal;
+  onAttempt?: (agent: AgentId) => void;
 }): Promise<RankedResult & { parsed: unknown }> {
   const attempts: AgentAttempt[] = [];
   const candidates = input.order.filter((a) => {
     if (!a.enabled || input.exclude?.includes(a.id)) return false;
     const info = input.agents.find((i) => i.id === a.id);
-    if (!info?.installed || !info.authenticated) return false;
-    return !info.cooldownUntil || Date.parse(info.cooldownUntil) <= input.now.getTime();
+    return !!info?.available;
   });
   if (!candidates.length) throw new AgentError('missing', 'Nenhum agente de IA disponível. Confira a ordem e o login em Agentes.');
   let last: Error | undefined;
   for (const candidate of candidates) {
+    if (input.signal?.aborted) throw Object.assign(new CancelledError(), { attempts });
     try {
-      const value = await input.execute({ agent: candidate.id, prompt: input.prompt, model: candidate.model, schema: input.schema });
+      input.onAttempt?.(candidate.id);
+      const value = await input.execute({ agent: candidate.id, prompt: input.prompt, model: candidate.model, schema: input.schema, signal: input.signal });
       let parsed: unknown;
       try {
         parsed = input.parse(value);
@@ -204,7 +405,8 @@ export async function runRanked(input: {
       attempts.push({ agent: candidate.id, ok: true, role: input.role });
       return { value, parsed, agent: candidate.id, attempts };
     } catch (error) {
-      const agentError = error instanceof AgentError ? error : new AgentError('other', error instanceof Error ? error.message : String(error));
+      if (isCancelled(error) || input.signal?.aborted) throw Object.assign(new CancelledError(), { attempts });
+      const agentError = error instanceof AgentError ? error : new AgentError('other', redact(error instanceof Error ? error.message : String(error)));
       attempts.push({ agent: candidate.id, ok: false, error: agentError.message, role: input.role });
       input.onFailure(candidate.id, agentError);
       last = agentError;

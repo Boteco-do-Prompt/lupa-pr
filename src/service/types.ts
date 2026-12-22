@@ -6,11 +6,44 @@ export type AgentId = (typeof agentIds)[number];
 
 export type Decision = 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT';
 
-export const roundStatuses = ['running', 'pending', 'simulated', 'published', 'failed', 'discarded'] as const;
+export const roundStatuses = ['running', 'pending', 'simulated', 'published', 'failed', 'discarded', 'cancelled'] as const;
 export type RoundStatus = (typeof roundStatuses)[number];
 
-export const pullStates = ['waiting', 'reviewing', 'pending', 'simulated', 'approved', 'changes', 'commented', 'failed', 'discarded', 'closed'] as const;
+export const pullStates = ['waiting', 'reviewing', 'pending', 'simulated', 'approved', 'changes', 'commented', 'failed', 'discarded', 'cancelled', 'closed'] as const;
 export type PullState = (typeof pullStates)[number];
+
+export const discoverySources = ['direct', 'team', 'mentioned', 'assigned', 'authored', 'reviewed', 'commented', 'follow-up', 'manual'] as const;
+export type DiscoverySource = (typeof discoverySources)[number];
+
+export const eligibilityCodes = [
+  'eligible',
+  'queued',
+  'running',
+  'closed',
+  'ignored',
+  'disabled',
+  'not-matched',
+  'draft',
+  'out-of-scope',
+  'filtered',
+  'own',
+  'cancelled',
+  'analyzed',
+  'reviewed',
+  'no-changes',
+  'failed',
+  'waiting-checks',
+  'unknown',
+] as const;
+export type EligibilityCode = (typeof eligibilityCodes)[number];
+
+export type Eligibility = { code: EligibilityCode; eligible: boolean; message: string; checkedAt: string | null };
+
+export const priorities = [1, 0, -1] as const;
+export type Priority = (typeof priorities)[number];
+
+export const pullViews = ['active', 'queue', 'blocked', 'disabled', 'ignored', 'closed', 'all'] as const;
+export type PullView = (typeof pullViews)[number];
 
 export const decisionModes = ['auto', 'never-approve', 'comment-only'] as const;
 export type DecisionMode = (typeof decisionModes)[number];
@@ -61,15 +94,26 @@ export type PreparedFinding = Finding & {
   repeated: boolean;
 };
 
-export type AgentSetting = { id: AgentId; enabled: boolean; model: string };
+export type AgentSetting = { id: AgentId; enabled: boolean; model: string; path: string };
 
 export type Schedule = { enabled: boolean; days: number[]; start: string; end: string };
 
-export type Triggers = {
-  teamRequests: boolean;
-  ownPullRequests: boolean;
-  authors: string[];
+export type DiscoverySettings = {
+  direct: boolean;
+  team: boolean;
+  mentioned: boolean;
+  assigned: boolean;
+  authored: boolean;
+  participated: boolean;
+  followUp: boolean;
+  drafts: boolean;
+  orgs: string[];
+  repos: string[];
   labels: string[];
+  excludeLabels: string[];
+  authors: string[];
+  excludeAuthors: string[];
+  updatedWithinDays: number;
 };
 
 export type Settings = {
@@ -83,7 +127,8 @@ export type Settings = {
   maxComments: number;
   allowNits: boolean;
   checks: ChecksSettings;
-  triggers: Triggers;
+  discovery: DiscoverySettings;
+  incremental: boolean;
   schedule: Schedule;
   repoScope: 'all' | 'selected';
   agents: AgentSetting[];
@@ -121,22 +166,74 @@ export type PullRequest = {
   url: string;
   headSha: string;
   baseRef: string;
+  baseSha: string;
+  headRef: string;
   draft: boolean;
   open: boolean;
+  merged: boolean;
   labels: string[];
+  additions: number | null;
+  deletions: number | null;
+  changedFiles: number | null;
+  commits: number | null;
+  createdAt: string | null;
+  updatedAt: string | null;
 };
 
-export type AgentInfo = {
+export type GithubReview = { id: number; state: string; commitId: string | null; submittedAt: string | null; hasBody: boolean };
+
+export const agentStatuses = ['available', 'checking', 'missing', 'not-running', 'no-models', 'unauthenticated', 'error', 'cooldown', 'disabled'] as const;
+export type AgentStatus = (typeof agentStatuses)[number];
+
+export type AgentSource = 'custom' | 'path' | 'shell' | 'known' | 'service';
+
+export type AgentProbe = {
   id: AgentId;
   label: string;
   installed: boolean;
-  authenticated: boolean;
-  available: boolean;
+  authenticated: boolean | null;
+  version: string | null;
+  path: string | null;
+  source: AgentSource | null;
   detail: string;
+  error: string | null;
+  authDetail: string | null;
+  models: string[];
+  checkedAt: string | null;
+  durationMs: number | null;
   loginCommand: string | null;
+  installUrl: string;
+  capabilities: string[];
+};
+
+export type AgentInfo = AgentProbe & {
+  status: AgentStatus;
+  reason: string | null;
+  available: boolean;
+  enabled: boolean;
+  rank: number;
+  isDefault: boolean;
   cooldownUntil: string | null;
   lastError: string | null;
 };
+
+export type AgentCheck = { label: string; ok: boolean | null; detail: string };
+
+export type ShellPathInfo = { status: 'pending' | 'ok' | 'failed' | 'skipped'; detail: string; dirs: number };
+
+export type AgentDiagnostics = {
+  id: AgentId;
+  status: AgentStatus;
+  reason: string | null;
+  checks: AgentCheck[];
+  checkedAt: string | null;
+  durationMs: number | null;
+  shell: ShellPathInfo;
+  platform: string;
+  searched: { total: number; path: number; shell: number; known: number };
+};
+
+export type AgentTestResult = { ok: boolean; ms: number; message: string };
 
 export type AgentAttempt = { agent: AgentId; ok: boolean; error?: string; role: 'review' | 'second-opinion' };
 
@@ -148,8 +245,11 @@ export type ServiceStatus = {
   lastCheck: string | null;
   nextCheck: string | null;
   current: string | null;
+  step: string | null;
+  runningSince: string | null;
   unselectedPending: { repo: string; count: number }[];
   waitingChecks: { key: string; since: string; pending: string[] }[];
+  limitUntil: string | null;
 };
 
 export type GithubStatus = {
@@ -162,6 +262,8 @@ export type Overview = {
   today: { reviewed: number; approved: number; changes: number; failed: number };
   pending: number;
   pulls: number;
+  queued: number;
+  lastHour: number;
 };
 
 export type UiState = AppState & { update: UpdateStatus | null };
@@ -186,7 +288,17 @@ export type AppState = {
   github: GithubStatus;
   agents: AgentInfo[];
   overview: Overview;
+  counts: Record<PullView, number>;
   version: number;
+};
+
+export type QueueInfo = {
+  status: 'queued' | 'running';
+  position: number | null;
+  manual: boolean;
+  enqueuedAt: string;
+  notBefore: string | null;
+  note: string | null;
 };
 
 export type PullRow = {
@@ -196,12 +308,58 @@ export type PullRow = {
   title: string;
   author: string;
   url: string;
+  branch: string;
+  baseRef: string;
+  headSha: string;
+  draft: boolean;
+  open: boolean;
+  merged: boolean;
+  labels: string[];
+  additions: number | null;
+  deletions: number | null;
+  changedFiles: number | null;
+  commits: number | null;
+  createdAt: string | null;
+  remoteUpdatedAt: string | null;
+  syncedAt: string | null;
   state: PullState;
   decision: Decision | null;
   rounds: number;
+  lastRoundId: number | null;
   updatedAt: string;
+  reviewedSha: string | null;
+  reviewedAt: string | null;
+  reviewedState: string | null;
+  reviewedBy: 'app' | 'github' | null;
+  newCommits: boolean;
   ignored: boolean;
+  disabled: boolean;
+  priority: Priority;
+  sources: DiscoverySource[];
+  eligibility: Eligibility;
+  queue: QueueInfo | null;
 };
+
+export type GithubReviewRow = GithubReview & { prKey: string; roundId: number | null };
+
+export type QueueRow = QueueInfo & {
+  key: string;
+  repo: string;
+  number: number;
+  title: string;
+  author: string;
+  headSha: string;
+  priority: Priority;
+  startedAt: string | null;
+  eligibility: Eligibility;
+};
+
+export type RoundStep = { at: string; label: string };
+
+export const pullActions = ['ignore', 'restore', 'disable', 'enable', 'priority', 'review', 'full-review', 'cancel'] as const;
+export type PullAction = (typeof pullActions)[number];
+
+export type ActionResult = { key: string; ok: boolean; message: string };
 
 export type RoundRow = {
   id: number;
@@ -221,6 +379,9 @@ export type RoundRow = {
   error: string | null;
   promptId: number | null;
   promptName: string | null;
+  trigger: 'auto' | 'manual';
+  scope: 'full' | 'incremental';
+  outdated: boolean;
 };
 
 export type RoundDetail = RoundRow & {
@@ -234,6 +395,10 @@ export type RoundDetail = RoundRow & {
   edited: boolean;
   checks: CheckRun[];
   focuses: { slug: string; name: string }[];
+  baseSha: string | null;
+  scopeFiles: string[];
+  steps: RoundStep[];
+  finishedAt: string | null;
 };
 
 export type FindingRow = PreparedFinding & { id: number };
@@ -251,7 +416,7 @@ export type RepoRow = {
 
 export type LogRow = { id: number; at: string; level: string; message: string };
 
-export type ListName = 'pulls' | 'rounds' | 'pending' | 'repos' | 'logs' | 'findings' | 'prompts' | 'prompt-versions' | 'focuses';
+export type ListName = 'pulls' | 'rounds' | 'pending' | 'queue' | 'github-reviews' | 'repos' | 'logs' | 'findings' | 'prompts' | 'prompt-versions' | 'focuses';
 
 export type ListQuery = {
   page: number;
@@ -270,7 +435,48 @@ export type RoundEdits = {
   findings?: { id: number; severity?: Severity; title?: string; body?: string; suggestion?: string | null; remove?: boolean }[];
 };
 
-export type DataStats = { bytes: number; pulls: number; rounds: number; findings: number; logs: number; repos: number; prompts: number };
+export type DataStats = {
+  bytes: number;
+  walBytes: number;
+  pulls: number;
+  rounds: number;
+  findings: number;
+  logs: number;
+  repos: number;
+  prompts: number;
+  customPrompts: number;
+  promptVersions: number;
+  focuses: number;
+  queue: number;
+  githubReviews: number;
+  snapshots: number;
+  posted: number;
+  agentStatus: number;
+  settings: number;
+  preferences: number;
+};
+
+export const dataScopes = ['cache', 'old-rounds', 'history', 'logs', 'queue', 'synced', 'settings', 'factory'] as const;
+export type DataScope = (typeof dataScopes)[number];
+
+export type ClearOptions = { days?: number; forgetPosted?: boolean; includeRepoSettings?: boolean };
+
+export type ClearResult = { scope: DataScope; removed: number; message: string };
+
+export type StorageInfo = { dataDir: string; dbFile: string; profileDir: string; profileBytes: number | null; updatesDir: string };
+
+export type DiscoveryQuery = { source: DiscoverySource; label: string; query: string };
+
+export type DiscoveryPlan = { queries: DiscoveryQuery[]; summary: string[]; discovery: DiscoverySettings };
+
+export type DiscoveryPreview = {
+  queries: (DiscoveryQuery & { count: number; error: string | null })[];
+  pulls: { key: string; title: string; author: string; sources: DiscoverySource[]; draft: boolean; excluded: string | null }[];
+  followUp: number;
+  summary: string[];
+};
+
+export type GithubDetails = { scopes: string[] | null; rate: { resource: string; limit: number; remaining: number; reset: string }[] };
 
 export const promptKinds = ['review', 'focus', 'confirm'] as const;
 export type PromptKind = (typeof promptKinds)[number];

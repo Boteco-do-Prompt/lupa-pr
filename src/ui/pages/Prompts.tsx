@@ -440,7 +440,7 @@ export function PromptsPage() {
     <>
       <PageHeader
         title="Prompts"
-        description="Cada revisão junta o prompt base, os prompts ativos de cada foco ligado (um bloco por foco) e as regras fixas do app. O agente marca a qual foco pertence cada apontamento."
+        description="Cada revisão junta o prompt base, os dados da PR, os prompts ativos de cada foco ligado (um bloco por foco), as instruções do repositório e as regras fixas do app. O agente marca a qual foco pertence cada apontamento."
         actions={
           <>
             <Button onClick={() => setShowFinal(true)}>

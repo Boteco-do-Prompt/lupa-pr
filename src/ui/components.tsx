@@ -1,6 +1,8 @@
 import { cva, type VariantProps } from 'class-variance-authority';
 import clsx from 'clsx';
-import { useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
+import { Check as CheckIcon, Copy, MoreHorizontal, X } from 'lucide-react';
+import { useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ComponentType, type KeyboardEvent, type ReactNode } from 'react';
+import { api } from './api.ts';
 
 const buttonStyle = cva(
   'inline-flex items-center justify-center gap-2 rounded-lg font-medium transition-colors disabled:pointer-events-none disabled:opacity-50 cursor-pointer whitespace-nowrap',
@@ -61,7 +63,8 @@ export function Switch({ checked, onChange, label, id }: { checked: boolean; onC
   );
 }
 
-export const inputClass = 'h-9 w-full rounded-lg border border-line bg-bg px-3 text-sm placeholder:text-muted focus:border-brand focus:outline-none';
+export const inputBase = 'h-9 rounded-lg border border-line bg-bg px-3 text-sm placeholder:text-muted focus:border-brand focus:outline-none';
+export const inputClass = inputBase + ' w-full';
 export const textareaClass = 'w-full rounded-lg border border-line bg-bg px-3 py-2 font-mono text-[13px] placeholder:text-muted focus:border-brand focus:outline-none';
 
 export function Field({ label, hint, children, htmlFor }: { label: string; hint?: ReactNode; children: ReactNode; htmlFor?: string }) {
@@ -175,6 +178,48 @@ export function Check({ checked, onChange, label }: { checked: boolean; onChange
   );
 }
 
+const COPY_FEEDBACK_MS = 2_000;
+
+export function CopyButton({
+  text,
+  children,
+  copied = 'Copiado',
+  size,
+  variant,
+  title,
+  disabled,
+}: {
+  text: string;
+  children: ReactNode;
+  copied?: ReactNode;
+  size?: 'sm' | 'md';
+  variant?: 'primary' | 'secondary' | 'ghost' | 'danger';
+  title?: string;
+  disabled?: boolean;
+}) {
+  const [state, setState] = useState<{ kind: 'idle' | 'copied' | 'failed'; error?: string }>({ kind: 'idle' });
+  useEffect(() => {
+    if (state.kind === 'idle') return;
+    const timer = setTimeout(() => setState({ kind: 'idle' }), COPY_FEEDBACK_MS);
+    return () => clearTimeout(timer);
+  }, [state]);
+  const copy = () =>
+    api.copyText(text).then(
+      () => setState({ kind: 'copied' }),
+      (e: Error) => setState({ kind: 'failed', error: e.message }),
+    );
+  const Icon = state.kind === 'copied' ? CheckIcon : state.kind === 'failed' ? X : Copy;
+  return (
+    <Button size={size} variant={variant} disabled={disabled} title={state.kind === 'failed' ? state.error : title} onClick={copy}>
+      <Icon className={clsx('size-4', state.kind === 'copied' && 'text-ok', state.kind === 'failed' && 'text-bad')} />
+      {state.kind === 'copied' ? copied : state.kind === 'failed' ? 'Não foi possível copiar' : children}
+      <span className="sr-only" aria-live="polite">
+        {state.kind === 'copied' ? 'Copiado para a área de transferência.' : state.kind === 'failed' ? `Não foi possível copiar: ${state.error}` : ''}
+      </span>
+    </Button>
+  );
+}
+
 export function useBusy() {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null);
@@ -197,6 +242,8 @@ export function ConfirmDialog({
   confirmLabel,
   onConfirm,
   onCancel,
+  danger,
+  confirmDisabled,
 }: {
   open: boolean;
   title: string;
@@ -204,6 +251,8 @@ export function ConfirmDialog({
   confirmLabel: string;
   onConfirm: () => void;
   onCancel: () => void;
+  danger?: boolean;
+  confirmDisabled?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -226,7 +275,7 @@ export function ConfirmDialog({
         <div className="text-sm text-muted">{children}</div>
         <div className="flex justify-end gap-2">
           <Button onClick={onCancel}>Cancelar</Button>
-          <Button variant="primary" onClick={onConfirm}>
+          <Button variant={danger ? 'danger' : 'primary'} disabled={confirmDisabled} onClick={onConfirm}>
             {confirmLabel}
           </Button>
         </div>
@@ -273,4 +322,144 @@ export function Tabs<T extends string>({ value, onChange, tabs, label }: { value
       })}
     </div>
   );
+}
+
+export type MenuItem = { label: string; icon?: ComponentType<{ className?: string }>; onSelect: () => void; disabled?: boolean; danger?: boolean; hint?: string } | 'separator';
+
+const MENU_GAP = 4;
+const VIEWPORT_MARGIN = 8;
+
+export function Menu({ label, items, trigger, className, size = 'md' }: { label: string; items: MenuItem[]; trigger?: ReactNode; className?: string; size?: 'sm' | 'md' }) {
+  const [open, setOpen] = useState(false);
+  const [position, setPosition] = useState<{ top: number; left: number } | null>(null);
+  const button = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    if (!open || !button.current || !menu.current) return;
+    const anchor = button.current.getBoundingClientRect();
+    const box = menu.current.getBoundingClientRect();
+    const fitsBelow = anchor.bottom + MENU_GAP + box.height <= window.innerHeight - VIEWPORT_MARGIN;
+    setPosition({
+      top: fitsBelow ? anchor.bottom + MENU_GAP : Math.max(VIEWPORT_MARGIN, anchor.top - MENU_GAP - box.height),
+      left: Math.max(VIEWPORT_MARGIN, Math.min(anchor.right - box.width, window.innerWidth - box.width - VIEWPORT_MARGIN)),
+    });
+    menu.current.querySelector<HTMLButtonElement>('[role=menuitem]:not([disabled])')?.focus({ preventScroll: true });
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const outside = (event: Event) => {
+      const target = event.target as Node;
+      if (menu.current?.contains(target) || button.current?.contains(target)) return;
+      setOpen(false);
+    };
+    const close = () => setOpen(false);
+    document.addEventListener('mousedown', outside);
+    document.addEventListener('scroll', close, true);
+    window.addEventListener('resize', close);
+    window.addEventListener('blur', close);
+    return () => {
+      document.removeEventListener('mousedown', outside);
+      document.removeEventListener('scroll', close, true);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('blur', close);
+    };
+  }, [open]);
+
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const entries = [...(menu.current?.querySelectorAll<HTMLButtonElement>('[role=menuitem]:not([disabled])') ?? [])];
+    const index = entries.indexOf(document.activeElement as HTMLButtonElement);
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const next = event.key === 'ArrowDown' ? index + 1 : index - 1;
+      entries[(next + entries.length) % entries.length]?.focus();
+    } else if (event.key === 'Home' || event.key === 'End') {
+      event.preventDefault();
+      entries[event.key === 'Home' ? 0 : entries.length - 1]?.focus();
+    } else if (event.key === 'Escape' || event.key === 'Tab') {
+      event.preventDefault();
+      setOpen(false);
+      button.current?.focus();
+    }
+  };
+
+  return (
+    <>
+      <button
+        ref={button}
+        type="button"
+        aria-label={label}
+        title={label}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={(event) => {
+          event.stopPropagation();
+          setPosition(null);
+          setOpen(!open);
+        }}
+        className={clsx(trigger ? buttonStyle({ variant: 'secondary', size }) : 'grid size-8 cursor-pointer place-items-center rounded-lg text-muted hover:bg-soft hover:text-fg', className)}
+      >
+        {trigger ?? <MoreHorizontal className="size-4" />}
+      </button>
+      {open && (
+        <div
+          ref={menu}
+          role="menu"
+          aria-label={label}
+          onKeyDown={onKeyDown}
+          onClick={(event) => event.stopPropagation()}
+          style={{ top: position?.top ?? -9999, left: position?.left ?? -9999 }}
+          className="fixed z-50 max-h-[70vh] min-w-56 overflow-y-auto rounded-lg border border-line bg-card p-1 text-sm shadow-lg"
+        >
+          {items.map((item, index) =>
+            item === 'separator' ? (
+              <div key={'sep-' + index} role="separator" className="my-1 border-t border-line" />
+            ) : (
+              <button
+                key={item.label}
+                role="menuitem"
+                type="button"
+                disabled={item.disabled}
+                title={item.hint}
+                onClick={() => {
+                  setOpen(false);
+                  item.onSelect();
+                }}
+                className={clsx(
+                  'flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-soft focus:bg-soft focus:outline-none disabled:cursor-default disabled:opacity-50',
+                  item.danger && 'text-bad',
+                )}
+              >
+                {item.icon && <item.icon className="size-4 shrink-0" />}
+                <span className="flex-1">{item.label}</span>
+              </button>
+            ),
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
+export function Notice({ tone = 'neutral', icon, title, children, action }: { tone?: Tone; icon?: ReactNode; title: ReactNode; children?: ReactNode; action?: ReactNode }) {
+  const border = tone === 'bad' ? 'border-bad/40' : tone === 'warn' ? 'border-warn/40' : tone === 'ok' ? 'border-ok/40' : tone === 'brand' ? 'border-brand/40' : 'border-line';
+  return (
+    <div role={tone === 'bad' ? 'alert' : 'status'} className={clsx('flex items-start gap-3 rounded-xl border bg-card px-4 py-3', border)}>
+      {icon && <div className="mt-0.5 shrink-0 text-muted">{icon}</div>}
+      <div className="min-w-0 flex-1">
+        <p className="text-sm font-medium">{title}</p>
+        {children && <div className="text-sm text-muted">{children}</div>}
+      </div>
+      {action}
+    </div>
+  );
+}
+
+export function summarizeResults(results: { ok: boolean; message: string; key: string }[], verb: string) {
+  const ok = results.filter((r) => r.ok).length;
+  const failed = results.filter((r) => !r.ok);
+  if (!failed.length) return results.length === 1 ? results[0]!.message : `${verb}: ${ok} PR(s).`;
+  const reasons = failed.slice(0, 3).map((r) => `${r.key}: ${r.message}`).join('; ');
+  return `${ok} de ${results.length} PR(s) ${verb.toLowerCase()}. Não foi possível em ${failed.length}: ${reasons}${failed.length > 3 ? '…' : ''}`;
 }

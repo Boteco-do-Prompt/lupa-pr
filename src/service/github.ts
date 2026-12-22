@@ -1,11 +1,20 @@
 import { z } from 'zod';
+import type { RemoteFile } from './diff.ts';
+import type { SearchHit } from './discovery.ts';
 import { CommandError, type Runner } from './process.ts';
-import type { CheckBucket, CheckRun, PullRequest } from './types.ts';
+import type { CheckBucket, CheckRun, GithubDetails, GithubReview, PullRequest } from './types.ts';
 import type { ReviewPayload } from './review.ts';
 
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const INSTRUCTION_FILES = ['AGENTS.md', 'CLAUDE.md', '.lupa.md', '.github/copilot-instructions.md'];
 const MAX_INSTRUCTION_CHARS = 8000;
+
+const SHA = /^[0-9a-f]{40}$/;
+const SEARCH_PAGE = 100;
+const MAX_SEARCH_PAGES = 3;
+const MAX_REVIEW_PAGES = 10;
+
+const count = z.number().int().nonnegative().nullable().optional().transform((n) => n ?? null);
 
 const pullSchema = z.object({
   number: z.number().int().positive(),
@@ -13,15 +22,68 @@ const pullSchema = z.object({
   body: z.string().nullable(),
   state: z.string(),
   draft: z.boolean().optional().default(false),
+  merged: z.boolean().nullable().optional(),
+  merged_at: z.string().nullable().optional(),
   html_url: z.string(),
   user: z.object({ login: z.string() }).nullable(),
-  head: z.object({ sha: z.string().regex(/^[0-9a-f]{40}$/) }),
-  base: z.object({ ref: z.string(), repo: z.object({ full_name: z.string() }) }),
+  head: z.object({ sha: z.string().regex(SHA), ref: z.string().optional().default('') }),
+  base: z.object({ ref: z.string(), sha: z.string().optional().default(''), repo: z.object({ full_name: z.string() }) }),
   labels: z.array(z.object({ name: z.string() })).optional().default([]),
+  additions: count,
+  deletions: count,
+  changed_files: count,
+  commits: count,
+  created_at: z.string().nullable().optional(),
+  updated_at: z.string().nullable().optional(),
 });
 
 const searchSchema = z.object({
-  items: z.array(z.object({ number: z.number().int().positive(), repository_url: z.string() })),
+  total_count: z.number().optional(),
+  incomplete_results: z.boolean().optional(),
+  items: z.array(
+    z.object({
+      number: z.number().int().positive(),
+      repository_url: z.string(),
+      title: z.string().optional().default(''),
+      html_url: z.string().optional().default(''),
+      user: z.object({ login: z.string() }).nullable().optional(),
+      labels: z.array(z.object({ name: z.string() })).optional().default([]),
+      draft: z.boolean().optional().default(false),
+      updated_at: z.string().nullable().optional(),
+    }),
+  ),
+});
+
+const reviewPagesSchema = z.array(
+  z.array(
+    z.object({
+      id: z.number(),
+      user: z.object({ login: z.string() }).nullable(),
+      state: z.string(),
+      body: z.string().nullable().optional(),
+      commit_id: z.string().nullable().optional(),
+      submitted_at: z.string().nullable().optional(),
+    }),
+  ),
+);
+
+const compareSchema = z.object({
+  files: z
+    .array(
+      z.object({
+        filename: z.string(),
+        status: z.string(),
+        patch: z.string().nullable().optional(),
+        sha: z.string().nullable().optional(),
+        previous_filename: z.string().nullable().optional(),
+      }),
+    )
+    .optional()
+    .default([]),
+});
+
+const rateSchema = z.object({
+  resources: z.record(z.string(), z.object({ limit: z.number(), remaining: z.number(), reset: z.number() })),
 });
 
 const checkRunsSchema = z.array(
@@ -97,13 +159,32 @@ export class GitHub {
     return data.login;
   }
 
-  private async search(qualifier: string): Promise<PullRef[]> {
-    const q = encodeURIComponent('is:pr is:open draft:false archived:false ' + qualifier);
-    const data = searchSchema.parse(JSON.parse(await this.api(`search/issues?per_page=100&q=${q}`)));
-    return data.items.flatMap((item) => {
-      const repo = item.repository_url.replace(/^https:\/\/api\.github\.com\/repos\//, '');
-      return REPO.test(repo) ? [{ repo, number: item.number }] : [];
-    });
+  async searchPulls(query: string): Promise<{ hits: SearchHit[]; truncated: boolean }> {
+    const hits: SearchHit[] = [];
+    let truncated = false;
+    for (let page = 1; page <= MAX_SEARCH_PAGES; page++) {
+      const q = encodeURIComponent(query);
+      const data = searchSchema.parse(JSON.parse(await this.api(`search/issues?per_page=${SEARCH_PAGE}&page=${page}&q=${q}`)));
+      for (const item of data.items) {
+        const repo = item.repository_url.replace(/^https:\/\/api\.github\.com\/repos\//, '');
+        if (!REPO.test(repo)) continue;
+        hits.push({
+          repo,
+          number: item.number,
+          title: item.title,
+          author: item.user?.login ?? '',
+          labels: item.labels.map((l) => l.name),
+          draft: item.draft,
+          updatedAt: item.updated_at ?? null,
+          url: item.html_url,
+        });
+      }
+      truncated = !!data.incomplete_results;
+      const total = data.total_count ?? hits.length;
+      if (data.items.length < SEARCH_PAGE || hits.length >= total) break;
+      if (page === MAX_SEARCH_PAGES) truncated = true;
+    }
+    return { hits, truncated };
   }
 
   async checks(repo: string, sha: string): Promise<Omit<CheckRun, 'ignored'>[]> {
@@ -123,12 +204,60 @@ export class GitHub {
     return [...runs, ...statuses].sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  requested(includeTeams: boolean) {
-    return this.search(includeTeams ? 'review-requested:@me' : 'user-review-requested:@me');
+  async reviews(ref: PullRef, login: string): Promise<GithubReview[]> {
+    const repo = checkRepo(ref.repo);
+    const out = await this.api(`repos/${repo}/pulls/${ref.number}/reviews?per_page=100`, ['--paginate', '--slurp']);
+    const pages = reviewPagesSchema.parse(JSON.parse(out)).slice(0, MAX_REVIEW_PAGES);
+    const wanted = login.toLowerCase();
+    return pages
+      .flat()
+      .filter((r) => r.user?.login.toLowerCase() === wanted && r.state !== 'PENDING')
+      .map((r) => ({
+        id: r.id,
+        state: r.state,
+        commitId: r.commit_id && SHA.test(r.commit_id) ? r.commit_id : null,
+        submittedAt: r.submitted_at ?? null,
+        hasBody: !!r.body?.trim(),
+      }));
   }
 
-  authored() {
-    return this.search('author:@me');
+  async compareFiles(repo: string, base: string, head: string): Promise<RemoteFile[]> {
+    checkRepo(repo);
+    if (!SHA.test(head)) throw Error('INVALID_SHA');
+    if (!/^[\w./-]+$/.test(base) || base.includes('..')) throw Error('INVALID_REF');
+    const out = await this.api(`repos/${repo}/compare/${encodeURIComponent(base)}...${head}?per_page=100`);
+    return compareSchema.parse(JSON.parse(out)).files;
+  }
+
+  async details(): Promise<GithubDetails> {
+    let scopes: string[] | null = null;
+    try {
+      const out = await this.run('gh', ['auth', 'status', '--hostname', 'github.com'], { env: this.env(), timeoutMs: 15_000, mergeStderr: true });
+      const line = /Token scopes:\s*(.*)$/im.exec(out)?.[1];
+      if (line !== undefined) scopes = [...line.matchAll(/'([^']+)'/g)].map((m) => m[1]!).filter((x) => /^[\w:-]+$/.test(x));
+    } catch {
+      scopes = null;
+    }
+    let rate: GithubDetails['rate'] = [];
+    try {
+      const data = rateSchema.parse(JSON.parse(await this.api('rate_limit')));
+      rate = ['core', 'search', 'graphql']
+        .filter((k) => data.resources[k])
+        .map((k) => ({ resource: k, limit: data.resources[k]!.limit, remaining: data.resources[k]!.remaining, reset: new Date(data.resources[k]!.reset * 1000).toISOString() }));
+    } catch {
+      rate = [];
+    }
+    return { scopes, rate };
+  }
+
+  async rateReset(resource: 'core' | 'search'): Promise<Date | null> {
+    try {
+      const data = rateSchema.parse(JSON.parse(await this.api('rate_limit')));
+      const entry = data.resources[resource];
+      return entry && entry.remaining === 0 ? new Date(entry.reset * 1000) : null;
+    } catch {
+      return null;
+    }
   }
 
   async repositories(): Promise<string[]> {
@@ -166,19 +295,29 @@ export class GitHub {
       author: data.user?.login ?? '',
       url: data.html_url,
       headSha: data.head.sha,
+      headRef: data.head.ref,
       baseRef: data.base.ref,
+      baseSha: SHA.test(data.base.sha) ? data.base.sha : '',
       draft: data.draft,
       open: data.state === 'open',
+      merged: !!data.merged || !!data.merged_at,
       labels: data.labels.map((l) => l.name),
+      additions: data.additions,
+      deletions: data.deletions,
+      changedFiles: data.changed_files,
+      commits: data.commits,
+      createdAt: data.created_at ?? null,
+      updatedAt: data.updated_at ?? null,
     };
   }
 
-  async diff(ref: PullRef): Promise<string> {
+  async diff(ref: PullRef, signal?: AbortSignal): Promise<string> {
     const repo = checkRepo(ref.repo);
     try {
       return await this.run('gh', ['pr', 'diff', String(ref.number), '--repo', repo, '--color', 'never'], {
         env: this.env(),
         timeoutMs: 120_000,
+        signal,
       });
     } catch (error) {
       throw translate(error);

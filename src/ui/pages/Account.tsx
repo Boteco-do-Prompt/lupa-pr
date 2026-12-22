@@ -1,8 +1,86 @@
-import { CheckCircle2, CircleAlert, Copy, ExternalLink, LogIn, LogOut, RefreshCw, Unplug } from 'lucide-react';
+import { CheckCircle2, CircleAlert, ExternalLink, LogIn, LogOut, RefreshCw, Unplug } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import type { GithubDetails } from '../../service/types.ts';
 import { api } from '../api.ts';
-import { Badge, Button, ConfirmDialog, PageHeader, Row, Section, useBusy } from '../components.tsx';
+import { Badge, Button, ConfirmDialog, CopyButton, PageHeader, Row, Section, useBusy } from '../components.tsx';
 import { useAppState } from '../context.ts';
+import { relative, time } from '../format.ts';
+
+const resourceText: Record<string, string> = { core: 'API REST', search: 'Busca', graphql: 'GraphQL' };
+
+function TokenDetails() {
+  const [details, setDetails] = useState<GithubDetails | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const load = () => {
+    setLoading(true);
+    api
+      .githubDetails()
+      .then((d) => {
+        setDetails(d);
+        setError(null);
+      })
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setLoading(false));
+  };
+  useEffect(load, []);
+  const scopes = details?.scopes;
+  const missing = scopes ? ['repo', 'read:org'].filter((s) => !scopes.includes(s)) : [];
+  return (
+    <Section
+      title="Permissões e limites da API"
+      description="O token fica com o gh; o app só lê os escopos e quanto ainda resta da cota. O token nunca aparece aqui."
+      actions={
+        <Button size="sm" disabled={loading} onClick={load}>
+          <RefreshCw className="size-4" />
+          Atualizar
+        </Button>
+      }
+    >
+      {error && <p className="text-sm text-bad">{error}</p>}
+      {details && (
+        <>
+          <Row title="Escopos do token" description={scopes === null ? 'O gh não informou os escopos (tokens de granularidade fina não listam escopos).' : undefined}>
+            <div className="flex flex-wrap justify-end gap-1">
+              {scopes?.map((s) => (
+                <Badge key={s}>{s}</Badge>
+              ))}
+            </div>
+          </Row>
+          {missing.length > 0 && (
+            <p className="text-sm text-warn">
+              Faltam escopos: {missing.join(', ')}. Sem <code>repo</code> o app não lê repositórios privados; sem <code>read:org</code> não acha pedidos de revisão para equipes. Rode{' '}
+              <code>gh auth refresh -s {missing.join(',')}</code> no terminal.
+            </p>
+          )}
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="text-left text-xs text-muted">
+                <th className="py-1 font-medium">Recurso</th>
+                <th className="py-1 font-medium">Restante</th>
+                <th className="py-1 font-medium">Renova</th>
+              </tr>
+            </thead>
+            <tbody>
+              {details.rate.map((r) => (
+                <tr key={r.resource} className="border-t border-line">
+                  <td className="py-1.5">{resourceText[r.resource] ?? r.resource}</td>
+                  <td className={'py-1.5 ' + (r.remaining < r.limit * 0.1 ? 'text-warn' : '')}>
+                    {r.remaining} de {r.limit}
+                  </td>
+                  <td className="py-1.5 text-muted" title={time(r.reset)}>
+                    {relative(r.reset)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="text-xs text-muted">A busca de PRs gasta da cota “Busca” (30 por minuto). Se ela acabar, o app espera a renovação sozinho e avisa no Painel.</p>
+        </>
+      )}
+    </Section>
+  );
+}
 
 const stateText = {
   connected: 'Conectada',
@@ -45,14 +123,15 @@ export function AccountPage() {
         {github.state === 'missing-gh' && <p className="text-sm text-muted">Instale o GitHub CLI (pacote <code>gh</code>) e volte aqui.</p>}
       </Section>
 
+      {connected && <TokenDetails />}
+
       {flow && (
         <Section title="Conclua o login no navegador" description="Abra a página do GitHub e digite o código abaixo. Esta tela atualiza sozinha quando você autorizar.">
           <div className="flex flex-wrap items-center gap-3">
             <code className="rounded-lg bg-soft px-4 py-2 text-2xl font-semibold tracking-widest">{flow.code}</code>
-            <Button size="sm" onClick={() => navigator.clipboard.writeText(flow.code)}>
-              <Copy className="size-4" />
+            <CopyButton size="sm" text={flow.code} copied="Código copiado">
               Copiar código
-            </Button>
+            </CopyButton>
             <Button size="sm" variant="primary" onClick={() => api.openUrl(flow.url)}>
               <ExternalLink className="size-4" />
               Abrir github.com/login/device

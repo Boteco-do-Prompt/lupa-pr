@@ -1,3 +1,5 @@
+import type { PullRequest } from '../src/service/types.ts';
+
 export const sampleDiff = [
   'diff --git a/src/price.ts b/src/price.ts',
   'index 1111111..2222222 100644',
@@ -17,3 +19,29 @@ export const sampleDiff = [
   '+{"a":2}',
   '',
 ].join('\n');
+
+export function samplePull(over: Partial<PullRequest> = {}): PullRequest {
+  return {
+    repo: 'o/r',
+    number: 7,
+    title: 't',
+    body: '',
+    author: 'a',
+    url: '',
+    headSha: 'a'.repeat(40),
+    headRef: 'feature',
+    baseRef: 'main',
+    baseSha: '',
+    draft: false,
+    open: true,
+    merged: false,
+    labels: [],
+    additions: null,
+    deletions: null,
+    changedFiles: null,
+    commits: null,
+    createdAt: null,
+    updatedAt: null,
+    ...over,
+  };
+}

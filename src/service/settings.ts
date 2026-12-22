@@ -7,6 +7,7 @@ import {
   publishModes,
   type AgentSetting,
   type ChecksSettings,
+  type DiscoverySettings,
   type RepoOverrides,
   type Settings,
 } from './types.ts';
@@ -14,10 +15,28 @@ import {
 const defaultChecks: ChecksSettings = { enabled: true, onFailure: 'no-approve', waitPending: true, maxWaitMinutes: 60, ignored: [] };
 
 const defaultAgents: AgentSetting[] = [
-  { id: 'claude', enabled: true, model: '' },
-  { id: 'codex', enabled: true, model: '' },
-  { id: 'ollama', enabled: true, model: 'qwen2.5-coder:7b' },
+  { id: 'claude', enabled: true, model: '', path: '' },
+  { id: 'codex', enabled: true, model: '', path: '' },
+  { id: 'ollama', enabled: true, model: 'qwen2.5-coder:7b', path: '' },
 ];
+
+export const defaultDiscovery: DiscoverySettings = {
+  direct: true,
+  team: true,
+  mentioned: false,
+  assigned: false,
+  authored: false,
+  participated: false,
+  followUp: true,
+  drafts: false,
+  orgs: [],
+  repos: [],
+  labels: [],
+  excludeLabels: [],
+  authors: [],
+  excludeAuthors: [],
+  updatedWithinDays: 0,
+};
 
 export const defaultSettings: Settings = {
   paused: false,
@@ -30,7 +49,8 @@ export const defaultSettings: Settings = {
   maxComments: 10,
   allowNits: false,
   checks: defaultChecks,
-  triggers: { teamRequests: true, ownPullRequests: false, authors: [], labels: [] },
+  discovery: defaultDiscovery,
+  incremental: true,
   schedule: { enabled: false, days: [1, 2, 3, 4, 5], start: '09:00', end: '18:00' },
   repoScope: 'all',
   agents: defaultAgents,
@@ -63,10 +83,41 @@ const checksSchema = z.object({
   ignored: z.array(z.unknown()).transform((items) => [...new Set(items.filter((x): x is string => typeof x === 'string').map((x) => x.trim()).filter(Boolean))].slice(0, 100)).catch([]),
 });
 
+const ownerName = /^[A-Za-z0-9_.-]{1,100}$/;
+const repoName = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const matching = (max: number, pattern: RegExp) =>
+  z.array(z.unknown()).transform((items) => [
+    ...new Set(items.filter((x): x is string => typeof x === 'string').map((x) => x.trim()).filter((x) => pattern.test(x) && !x.includes('..'))),
+  ].slice(0, max));
+
+const discoverySchema = z.object({
+  direct: z.boolean().catch(defaultDiscovery.direct),
+  team: z.boolean().catch(defaultDiscovery.team),
+  mentioned: z.boolean().catch(defaultDiscovery.mentioned),
+  assigned: z.boolean().catch(defaultDiscovery.assigned),
+  authored: z.boolean().catch(defaultDiscovery.authored),
+  participated: z.boolean().catch(defaultDiscovery.participated),
+  followUp: z.boolean().catch(defaultDiscovery.followUp),
+  drafts: z.boolean().catch(defaultDiscovery.drafts),
+  orgs: matching(50, ownerName).catch([]),
+  repos: matching(100, repoName).catch([]),
+  labels: list(100).catch([]),
+  excludeLabels: list(100).catch([]),
+  authors: list(100).catch([]),
+  excludeAuthors: list(100).catch([]),
+  updatedWithinDays: z.number().finite().transform((n) => Math.round(Math.min(365, Math.max(0, n)))).catch(0),
+});
+
+const agentPath = z
+  .string()
+  .transform((s) => s.trim().slice(0, 1000))
+  .refine((s) => !/[\0\n\r]/.test(s))
+  .catch('');
+
 const agentsSchema = z.array(z.unknown()).transform((items): AgentSetting[] => {
   const seen = new Map<string, AgentSetting>();
   for (const item of items) {
-    const parsed = z.object({ id: z.enum(agentIds), enabled: z.boolean().catch(true), model: text(100).catch('') }).safeParse(item);
+    const parsed = z.object({ id: z.enum(agentIds), enabled: z.boolean().catch(true), model: text(100).catch(''), path: agentPath.optional().transform((v) => v ?? '') }).safeParse(item);
     if (parsed.success && !seen.has(parsed.data.id)) seen.set(parsed.data.id, parsed.data);
   }
   for (const agent of defaultAgents) if (!seen.has(agent.id)) seen.set(agent.id, agent);
@@ -84,14 +135,8 @@ const schema = z.object({
   maxComments: int(0, 50).catch(defaultSettings.maxComments),
   allowNits: z.boolean().catch(false),
   checks: checksSchema.catch(defaultChecks),
-  triggers: z
-    .object({
-      teamRequests: z.boolean().catch(true),
-      ownPullRequests: z.boolean().catch(false),
-      authors: list(100).catch([]),
-      labels: list(100).catch([]),
-    })
-    .catch(defaultSettings.triggers),
+  discovery: discoverySchema.catch(defaultDiscovery),
+  incremental: z.boolean().catch(true),
   schedule: z
     .object({
       enabled: z.boolean().catch(false),
@@ -117,11 +162,27 @@ const schema = z.object({
 
 const LEGACY_FOOTER = 'Revisão gerada automaticamente por IA (AI Reviewer).';
 
+export const LEGACY_SETTING_KEYS = ['publish', 'triggers', 'focus'];
+
+function discoveryFromTriggers(raw: unknown): Partial<DiscoverySettings> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const legacy = raw as { teamRequests?: unknown; ownPullRequests?: unknown; authors?: unknown; labels?: unknown };
+  return {
+    ...defaultDiscovery,
+    team: typeof legacy.teamRequests === 'boolean' ? legacy.teamRequests : defaultDiscovery.team,
+    authored: typeof legacy.ownPullRequests === 'boolean' ? legacy.ownPullRequests : defaultDiscovery.authored,
+    authors: Array.isArray(legacy.authors) ? (legacy.authors as string[]) : [],
+    labels: Array.isArray(legacy.labels) ? (legacy.labels as string[]) : [],
+  };
+}
+
 export function normalizeSettings(raw: Record<string, unknown>): Settings {
   const filled: Record<string, unknown> = { ...defaultSettings };
   for (const [key, value] of Object.entries(raw)) if (key in defaultSettings && value !== undefined) filled[key] = value;
   if (raw.publish === true && raw.publishMode === undefined) filled.publishMode = 'auto';
   if (raw.footer === LEGACY_FOOTER) filled.footer = defaultSettings.footer;
+  if (raw.discovery === undefined && raw.triggers !== undefined) filled.discovery = discoveryFromTriggers(raw.triggers) ?? defaultDiscovery;
+  if (filled.discovery && typeof filled.discovery === 'object') filled.discovery = { ...defaultDiscovery, ...(filled.discovery as object) };
   const legacyFocus = raw.focus as { nits?: unknown } | undefined;
   if (raw.allowNits === undefined && typeof legacyFocus?.nits === 'boolean') filled.allowNits = legacyFocus.nits;
   return schema.parse(filled) as Settings;

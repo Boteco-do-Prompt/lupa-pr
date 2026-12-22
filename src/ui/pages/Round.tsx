@@ -1,11 +1,11 @@
-import { CheckCircle2, CircleX, ExternalLink, Pencil, RefreshCw, Send, Trash2, XCircle } from 'lucide-react';
+import { Ban, CheckCircle2, CircleX, ExternalLink, Pencil, RefreshCw, ScanSearch, Send, Trash2, XCircle } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { severities, type CheckBucket, type CheckRun, type Decision, type FindingRow, type RoundDetail, type Severity } from '../../service/types.ts';
 import { api } from '../api.ts';
 import { Badge, Button, Card, ConfirmDialog, Field, inputClass, Modal, Section, Select, textareaClass, useBusy } from '../components.tsx';
 import { useAppState, useCrumbs } from '../context.ts';
 import { DataTable } from '../DataTable.tsx';
-import { checkBucketText, decisionText, duration, options, severityText, time } from '../format.ts';
+import { checkBucketText, decisionText, duration, options, severityText, sha, time, triggerText } from '../format.ts';
 import { href } from '../router.ts';
 import { DecisionBadge, RoundStatusBadge, SeverityBadge } from '../Status.tsx';
 
@@ -63,7 +63,7 @@ export function RoundPage({ id }: { id: number }) {
   const [decision, setDecision] = useState<Decision>('COMMENT');
   const [editing, setEditing] = useState<FindingRow | null>(null);
   const [removing, setRemoving] = useState<FindingRow | null>(null);
-  const [confirm, setConfirm] = useState<'publish' | 'discard' | null>(null);
+  const [confirm, setConfirm] = useState<'publish' | 'discard' | 'cancel' | null>(null);
   const { busy, run, note } = useBusy();
 
   useCrumbs(round ? [{ label: 'Revisão' }, { label: 'Pull requests', href: href(['pulls']) }, { label: round.prKey, href: href(['pull', round.prKey]) }, { label: `Rodada #${round.seq}` }] : [{ label: 'Rodada' }]);
@@ -94,12 +94,17 @@ export function RoundPage({ id }: { id: number }) {
               <a className="hover:underline" href={href(['pull', round.prKey])}>
                 {round.repo}#{round.number}
               </a>{' '}
-              · rodada #{round.seq} · commit <code>{round.headSha.slice(0, 7)}</code> · {time(round.startedAt)} · {duration(round.durationMs)}
+              · rodada #{round.seq} · commit <code>{sha(round.headSha)}</code> · {time(round.startedAt)} · {duration(round.durationMs)}
             </p>
             <h1 className="mt-1 text-xl font-semibold">{round.title}</h1>
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <RoundStatusBadge status={round.status} />
               <DecisionBadge decision={round.decision} />
+              <Badge tone={round.scope === 'incremental' ? 'brand' : 'neutral'}>
+                {round.scope === 'incremental' ? `Incremental desde ${sha(round.baseSha)}` : 'Revisão completa'}
+              </Badge>
+              <Badge>{triggerText[round.trigger]}</Badge>
+              {round.outdated && <Badge tone="warn">A PR já tem commits mais novos</Badge>}
               {round.edited && <Badge>Editada</Badge>}
               {round.agent && <span className="text-xs text-muted">por {round.agent}</span>}
               {round.promptName && (
@@ -133,11 +138,23 @@ export function RoundPage({ id }: { id: number }) {
                 Descartar
               </Button>
             )}
-            {(round.status === 'failed' || round.status === 'discarded' || round.status === 'published') && (
-              <Button disabled={busy} onClick={() => run(() => api.rerun(round.repo, round.number), 'Nova rodada adicionada à fila.')}>
-                <RefreshCw className="size-4" />
-                Revisar de novo
+            {round.status === 'running' && (
+              <Button variant="danger" disabled={busy} onClick={() => setConfirm('cancel')}>
+                <Ban className="size-4" />
+                Cancelar
               </Button>
+            )}
+            {round.status !== 'running' && round.status !== 'pending' && (
+              <>
+                <Button disabled={busy} onClick={() => run(() => api.rerun(round.repo, round.number), 'Nova rodada adicionada à fila.')} title="Incremental quando houver uma revisão anterior.">
+                  <RefreshCw className="size-4" />
+                  Revisar de novo
+                </Button>
+                <Button variant="ghost" disabled={busy} onClick={() => run(() => api.rerun(round.repo, round.number, true), 'Revisão completa adicionada à fila.')} title="Analisa o diff inteiro.">
+                  <ScanSearch className="size-4" />
+                  Completa
+                </Button>
+              </>
             )}
           </div>
         </div>
@@ -148,10 +165,53 @@ export function RoundPage({ id }: { id: number }) {
         <Card className="border-bad/40 p-5">
           <p className="text-sm font-medium text-bad">A rodada falhou</p>
           <p className="mt-1 text-sm">{round.error}</p>
+          <p className="mt-1 text-xs text-muted">O app tenta de novo sozinho com espera crescente (até 3 vezes por commit). “Revisar de novo” tenta agora.</p>
         </Card>
       )}
 
-      {round.status !== 'failed' && round.status !== 'running' && (
+      {round.status === 'cancelled' && (
+        <Card className="p-5">
+          <p className="text-sm font-medium">A rodada foi cancelada</p>
+          <p className="mt-1 text-sm">{round.error ?? 'Interrompida antes de terminar.'}</p>
+          <p className="mt-1 text-xs text-muted">Nada foi publicado. Cancelamentos não contam como falha.</p>
+        </Card>
+      )}
+
+      {(round.scope === 'incremental' || round.steps.length > 0) && (
+        <Section title="Execução" description={round.scope === 'incremental' ? `Só o que mudou desde ${sha(round.baseSha)}: ${round.scopeFiles.length} arquivo(s).` : undefined}>
+          {round.scope === 'incremental' && round.scopeFiles.length > 0 && (
+            <p className="flex flex-wrap gap-1">
+              {round.scopeFiles.slice(0, 30).map((f) => (
+                <code key={f} className="rounded bg-soft px-1.5 py-0.5 text-xs">
+                  {f}
+                </code>
+              ))}
+              {round.scopeFiles.length > 30 && <span className="text-xs text-muted">+{round.scopeFiles.length - 30}</span>}
+            </p>
+          )}
+          {round.steps.length > 0 && (
+            <ol className="relative flex flex-col gap-2 border-l border-line pl-4">
+              {round.steps.map((step, i) => {
+                const next = round.steps[i + 1];
+                const spent = next ? Date.parse(next.at) - Date.parse(step.at) : round.status === 'running' ? null : round.finishedAt ? Date.parse(round.finishedAt) - Date.parse(step.at) : null;
+                return (
+                  <li key={i} className="text-sm">
+                    <span className="absolute -left-1.5 mt-1.5 size-3 rounded-full border-2 border-card bg-brand" aria-hidden />
+                    <span className="font-medium">{step.label}</span>
+                    <span className="text-xs text-muted">
+                      {' '}
+                      · {time(step.at)}
+                      {spent !== null && spent >= 0 && i < round.steps.length - 1 && ` · ${duration(spent)}`}
+                    </span>
+                  </li>
+                );
+              })}
+            </ol>
+          )}
+        </Section>
+      )}
+
+      {round.status !== 'failed' && round.status !== 'running' && round.status !== 'cancelled' && (
         <Section
           title="Resumo e decisão"
           description={editable ? 'Você pode ajustar o texto e a decisão antes de publicar.' : undefined}
@@ -190,7 +250,7 @@ export function RoundPage({ id }: { id: number }) {
         </Section>
       )}
 
-      {round.status !== 'running' && round.status !== 'failed' && (
+      {round.status !== 'running' && round.status !== 'failed' && round.status !== 'cancelled' && (
         <DataTable<FindingRow>
           title="Apontamentos"
           source="findings"
@@ -342,6 +402,19 @@ export function RoundPage({ id }: { id: number }) {
         A revisão será enviada em seu nome para {round.repo}#{round.number} com a decisão “{round.decision ? decisionText[round.decision] : '—'}”.
       </ConfirmDialog>
       <ConfirmDialog
+        open={confirm === 'cancel'}
+        danger
+        title="Cancelar esta revisão?"
+        confirmLabel="Cancelar revisão"
+        onCancel={() => setConfirm(null)}
+        onConfirm={() => {
+          setConfirm(null);
+          void run(() => api.cancel(round.prKey), 'Cancelamento pedido.');
+        }}
+      >
+        O agente é interrompido e nada é publicado. O commit atual só volta à fila com um novo commit ou com “Revisar agora”.
+      </ConfirmDialog>
+      <ConfirmDialog
         open={confirm === 'discard'}
         title="Descartar esta rodada?"
         confirmLabel="Descartar"
@@ -351,7 +424,7 @@ export function RoundPage({ id }: { id: number }) {
           void run(() => api.discard(round.id), 'Rodada descartada.');
         }}
       >
-        Nada será publicado. A PR só volta a ser revisada com um novo commit ou com “Revisar de novo”.
+        Nada será publicado. A PR só volta a ser revisada sozinha quando houver mudança nova, ou com “Revisar de novo”.
       </ConfirmDialog>
     </>
   );

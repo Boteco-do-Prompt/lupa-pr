@@ -15,27 +15,27 @@ import {
 export const reviewJsonSchema = {
   type: 'object',
   additionalProperties: false,
-  required: ['summary', 'findings'],
+  required: ['findings', 'summary'],
   properties: {
-    summary: { type: 'string' },
     findings: {
       type: 'array',
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['path', 'line', 'severity', 'title', 'body', 'suggestion', 'confidence', 'focus'],
+        required: ['path', 'line', 'title', 'body', 'suggestion', 'focus', 'severity', 'confidence'],
         properties: {
           path: { type: 'string' },
           line: { type: ['integer', 'null'] },
-          severity: { type: 'string', enum: [...severities] },
           title: { type: 'string' },
           body: { type: 'string' },
           suggestion: { type: ['string', 'null'] },
-          confidence: { type: 'number' },
           focus: { type: ['string', 'null'] },
+          severity: { type: 'string', enum: [...severities] },
+          confidence: { type: 'number' },
         },
       },
     },
+    summary: { type: 'string' },
   },
 } as const;
 
@@ -163,8 +163,8 @@ export const confirmationJsonSchema = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['index', 'confirmed', 'reason'],
-        properties: { index: { type: 'integer' }, confirmed: { type: 'boolean' }, reason: { type: 'string' } },
+        required: ['index', 'reason', 'confirmed'],
+        properties: { index: { type: 'integer' }, reason: { type: 'string' }, confirmed: { type: 'boolean' } },
       },
     },
   },

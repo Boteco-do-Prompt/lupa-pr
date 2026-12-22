@@ -1,9 +1,9 @@
 import clsx from 'clsx';
-import { CheckCircle2, CircleAlert, CircleX, Clock, Loader2, MessageSquare } from 'lucide-react';
-import type { AppState, Decision, PullState, RoundStatus, ServiceState, Severity } from '../service/types.ts';
+import { ArrowDown, ArrowUp, CheckCircle2, CircleAlert, CircleX, Clock, Loader2, MessageSquare } from 'lucide-react';
+import type { AgentStatus, AppState, Decision, DiscoverySource, Eligibility, EligibilityCode, Priority, PullState, RoundStatus, ServiceState, Severity } from '../service/types.ts';
 import { Badge, type Tone } from './components.tsx';
 import { Mascot, serviceMood } from './Mascot.tsx';
-import { decisionText, pullStateText, roundStatusText, severityText } from './format.ts';
+import { agentStatusText, decisionText, eligibilityText, priorityText, pullStateText, roundStatusText, severityText, sourceText } from './format.ts';
 
 const serviceBadge: Record<ServiceState, { tone: Tone; label: string }> = {
   idle: { tone: 'ok', label: 'Ativo' },
@@ -36,6 +36,7 @@ const pullTone: Record<PullState, Tone> = {
   commented: 'neutral',
   failed: 'warn',
   discarded: 'neutral',
+  cancelled: 'neutral',
   closed: 'neutral',
 };
 
@@ -50,7 +51,7 @@ export function PullStateBadge({ state }: { state: PullState }) {
   );
 }
 
-const roundTone: Record<RoundStatus, Tone> = { running: 'brand', pending: 'brand', simulated: 'neutral', published: 'ok', failed: 'warn', discarded: 'neutral' };
+const roundTone: Record<RoundStatus, Tone> = { running: 'brand', pending: 'brand', simulated: 'neutral', published: 'ok', failed: 'warn', discarded: 'neutral', cancelled: 'neutral' };
 
 export function RoundStatusBadge({ status }: { status: RoundStatus }) {
   return (
@@ -78,4 +79,82 @@ const severityTone: Record<Severity, Tone> = { blocker: 'bad', major: 'warn', mi
 
 export function SeverityBadge({ severity }: { severity: Severity }) {
   return <Badge tone={severityTone[severity]}>{severityText[severity]}</Badge>;
+}
+
+const eligibilityTone: Record<EligibilityCode, Tone> = {
+  eligible: 'brand',
+  queued: 'brand',
+  running: 'brand',
+  closed: 'neutral',
+  ignored: 'neutral',
+  disabled: 'neutral',
+  'not-matched': 'neutral',
+  draft: 'neutral',
+  'out-of-scope': 'neutral',
+  filtered: 'neutral',
+  own: 'neutral',
+  cancelled: 'warn',
+  analyzed: 'ok',
+  reviewed: 'ok',
+  'no-changes': 'ok',
+  failed: 'bad',
+  'waiting-checks': 'warn',
+  unknown: 'neutral',
+};
+
+export function EligibilityBadge({ eligibility }: { eligibility: Eligibility }) {
+  return (
+    <span title={eligibility.message}>
+      <Badge tone={eligibilityTone[eligibility.code]}>
+        {eligibility.code === 'running' && <Loader2 className="size-3.5 animate-spin" />}
+        {eligibilityText[eligibility.code]}
+      </Badge>
+    </span>
+  );
+}
+
+export function PriorityBadge({ priority, quiet }: { priority: Priority; quiet?: boolean }) {
+  if (priority === 0) return quiet ? null : <Badge>Normal</Badge>;
+  return (
+    <Badge tone={priority > 0 ? 'brand' : 'neutral'}>
+      {priority > 0 ? <ArrowUp className="size-3.5" /> : <ArrowDown className="size-3.5" />}
+      {priorityText(priority)}
+    </Badge>
+  );
+}
+
+export function SourceList({ sources, max = 2 }: { sources: DiscoverySource[]; max?: number }) {
+  if (!sources.length) return <span className="text-xs text-muted">—</span>;
+  const shown = sources.slice(0, max);
+  return (
+    <span className="flex flex-wrap gap-1" title={sources.map((s) => sourceText[s]).join(', ')}>
+      {shown.map((s) => (
+        <Badge key={s}>{sourceText[s]}</Badge>
+      ))}
+      {sources.length > max && <Badge>+{sources.length - max}</Badge>}
+    </span>
+  );
+}
+
+const agentTone: Record<AgentStatus, Tone> = {
+  available: 'ok',
+  checking: 'neutral',
+  missing: 'neutral',
+  'not-running': 'warn',
+  'no-models': 'warn',
+  unauthenticated: 'warn',
+  error: 'bad',
+  cooldown: 'warn',
+  disabled: 'neutral',
+};
+
+export function AgentStatusBadge({ status }: { status: AgentStatus }) {
+  return (
+    <Badge tone={agentTone[status]}>
+      {status === 'checking' && <Loader2 className="size-3.5 animate-spin" />}
+      {status === 'available' && <CheckCircle2 className="size-3.5" />}
+      {status === 'error' && <CircleX className="size-3.5" />}
+      {agentStatusText[status]}
+    </Badge>
+  );
 }

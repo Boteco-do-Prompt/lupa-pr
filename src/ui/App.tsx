@@ -7,12 +7,15 @@ import {
   Database,
   FolderGit2,
   GitPullRequest,
+  History,
   KeyRound,
   LayoutDashboard,
+  ListOrdered,
   MessageSquareText,
   PanelLeft,
   Pause,
   Play,
+  Radar,
   ScrollText,
   SlidersHorizontal,
   SunMoon,
@@ -21,10 +24,12 @@ import { useCallback, useEffect, useState, type ComponentType } from 'react';
 import type { AppState, UiState } from '../service/types.ts';
 import { api } from './api.ts';
 import { Button } from './components.tsx';
+import { ErrorToasts, PageBoundary, useUiErrors } from './errors.tsx';
 import { AppContext, CrumbContext, type Crumb } from './context.ts';
 import { AccountPage } from './pages/Account.tsx';
 import { AgentsPage } from './pages/Agents.tsx';
 import { DataPage } from './pages/Data.tsx';
+import { DiscoveryPage } from './pages/Discovery.tsx';
 import { LogsPage } from './pages/Logs.tsx';
 import { OverviewPage } from './pages/Overview.tsx';
 import { PendingPage } from './pages/Pending.tsx';
@@ -33,9 +38,11 @@ import { PromptPage } from './pages/Prompt.tsx';
 import { PromptsPage } from './pages/Prompts.tsx';
 import { PullPage } from './pages/Pull.tsx';
 import { PullsPage } from './pages/Pulls.tsx';
+import { QueuePage } from './pages/Queue.tsx';
 import { ReposPage } from './pages/Repos.tsx';
 import { RoundPage } from './pages/Round.tsx';
 import { RulesPage } from './pages/Rules.tsx';
+import { RunsPage } from './pages/Runs.tsx';
 import { href, useRoute } from './router.ts';
 import { Logo } from './Mascot.tsx';
 import { ServiceBadge } from './Status.tsx';
@@ -48,12 +55,15 @@ const groups: { label: string; items: NavItem[] }[] = [
     items: [
       { id: 'overview', label: 'Painel', icon: LayoutDashboard },
       { id: 'pulls', label: 'Pull requests', icon: GitPullRequest },
+      { id: 'queue', label: 'Fila', icon: ListOrdered, badge: (s) => s.overview.queued },
+      { id: 'runs', label: 'Execuções', icon: History },
       { id: 'pending', label: 'Pendentes de você', icon: Clock, badge: (s) => s.overview.pending },
     ],
   },
   {
     label: 'Configuração',
     items: [
+      { id: 'discovery', label: 'Descoberta de PRs', icon: Radar },
       { id: 'repos', label: 'Repositórios', icon: FolderGit2 },
       { id: 'agents', label: 'Agentes', icon: Bot },
       { id: 'account', label: 'Conta GitHub', icon: KeyRound },
@@ -84,6 +94,12 @@ function Page({ path }: { path: string[] }) {
       return <RoundPage id={Number(id)} />;
     case 'pending':
       return <PendingPage />;
+    case 'queue':
+      return <QueuePage />;
+    case 'runs':
+      return <RunsPage />;
+    case 'discovery':
+      return <DiscoveryPage />;
     case 'repos':
       return <ReposPage />;
     case 'agents':
@@ -119,6 +135,7 @@ export function App() {
   const [extra, setExtra] = useState<Crumb[]>([]);
   const route = useRoute();
   const page = route.path[0] ?? 'overview';
+  const uiErrors = useUiErrors();
 
   const refresh = useCallback(() => {
     api
@@ -235,11 +252,14 @@ export function App() {
             </header>
             <main className="flex-1 overflow-y-auto">
               <div className="mx-auto flex w-full max-w-[1600px] flex-col gap-5 px-6 py-6">
-                <Page path={route.path} />
+                <PageBoundary key={route.path.join('/')}>
+                  <Page path={route.path} />
+                </PageBoundary>
               </div>
             </main>
           </div>
         </div>
+        <ErrorToasts errors={uiErrors.errors} onDismiss={uiErrors.dismiss} />
       </CrumbContext.Provider>
     </AppContext.Provider>
   );

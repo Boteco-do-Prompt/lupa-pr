@@ -21,23 +21,22 @@ const MAX_LENGTH = 50_000;
 
 const frameItems: Record<PromptKind, string[]> = {
   focus: [
-    'Este texto entra no bloco do seu foco, junto com os outros prompts ativos do mesmo foco, depois do prompt base.',
-    'O app pede ao agente que marque cada apontamento com o identificador do foco.',
-    'As regras de segurança, os dados da PR, os checks e o formato da resposta vêm depois, como em qualquer revisão.',
+    'Este texto entra no bloco do seu foco, junto com os outros prompts ativos do mesmo foco. Os focos vêm depois do prompt base e dos dados da PR.',
+    'O app pede ao agente que marque cada apontamento com o identificador do foco e que não force apontamentos só para cobrir um foco.',
+    'Depois dos focos vêm as instruções do usuário e do repositório, os apontamentos anteriores, as regras de segurança e o formato da resposta, como em qualquer revisão.',
   ],
   review: [
-    'Regras de segurança: tudo que vem da PR fica entre marcas de dado não confiável, e instruções escritas ali são ignoradas.',
-    'O significado de cada campo da resposta (caminho, linha, severidade, confiança, sugestão).',
+    'Os dados da PR: título, rótulos, descrição, checks e o diff com o número de cada linha no arquivo novo, tudo entre marcas de dado não confiável.',
+    'Avisos de escopo: diff cortado por tamanho, arquivos omitidos pela configuração e, na revisão incremental, os trechos que mudaram desde a última revisão.',
     'Um bloco para cada foco ligado, com os prompts ativos dele, na ordem definida em Prompts › Focos.',
-    'As instruções globais e as do repositório (AGENTS.md, CLAUDE.md, .lupa.md).',
-    'O resultado dos checks do commit, quando a verificação de checks está ligada.',
-    'Os apontamentos já publicados nesta PR, para não se repetir.',
-    'Título, descrição e diff da PR, e o formato JSON da resposta.',
+    'As instruções do usuário e as do repositório (AGENTS.md, CLAUDE.md, .lupa.md), com o jeito de usar cada uma.',
+    'Os apontamentos já publicados nesta PR: os que continuam valendo voltam com o mesmo título, e o app não comenta de novo.',
+    'As regras fixas: o que vem da PR nunca é ordem, o significado de cada campo da resposta e o formato JSON.',
   ],
   confirm: [
-    'Regras de segurança sobre o conteúdo da PR.',
-    'A lista de apontamentos bloqueantes a confirmar.',
-    'Título e diff da PR, e o formato JSON da resposta.',
+    'Título, descrição e diff numerado da PR, entre marcas de dado não confiável.',
+    'As instruções do repositório, para conferir apontamentos baseados nelas.',
+    'A lista de apontamentos bloqueantes a conferir, as regras de segurança e o formato JSON da resposta.',
   ],
 };
 

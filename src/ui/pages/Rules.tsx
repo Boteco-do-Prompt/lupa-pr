@@ -4,17 +4,17 @@ import { api } from '../api.ts';
 import { Button, Check, ConfirmDialog, Field, inputClass, PageHeader, Row, Section, Select, Switch, textareaClass } from '../components.tsx';
 import { useAppState } from '../context.ts';
 import { checkFailureText, decisionModeText, options, publishModeText } from '../format.ts';
-import { href } from '../router.ts';
+import { go, href } from '../router.ts';
 
 const days = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
 const lines = (l: string[]) => l.join('\n');
 const parseLines = (t: string) => t.split(/[\n,]/).map((x) => x.trim()).filter(Boolean);
 
-type Draft = Settings & { _authors: string; _labels: string; _paths: string; _checks: string };
+type Draft = Settings & { _paths: string; _checks: string };
 
-const toDraft = (s: Settings): Draft => ({ ...s, _authors: lines(s.triggers.authors), _labels: lines(s.triggers.labels), _paths: lines(s.ignoredPaths), _checks: lines(s.checks.ignored) });
+const toDraft = (s: Settings): Draft => ({ ...s, _paths: lines(s.ignoredPaths), _checks: lines(s.checks.ignored) });
 
-const keys: (keyof Settings)[] = ['reviewPrompt', 'decisionMode', 'publishMode', 'blockOn', 'minConfidence', 'maxComments', 'allowNits', 'checks', 'triggers', 'schedule', 'intervalMinutes', 'maxReviewsPerHour', 'ignoredPaths', 'instructions', 'footer'];
+const keys: (keyof Settings)[] = ['reviewPrompt', 'decisionMode', 'publishMode', 'blockOn', 'minConfidence', 'maxComments', 'allowNits', 'incremental', 'checks', 'schedule', 'intervalMinutes', 'maxReviewsPerHour', 'ignoredPaths', 'instructions', 'footer'];
 
 export function RulesPage() {
   const { settings } = useAppState();
@@ -32,7 +32,6 @@ export function RulesPage() {
     const next: Partial<Settings> = {};
     const current: Settings = {
       ...draft,
-      triggers: { ...draft.triggers, authors: parseLines(draft._authors), labels: parseLines(draft._labels) },
       ignoredPaths: parseLines(draft._paths),
       checks: { ...draft.checks, ignored: parseLines(draft._checks) },
     };
@@ -98,6 +97,12 @@ export function RulesPage() {
           <Select id="reviewPrompt" value={String(draft.reviewPrompt)} onChange={(v) => set('reviewPrompt', Number(v))} options={prompts.map((p) => ({ value: String(p.id), label: p.name }))} />
         </Field>
         <Check label="Aceitar apontamentos de detalhe (nit)" checked={draft.allowNits} onChange={(v) => set('allowNits', v)} />
+        <Row
+          title="Revisão incremental"
+          description="Depois da primeira revisão, o agente recebe só os arquivos que mudaram desde a última revisão formal (sua ou do app) e a lista do que ficou igual. Pendências antigas em arquivos intocados continuam valendo. Desligado, cada rodada analisa o diff inteiro."
+        >
+          <Switch label="Revisão incremental" checked={draft.incremental} onChange={(v) => set('incremental', v)} />
+        </Row>
         <div className="grid gap-4 md:grid-cols-2">
           <Field label={`Confiança mínima: ${Math.round(draft.minConfidence * 100)}%`} htmlFor="confidence" hint="Apontamentos abaixo disso são descartados.">
             <input id="confidence" type="range" min={0} max={1} step={0.05} value={draft.minConfidence} onChange={(e) => set('minConfidence', Number(e.target.value))} />
@@ -114,21 +119,16 @@ export function RulesPage() {
         </Field>
       </Section>
 
-      <Section title="Gatilhos" description="Quais PRs entram na revisão automática. “Revisar uma PR específica” no Painel ignora estes filtros.">
-        <Row title="Pedidos para as suas equipes" description="Além dos pedidos diretos para você.">
-          <Switch label="Pedidos para equipes" checked={draft.triggers.teamRequests} onChange={(v) => set('triggers', { ...draft.triggers, teamRequests: v })} />
-        </Row>
-        <Row title="Autorrevisão das suas PRs" description="Revisa as PRs que você abriu, só com comentários.">
-          <Switch label="Autorrevisão" checked={draft.triggers.ownPullRequests} onChange={(v) => set('triggers', { ...draft.triggers, ownPullRequests: v })} />
-        </Row>
-        <div className="grid gap-4 md:grid-cols-2">
-          <Field label="Somente destes autores" htmlFor="authors" hint="Um login por linha. Vazio aceita todos.">
-            <textarea id="authors" className={textareaClass} rows={3} value={draft._authors} onChange={(e) => set('_authors', e.target.value)} />
-          </Field>
-          <Field label="Somente com uma destas labels" htmlFor="labels" hint="Uma por linha. Vazio aceita todas.">
-            <textarea id="labels" className={textareaClass} rows={3} value={draft._labels} onChange={(e) => set('_labels', e.target.value)} />
-          </Field>
-        </div>
+      <Section
+        title="Quais PRs entram"
+        description="Pedidos diretos, equipes, menções, atribuições, autorrevisão, labels, organizações e autores ficam em Descoberta de PRs."
+        actions={
+          <Button size="sm" onClick={() => go(['discovery'])}>
+            Abrir Descoberta de PRs
+          </Button>
+        }
+      >
+        <p className="text-sm text-muted">“Revisar agora” e os links colados no Painel não dependem desses critérios.</p>
       </Section>
 
       <Section title="Checks da PR" description="O app lê os checks do commit (GitHub Actions e outros CIs), mostra o resultado ao agente e no texto da revisão, e não aprova uma PR com check falhando.">

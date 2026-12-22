@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 export const MAX_DIFF_CHARS = 200_000;
 
 export function globToRegExp(pattern: string) {
@@ -80,4 +82,169 @@ export function rightSideLines(diff: string): Set<string> {
     }
   }
   return positions;
+}
+
+const HUNK_HEADER = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+
+export function numberedDiff(diff: string) {
+  const lines = diff.split('\n');
+  if (lines.at(-1) === '') lines.pop();
+  let last = 0;
+  for (const entry of lines) {
+    const hunk = HUNK_HEADER.exec(entry);
+    if (hunk) last = Math.max(last, Number(hunk[2]) + Number(hunk[3] ?? 1));
+  }
+  const width = Math.max(3, String(last).length);
+  const blank = ' '.repeat(width + 1);
+  const out: string[] = [];
+  let oldLeft = 0;
+  let newLeft = 0;
+  let line = 0;
+  for (const entry of lines) {
+    if (oldLeft > 0 || newLeft > 0) {
+      if (entry.startsWith('\\')) {
+        out.push(blank + entry);
+        continue;
+      }
+      if (entry.startsWith('-') && oldLeft > 0) {
+        oldLeft--;
+        out.push(blank + entry);
+        continue;
+      }
+      const context = entry.startsWith(' ') && oldLeft > 0;
+      if ((entry.startsWith('+') || context) && newLeft > 0) {
+        if (context) oldLeft--;
+        newLeft--;
+        out.push(String(line++).padStart(width) + ' ' + entry);
+        continue;
+      }
+      oldLeft = 0;
+      newLeft = 0;
+    }
+    const hunk = HUNK_HEADER.exec(entry);
+    if (hunk) {
+      oldLeft = Number(hunk[1] ?? 1);
+      line = Number(hunk[2]);
+      newLeft = Number(hunk[3] ?? 1);
+    }
+    out.push(entry);
+  }
+  return out.join('\n');
+}
+
+export type FileSnapshot = { sig: string; hunks: string[] };
+export type Snapshot = Record<string, FileSnapshot>;
+export type HunkRange = { sig: string; start: number; end: number };
+
+const digest = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16);
+
+function parseHunks(lines: readonly string[]) {
+  const hunks: (HunkRange & { body: string[] })[] = [];
+  let current: (HunkRange & { body: string[] }) | undefined;
+  for (const line of lines) {
+    const header = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (header) {
+      const start = Number(header[1]);
+      const count = Number(header[2] ?? 1);
+      current = { sig: '', start, end: start + Math.max(count, 1) - 1, body: [] };
+      hunks.push(current);
+      continue;
+    }
+    if (!current) continue;
+    if ((line.startsWith('+') && !line.startsWith('+++ ')) || (line.startsWith('-') && !line.startsWith('--- '))) current.body.push(line);
+  }
+  for (const hunk of hunks) hunk.sig = digest(hunk.body.join('\n'));
+  return hunks.filter((h) => h.body.length);
+}
+
+function fileSnapshot(hunks: { sig: string }[], fallback: string): FileSnapshot {
+  const sigs = hunks.map((h) => h.sig);
+  return { sig: digest(sigs.length ? 'hunks:' + sigs.join('|') : fallback), hunks: sigs };
+}
+
+const BLOB_PREFIX = 7;
+
+function sectionFallback(text: string) {
+  const renamed = /^rename from (.+)$/m.exec(text)?.[1];
+  const blob = /^index [0-9a-f]+\.\.([0-9a-f]+)/m.exec(text)?.[1];
+  if (blob && !/^0+$/.test(blob)) return `blob:${blob.slice(0, BLOB_PREFIX)}`;
+  if (/^deleted file mode/m.test(text)) return 'deleted';
+  if (renamed) return `rename:${renamed}`;
+  return 'meta:' + text.split('\n').filter((l) => /^(old mode|new mode|new file mode)/.test(l)).join('|');
+}
+
+export function snapshotFromDiff(diff: string): Snapshot {
+  const snapshot: Snapshot = {};
+  for (const section of splitDiff(diff)) {
+    if (!section.path) continue;
+    const hunks = parseHunks(section.text.split('\n'));
+    snapshot[section.path] = hunks.length ? fileSnapshot(hunks, '') : { sig: digest(sectionFallback(section.text)), hunks: [] };
+  }
+  return snapshot;
+}
+
+export function hunkRanges(diff: string): Record<string, HunkRange[]> {
+  const ranges: Record<string, HunkRange[]> = {};
+  for (const section of splitDiff(diff)) {
+    if (!section.path) continue;
+    ranges[section.path] = parseHunks(section.text.split('\n')).map(({ sig, start, end }) => ({ sig, start, end }));
+  }
+  return ranges;
+}
+
+export type RemoteFile = { filename: string; status: string; patch?: string | null; sha?: string | null; previous_filename?: string | null };
+
+function remoteFallback(file: RemoteFile) {
+  if (file.status === 'removed') return 'deleted';
+  if (file.status === 'renamed' && file.previous_filename && !file.patch) return `rename:${file.previous_filename}`;
+  if (file.sha && !/^0+$/.test(file.sha)) return `blob:${file.sha.slice(0, BLOB_PREFIX)}`;
+  return `remote:${file.status}`;
+}
+
+export function snapshotFromFiles(files: readonly RemoteFile[]): Snapshot {
+  const snapshot: Snapshot = {};
+  for (const file of files) {
+    const fallback = remoteFallback(file);
+    const hunks = file.patch ? parseHunks(file.patch.split('\n')) : [];
+    snapshot[file.filename] = hunks.length ? fileSnapshot(hunks, fallback) : { sig: digest(fallback), hunks: [] };
+  }
+  return snapshot;
+}
+
+export type SnapshotChange = { changed: string[]; added: string[]; removed: string[]; unchanged: string[] };
+
+export function compareSnapshots(before: Snapshot, after: Snapshot, ignored: (path: string) => boolean = () => false): SnapshotChange {
+  const result: SnapshotChange = { changed: [], added: [], removed: [], unchanged: [] };
+  for (const [path, file] of Object.entries(after)) {
+    if (ignored(path)) continue;
+    const old = before[path];
+    if (!old) result.added.push(path);
+    else if (old.sig !== file.sig) result.changed.push(path);
+    else result.unchanged.push(path);
+  }
+  for (const path of Object.keys(before)) if (!(path in after) && !ignored(path)) result.removed.push(path);
+  return result;
+}
+
+export function hasRelevantChange(change: SnapshotChange) {
+  return change.changed.length > 0 || change.added.length > 0;
+}
+
+export function focusRanges(diff: string, before: Snapshot, files: readonly string[]) {
+  const ranges = hunkRanges(diff);
+  const result: Record<string, { start: number; end: number }[]> = {};
+  for (const path of files) {
+    const known = new Set(before[path]?.hunks ?? []);
+    const fresh = (ranges[path] ?? []).filter((h) => !known.has(h.sig)).map(({ start, end }) => ({ start, end }));
+    if (fresh.length) result[path] = fresh;
+  }
+  return result;
+}
+
+export function restrictDiff(diff: string, files: readonly string[]) {
+  const wanted = new Set(files);
+  return splitDiff(diff)
+    .filter((s) => wanted.has(s.path))
+    .map((s) => s.text)
+    .join('');
 }

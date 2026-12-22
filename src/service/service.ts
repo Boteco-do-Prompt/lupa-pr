@@ -1,11 +1,25 @@
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { AgentError, createExecutor, detectAgents, runRanked, type AgentExecutor } from './agents.ts';
-import { prepareDiff, pathMatcher, rightSideLines } from './diff.ts';
+import { AgentError, agentLabels, createExecutor, detectAgents, redact, runRanked, type AgentExecutor } from './agents.ts';
+import {
+  compareSnapshots,
+  focusRanges,
+  hasRelevantChange,
+  pathMatcher,
+  prepareDiff,
+  restrictDiff,
+  rightSideLines,
+  snapshotFromDiff,
+  snapshotFromFiles,
+  type Snapshot,
+  type SnapshotChange,
+} from './diff.ts';
+import { authorAllowed, discoveryQueries, discoverySummary, excludedBy, FOLLOW_UP_DAYS, mergeHits, type SearchHit } from './discovery.ts';
+import { evaluateEligibility, latestBaseline, latestReference, needsFollowUp, type Baseline, type EligibilityInput, type EligibilityResult } from './eligibility.ts';
 import { GitHub, GitHubError, checkRepo, parsePullUrl, type PullRef } from './github.ts';
 import { startGithubLogin, type LoginFlow } from './login.ts';
-import type { Runner } from './process.ts';
-import { buildConfirmPrompt, buildPrompt, defaultPromptBody, MAX_PROMPT_LENGTH } from './prompt.ts';
+import { CancelledError, checkExecutable, isCancelled, loadShellPath, resetShellPath, searchDirs, shellPathState, type Runner } from './process.ts';
+import { buildConfirmPrompt, buildPrompt, defaultPromptBody, MAX_PROMPT_LENGTH, type IncrementalScope } from './prompt.ts';
 import {
   applyChecks,
   applyConfirmations,
@@ -21,35 +35,50 @@ import {
   reviewJsonSchema,
   type ReviewPayload,
 } from './review.ts';
-import { effectiveSettings, enabledFocuses, nameMatcher, withinSchedule } from './settings.ts';
-import { prKey, Store, type PromptRecord } from './store.ts';
-import type {
-  AgentAttempt,
-  AgentId,
-  AgentInfo,
-  AppState,
-  CheckRun,
-  FinalPromptFocus,
-  FinalPromptPreview,
-  FocusDraft,
-  FocusSection,
-  GithubStatus,
-  ListName,
-  ListQuery,
-  PreparedFinding,
-  PromptDetail,
-  PromptDraft,
-  PromptKind,
-  PromptTestResult,
-  PullRequest,
-  RepoOverrides,
-  RoundDetail,
-  RoundEdits,
-  ServiceStatus,
-  Settings,
+import { effectiveSettings, enabledFocuses, nameMatcher, normalizeSettings, withinSchedule } from './settings.ts';
+import { PRESERVED_ON_RESET, prKey, Store, type BaselineRecord, type PromptRecord, type PullFacts, type QueueEntry } from './store.ts';
+import {
+  agentIds,
+  type ActionResult,
+  type AgentAttempt,
+  type AgentDiagnostics,
+  type AgentId,
+  type AgentInfo,
+  type AgentProbe,
+  type AgentSetting,
+  type AgentStatus,
+  type AgentTestResult,
+  type AppState,
+  type CheckRun,
+  type ClearOptions,
+  type ClearResult,
+  type DataScope,
+  type Decision,
+  type DiscoveryPlan,
+  type DiscoveryPreview,
+  type DiscoverySettings,
+  type DiscoverySource,
+  type FinalPromptFocus,
+  type FinalPromptPreview,
+  type FocusDraft,
+  type FocusSection,
+  type GithubStatus,
+  type ListName,
+  type ListQuery,
+  type PreparedFinding,
+  type Priority,
+  type PullAction,
+  type PromptDetail,
+  type PromptDraft,
+  type PromptKind,
+  type PromptTestResult,
+  type PullRequest,
+  type RepoOverrides,
+  type RoundDetail,
+  type RoundEdits,
+  type ServiceStatus,
+  type Settings,
 } from './types.ts';
-
-const MAX_FAILED_ATTEMPTS = 3;
 
 const SAMPLE_PULL: PullRequest = {
   repo: 'exemplo/loja',
@@ -59,10 +88,19 @@ const SAMPLE_PULL: PullRequest = {
   author: 'exemplo',
   url: '',
   headSha: '0'.repeat(40),
+  headRef: 'ajusta-total',
   baseRef: 'main',
+  baseSha: '',
   draft: false,
   open: true,
+  merged: false,
   labels: [],
+  additions: 1,
+  deletions: 1,
+  changedFiles: 1,
+  commits: 1,
+  createdAt: null,
+  updatedAt: null,
 };
 
 const SAMPLE_DIFF = [
@@ -97,9 +135,29 @@ const SAMPLE_BLOCKER: PreparedFinding = {
 };
 
 const promptHash = (body: string) => createHash('sha256').update(body).digest('hex').slice(0, 8);
-const TRACK_WINDOW_DAYS = 14;
 const AGENT_CACHE_MS = 5 * 60_000;
+const REFRESH_MAX_AGE_MS = 30 * 60_000;
+const CHECKS_RETRY_MS = 60_000;
+const QUEUE_RETRY_MS = 5 * 60_000;
+const HOUR_MS = 3_600_000;
+const MAX_DIFF_CACHE = 5;
+const MAX_ACTION_KEYS = 500;
+const UI_ERROR_REPEAT_MS = 60_000;
+const CYCLE_RETRY_BASE_MS = 30_000;
 const SEVERITY_RANK = { nit: 0, minor: 1, major: 2, blocker: 3 } as const;
+const REVIEW_STATE: Record<Decision, string> = { APPROVE: 'APPROVED', REQUEST_CHANGES: 'CHANGES_REQUESTED', COMMENT: 'COMMENTED' };
+
+const sourceText: Record<string, string> = {
+  custom: 'caminho manual',
+  path: 'PATH do aplicativo',
+  shell: 'PATH do shell de login',
+  known: 'pasta de instalação conhecida',
+  service: 'serviço local',
+};
+
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const fatal = (error: unknown) => error instanceof GitHubError && (error.code === 'AUTH' || error.code === 'RATE_LIMIT' || error.code === 'MISSING_GH');
+
 
 export type ServiceDeps = {
   store: Store;
@@ -107,37 +165,76 @@ export type ServiceDeps = {
   run: Runner;
   execute?: AgentExecutor;
   now?: () => Date;
-  detect?: () => ReturnType<typeof detectAgents>;
+  detect?: (agents: AgentSetting[]) => Promise<AgentProbe[]>;
   login?: () => Promise<LoginFlow>;
 };
 
-type Candidate = PullRef & { manual: boolean; source: 'manual' | 'requested' | 'authored' | 'tracked' };
+type RunPlan = { manual: boolean; full: boolean; baseline: Baseline | null; incremental: boolean; signal: AbortSignal };
+
+type Scope = { baseline: Baseline; files: string[]; unchanged: string[]; ranges: Record<string, { start: number; end: number }[]> };
+
+const statusText: Record<AgentStatus, string> = {
+  available: 'Pronto para revisar.',
+  checking: 'Verificando…',
+  missing: 'Não encontrado nesta máquina.',
+  'not-running': 'Instalado, mas o serviço não está rodando.',
+  'no-models': 'Nenhum modelo utilizável.',
+  unauthenticated: 'Sem login.',
+  error: 'Encontrado, mas falhou na verificação.',
+  cooldown: 'Em pausa depois de uma falha de cota ou login.',
+  disabled: 'Desligado por você.',
+};
 
 export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDetail] }> {
   private readonly store: Store;
   private readonly github: GitHub;
   private readonly execute: AgentExecutor;
   private readonly now: () => Date;
-  private readonly detect: () => ReturnType<typeof detectAgents>;
+  private readonly detect: (agents: AgentSetting[]) => Promise<AgentProbe[]>;
   private readonly login: () => Promise<LoginFlow>;
   private timer: NodeJS.Timeout | undefined;
   private busy: Promise<void> | undefined;
   private stopped = true;
-  private detected: Awaited<ReturnType<typeof detectAgents>> = [];
+  private detected: AgentProbe[] = [];
   private detectedAt = 0;
-  private readonly manual: PullRef[] = [];
+  private detecting: Promise<void> | undefined;
+  private current: { key: string; controller: AbortController } | undefined;
+  private clearing = false;
+  private syncRequested = false;
+  private readonly waiting = new Map<string, string[]>();
+  private readonly diffs = new Map<string, string>();
+  private readonly compareFailed = new Set<string>();
   private flow: LoginFlow | undefined;
   private version = 0;
+  private lastUiError: { message: string; at: number } | null = null;
+  private failures = 0;
+  private lastFailure: string | null = null;
   account: GithubStatus = { state: 'unknown', login: null, loginFlow: null };
-  status: ServiceStatus = { state: 'idle', message: 'Iniciando…', lastCheck: null, nextCheck: null, current: null, unselectedPending: [], waitingChecks: [] };
+  status: ServiceStatus = {
+    state: 'idle',
+    message: 'Iniciando…',
+    lastCheck: null,
+    nextCheck: null,
+    current: null,
+    step: null,
+    runningSince: null,
+    unselectedPending: [],
+    waitingChecks: [],
+    limitUntil: null,
+  };
 
   constructor(deps: ServiceDeps) {
     super();
     this.store = deps.store;
     this.github = deps.github;
-    this.execute = deps.execute ?? createExecutor(deps.run);
     this.now = deps.now ?? (() => new Date());
-    this.detect = deps.detect ?? (() => detectAgents(deps.run));
+    this.execute = deps.execute ?? createExecutor(deps.run, fetch, (agent) => this.detected.find((p) => p.id === agent && p.source !== 'service')?.path ?? null);
+    this.detect =
+      deps.detect ??
+      (async (agents) => {
+        await loadShellPath(deps.run);
+        return detectAgents({ run: deps.run, settings: agents, now: this.now });
+      });
     this.login = deps.login ?? (() => startGithubLogin());
   }
 
@@ -157,16 +254,25 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     this.stopped = true;
     clearTimeout(this.timer);
     this.flow?.cancel();
+    this.current?.controller.abort('Interrompida ao fechar o aplicativo.');
     return this.busy ?? Promise.resolve();
+  }
+
+  private waitingList() {
+    return this.store
+      .queueEntries()
+      .filter((e) => e.checksSince && !e.startedAt)
+      .map((e) => ({ key: e.key, since: e.checksSince!, pending: this.waiting.get(e.key) ?? [] }));
   }
 
   state(): AppState {
     return {
-      status: this.status,
+      status: { ...this.status, waitingChecks: this.waitingList() },
       settings: this.store.settings(),
       github: this.account,
       agents: this.agentInfos(),
       overview: this.store.overview(),
+      counts: this.store.pullCounts(),
       version: this.version,
     };
   }
@@ -179,6 +285,10 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
         return this.store.listRounds(query);
       case 'pending':
         return this.store.listRounds({ ...query, filters: { ...query.filters, status: 'pending' } });
+      case 'queue':
+        return this.store.listQueue(query);
+      case 'github-reviews':
+        return this.store.listGithubReviews(query);
       case 'repos':
         return this.store.listRepos(query, this.store.settings().repoScope);
       case 'logs':
@@ -221,44 +331,176 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     if (before.paused !== settings.paused)
       this.setStatus(settings.paused ? { state: 'paused', message: 'Pausado' } : { state: 'idle', message: 'Retomando…' });
     if (settings.githubDisconnected) this.setStatus({ state: 'disconnected', message: 'GitHub desconectado do app' });
-    const reschedule = ['paused', 'intervalMinutes', 'schedule', 'githubDisconnected', 'repoScope', 'triggers'].some((k) => k in patch);
-    if (reschedule) this.schedule(settings.paused || settings.githubDisconnected ? null : 0);
+    if (JSON.stringify(before.discovery) !== JSON.stringify(settings.discovery) || before.repoScope !== settings.repoScope) this.syncRequested = true;
+    const paths = (list: AgentSetting[]) => JSON.stringify(list.map((a) => [a.id, a.path]));
+    if (paths(before.agents) !== paths(settings.agents)) void this.refreshAgents(true).catch(() => undefined);
+    const reschedule = ['paused', 'intervalMinutes', 'schedule', 'githubDisconnected', 'repoScope', 'discovery', 'maxReviewsPerHour'].some((k) => k in patch);
+    if (reschedule) this.schedule(settings.githubDisconnected ? null : this.wantsTick(settings) ? 0 : this.nextDelay(settings));
     this.changed();
     return settings;
   }
 
-  resetSettings() {
-    this.store.resetSettings();
-    this.schedule(0);
-    this.changed();
+  private wantsTick(settings: Settings) {
+    return !settings.paused || this.syncRequested || this.store.hasManualReady(this.now());
+  }
+
+  private placeholder(id: AgentId): AgentProbe {
+    return {
+      id,
+      label: agentLabels[id],
+      installed: false,
+      authenticated: null,
+      version: null,
+      path: null,
+      source: null,
+      detail: '',
+      error: null,
+      authDetail: null,
+      models: [],
+      checkedAt: null,
+      durationMs: null,
+      loginCommand: null,
+      installUrl: '',
+      capabilities: [],
+    };
   }
 
   agentInfos(): AgentInfo[] {
+    const settings = this.store.settings();
     const cooldowns = this.store.agentCooldowns();
     const now = this.now().getTime();
-    return this.detected.map((a) => {
-      const cool = cooldowns.get(a.id);
+    const infos = agentIds.map((id): AgentInfo => {
+      const probe = this.detected.find((p) => p.id === id) ?? this.placeholder(id);
+      const setting = settings.agents.find((a) => a.id === id) ?? { id, enabled: true, model: '', path: '' };
+      const cool = cooldowns.get(id);
       const until = cool?.until && Date.parse(cool.until) > now ? cool.until : null;
-      return { ...a, cooldownUntil: until, lastError: cool?.error ?? null, available: a.installed && a.authenticated && !until };
+      let status: AgentStatus;
+      let reason: string | null = null;
+      const model = setting.model.trim();
+      const modelMissing = id === 'ollama' && probe.models.length > 0 && !!model && !probe.models.some((m) => m === model || m === model + ':latest');
+      if (!probe.checkedAt) status = 'checking';
+      else if (probe.error) {
+        status = 'error';
+        reason = probe.error;
+      } else if (id === 'ollama' && probe.authenticated === null) {
+        status = probe.installed ? 'not-running' : 'missing';
+        reason = probe.installed ? 'Abra o Ollama ou rode “ollama serve” no terminal.' : 'Instale o Ollama e baixe um modelo para usar revisões locais.';
+      } else if (!probe.installed) {
+        status = 'missing';
+        reason = setting.path ? 'O caminho manual não aponta para um executável válido.' : 'Instale pelo site oficial ou informe o caminho do executável.';
+      } else if (id === 'ollama' && (!probe.models.length || modelMissing)) {
+        status = 'no-models';
+        reason = probe.models.length ? `O modelo configurado (${model}) não está baixado. Rode: ollama pull ${model}` : `Nenhum modelo baixado. Rode: ollama pull ${model || 'qwen2.5-coder:7b'}`;
+      } else if (probe.authenticated === false) {
+        status = 'unauthenticated';
+        reason = probe.loginCommand ? `Faça login no terminal com: ${probe.loginCommand}` : 'Faça login no terminal.';
+      } else if (until) {
+        status = 'cooldown';
+        reason = cool?.error ?? null;
+      } else status = 'available';
+      if (!setting.enabled) status = 'disabled';
+      return {
+        ...probe,
+        status,
+        reason: reason ?? (status === 'available' && probe.authenticated === null ? 'Login não confirmado: o app tenta usar e avisa se falhar.' : statusText[status]),
+        available: status === 'available',
+        enabled: setting.enabled,
+        rank: Math.max(0, settings.agents.findIndex((a) => a.id === id)),
+        isDefault: false,
+        cooldownUntil: until,
+        lastError: cool?.error ?? null,
+      };
     });
+    infos.sort((a, b) => a.rank - b.rank);
+    const first = infos.find((i) => i.available);
+    if (first) first.isDefault = true;
+    return infos;
   }
 
   async refreshAgents(force = false) {
     if (!force && this.detected.length && Date.now() - this.detectedAt < AGENT_CACHE_MS) return this.agentInfos();
-    this.detected = await this.detect();
-    this.detectedAt = Date.now();
+    if (force && this.detecting) await this.detecting.catch(() => undefined);
+    this.detecting ??= (async () => {
+      try {
+        this.detected = await this.detect(this.store.settings().agents);
+        this.detectedAt = Date.now();
+      } finally {
+        this.detecting = undefined;
+        this.changed();
+      }
+    })();
+    await this.detecting;
+    return this.agentInfos();
+  }
+
+  async rediscoverAgents() {
+    resetShellPath();
+    this.store.log('info', 'Agentes: nova busca pedida (PATH do shell, pastas conhecidas e caminhos manuais).');
+    return this.refreshAgents(true);
+  }
+
+  async setAgentPath(id: AgentId, path: string) {
+    const trimmed = path.trim();
+    if (trimmed) {
+      if (!/^([A-Za-z]:[\\/]|\\\\|\/)/.test(trimmed)) throw new Error('Informe o caminho completo (absoluto) do executável.');
+      const problem = checkExecutable(trimmed);
+      if (problem) throw new Error(problem);
+    }
+    const agents = this.store.settings().agents.map((a) => (a.id === id ? { ...a, path: trimmed } : a));
+    this.store.saveSettings({ agents });
+    this.store.log('info', `${agentLabels[id]}: ${trimmed ? 'caminho manual definido' : 'caminho manual removido; volta a procurar sozinho'}.`);
+    return this.refreshAgents(true);
+  }
+
+  setDefaultAgent(id: AgentId) {
+    const agents = this.store.settings().agents;
+    const chosen = agents.find((a) => a.id === id);
+    if (!chosen) throw new Error('Agente desconhecido.');
+    this.store.saveSettings({ agents: [{ ...chosen, enabled: true }, ...agents.filter((a) => a.id !== id)] });
     this.changed();
     return this.agentInfos();
   }
 
-  clearAgentCache() {
-    this.store.clearAgentStatus();
-    this.detectedAt = 0;
-    void this.refreshAgents(true).catch(() => undefined);
-    this.changed();
+  agentDiagnostics(id: AgentId): AgentDiagnostics {
+    const info = this.agentInfos().find((a) => a.id === id)!;
+    const setting = this.store.settings().agents.find((a) => a.id === id);
+    const shell = shellPathState();
+    const dirs = searchDirs();
+    const checks: { label: string; ok: boolean | null; detail: string }[] = [
+      {
+        label: 'Executável',
+        ok: id === 'ollama' ? (info.installed ? true : null) : info.installed,
+        detail: info.path ? `${info.path} (${sourceText[info.source ?? 'path']})` : setting?.path ? `Caminho manual inválido: ${setting.path}` : 'Não encontrado.',
+      },
+      { label: 'Versão', ok: info.version ? true : info.installed ? false : null, detail: info.version ?? (info.error ?? 'Sem resposta.') },
+      {
+        label: id === 'ollama' ? 'Serviço local' : 'Login',
+        ok: info.authenticated,
+        detail: id === 'ollama' ? (info.authenticated ? 'Respondendo em 127.0.0.1:11434.' : 'Não respondeu em 127.0.0.1:11434.') : (info.authDetail ?? 'Não verificado.'),
+      },
+      { label: 'Ligado nas configurações', ok: info.enabled, detail: info.enabled ? `Posição ${info.rank + 1} na ordem de uso.` : 'Desligado em Agentes.' },
+      { label: 'Fora de pausa', ok: !info.cooldownUntil, detail: info.cooldownUntil ? `Em pausa até ${new Date(info.cooldownUntil).toLocaleString('pt-BR')}.` : 'Sem pausa.' },
+    ];
+    if (id === 'ollama')
+      checks.push({
+        label: 'Modelo configurado',
+        ok: info.status === 'no-models' ? false : info.models.length ? true : null,
+        detail: info.models.length ? `Baixados: ${info.models.slice(0, 8).join(', ')}${info.models.length > 8 ? '…' : ''}` : 'Nenhum modelo baixado.',
+      });
+    return {
+      id,
+      status: info.status,
+      reason: info.reason,
+      checks,
+      checkedAt: info.checkedAt,
+      durationMs: info.durationMs,
+      shell,
+      platform: process.platform,
+      searched: { total: dirs.length, path: dirs.filter((d) => d.source === 'path').length, shell: dirs.filter((d) => d.source === 'shell').length, known: dirs.filter((d) => d.source === 'known').length },
+    };
   }
 
-  async testAgent(id: AgentId) {
+  async testAgent(id: AgentId): Promise<AgentTestResult> {
     const settings = this.store.settings();
     const setting = settings.agents.find((a) => a.id === id)!;
     const started = Date.now();
@@ -273,7 +515,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       this.changed();
       return { ok: true, ms: Date.now() - started, message: `${review.findings.length} apontamento(s): ${review.findings[0]?.title ?? review.summary}`.slice(0, 300) };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = redact(errorText(error));
       if (error instanceof AgentError && error.retryAt) this.store.setAgentStatus(id, error.retryAt, message);
       this.changed();
       return { ok: false, ms: Date.now() - started, message };
@@ -291,6 +533,11 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     };
     this.changed();
     return this.account;
+  }
+
+  githubDetails() {
+    if (this.store.settings().githubDisconnected) throw new Error('O GitHub está desconectado do app.');
+    return this.github.details();
   }
 
   async connectGithub() {
@@ -327,24 +574,194 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
   }
 
   checkNow() {
+    this.syncRequested = true;
     this.schedule(0);
   }
 
-  reviewUrl(url: string) {
+  reportUiError(message: string) {
+    const clean = redact(message.trim());
+    if (!clean) return;
+    const at = this.now().getTime();
+    if (this.lastUiError?.message === clean && at - this.lastUiError.at < UI_ERROR_REPEAT_MS) return;
+    this.lastUiError = { message: clean, at };
+    this.store.log('error', `Interface: ${clean}`);
+  }
+
+  private requestSync() {
+    this.syncRequested = true;
+    const settings = this.store.settings();
+    if (!settings.githubDisconnected && !this.busy) this.schedule(0);
+  }
+
+  private kick() {
+    const settings = this.store.settings();
+    if (!settings.githubDisconnected && this.wantsTick(settings) && !this.busy) this.schedule(0);
+  }
+
+  async reviewUrl(url: string) {
     const ref = parsePullUrl(url);
     if (!ref) throw Error('Link de PR inválido. Use https://github.com/dono/repo/pull/123');
-    this.rerun(ref);
+    return this.requestManual(ref, false);
   }
 
-  rerun(ref: PullRef) {
-    this.manual.push({ repo: checkRepo(ref.repo), number: ref.number });
-    this.store.setIgnored(prKey(ref.repo, ref.number), false);
-    this.schedule(0);
+  rerun(ref: PullRef, full = false) {
+    return this.requestManual({ repo: checkRepo(ref.repo), number: ref.number }, full);
   }
 
-  ignore(key: string, ignored: boolean) {
-    this.store.setIgnored(key, ignored);
+  async ignore(key: string, ignored: boolean) {
+    const [result] = await this.pullAction([key], ignored ? 'ignore' : 'restore');
+    if (result && !result.ok) throw new Error(result.message);
+  }
+
+  async pullAction(keys: string[], action: PullAction, value?: number): Promise<ActionResult[]> {
+    const results: ActionResult[] = [];
+    for (const key of [...new Set(keys)].slice(0, MAX_ACTION_KEYS)) {
+      try {
+        results.push({ key, ok: true, message: await this.applyAction(String(key), action, value) });
+      } catch (error) {
+        results.push({ key, ok: false, message: errorText(error) });
+      }
+    }
+    if (action === 'restore' || action === 'enable') this.kick();
     this.changed();
+    return results;
+  }
+
+  private async applyAction(key: string, action: PullAction, value?: number) {
+    const facts = this.store.facts(key);
+    if (!facts) throw new Error('PR não encontrada.');
+    let message: string;
+    switch (action) {
+      case 'review':
+      case 'full-review':
+        return this.requestManual({ repo: facts.repo, number: facts.number }, action === 'full-review');
+      case 'cancel':
+        return this.cancel(key);
+      case 'ignore':
+        if (this.current?.key === key) this.current.controller.abort('Cancelada porque você ignorou a PR.');
+        this.store.setIgnored(key, true);
+        this.store.log('info', `${key}: ignorada no app (nada muda no GitHub).`);
+        message = 'Ignorada: não entra mais na fila.';
+        break;
+      case 'restore':
+        this.store.setIgnored(key, false);
+        this.store.log('info', `${key}: restaurada.`);
+        message = 'Restaurada.';
+        break;
+      case 'disable':
+        this.store.setDisabled(key, true);
+        this.store.log('info', `${key}: revisão automática desabilitada.`);
+        message = 'Revisão automática desabilitada.';
+        break;
+      case 'enable':
+        this.store.setDisabled(key, false);
+        this.store.log('info', `${key}: revisão automática habilitada.`);
+        message = 'Revisão automática habilitada.';
+        break;
+      case 'priority': {
+        const priority = Math.max(-1, Math.min(1, Math.round(Number(value) || 0))) as Priority;
+        this.store.setPriority(key, priority);
+        message = priority > 0 ? 'Prioridade alta.' : priority < 0 ? 'Prioridade baixa.' : 'Prioridade normal.';
+        break;
+      }
+      default:
+        throw new Error('Ação desconhecida.');
+    }
+    await this.evaluate(key, { network: false });
+    return message;
+  }
+
+  private async requestManual(ref: PullRef, full: boolean) {
+    const key = prKey(ref.repo, ref.number);
+    if (this.store.settings().githubDisconnected) throw new Error('O GitHub está desconectado do app.');
+    if (this.clearing) throw new Error('Aguarde a limpeza de dados terminar.');
+    let facts = this.store.facts(key);
+    if (!facts) {
+      const login = await this.viewerLogin();
+      const pull = await this.refreshPull(ref, login);
+      facts = pull ? this.store.facts(prKey(pull.repo, pull.number)) : null;
+    }
+    if (!facts) throw new Error('PR não encontrada no GitHub.');
+    if (!facts.open) throw new Error('A PR está fechada ou mesclada: não há o que revisar.');
+    if (facts.ignored) throw new Error('PR ignorada. Restaure-a antes de pedir uma revisão.');
+    if (this.current?.key === facts.key) throw new Error('Esta PR já está em revisão.');
+    this.store.setSkipSha(facts.key, null);
+    this.store.enqueue(facts.key, facts.headSha, { manual: true, full, note: full ? 'Pedido manual: revisão completa' : 'Pedido manual' });
+    await this.evaluate(facts.key, { network: false, manual: true });
+    this.store.log('info', `${facts.key}: revisão ${full ? 'completa ' : ''}pedida manualmente.`);
+    this.changed();
+    this.schedule(0);
+    const position = this.store.queueEntries().filter((e) => !e.startedAt).findIndex((e) => e.key === facts.key) + 1;
+    return position > 1 ? `Na fila (posição ${position}).` : 'Na fila: é a próxima.';
+  }
+
+  cancel(key: string) {
+    if (this.current?.key === key) {
+      const facts = this.store.facts(key);
+      if (facts) this.store.setSkipSha(key, facts.headSha);
+      this.current.controller.abort('Cancelada por você.');
+      this.store.log('info', `${key}: cancelamento da revisão em andamento pedido.`);
+      return 'Cancelando a revisão em andamento…';
+    }
+    const entry = this.store.queueEntry(key);
+    if (!entry) throw new Error('Esta PR não está na fila.');
+    this.store.dequeue(key);
+    this.store.setSkipSha(key, entry.headSha);
+    this.waiting.delete(key);
+    this.store.setEligibility(
+      key,
+      { code: 'cancelled', eligible: false, message: 'Execução cancelada por você neste commit. Volta à fila com um novo commit ou com “Revisar agora”.', checkedAt: this.now().toISOString() },
+      null,
+    );
+    void this.evaluate(key, { network: false }).catch(() => undefined);
+    this.store.log('info', `${key}: execução pendente cancelada.`);
+    return 'Removida da fila.';
+  }
+
+  private async viewerLogin() {
+    if (this.account.login) return this.account.login;
+    const login = await this.github.viewer();
+    this.account = { ...this.account, state: 'connected', login };
+    return login;
+  }
+
+  discoveryPlan(draft?: Partial<DiscoverySettings>): DiscoveryPlan {
+    const settings = this.store.settings();
+    const discovery = draft ? normalizeSettings({ ...settings, discovery: { ...settings.discovery, ...draft } }).discovery : settings.discovery;
+    return { queries: discoveryQueries(discovery, this.now()), summary: discoverySummary(discovery, settings.repoScope), discovery };
+  }
+
+  async previewDiscovery(draft?: Partial<DiscoverySettings>): Promise<DiscoveryPreview> {
+    const settings = this.store.settings();
+    if (settings.githubDisconnected) throw new Error('O GitHub está desconectado do app.');
+    const d = draft ? normalizeSettings({ ...settings, discovery: { ...settings.discovery, ...draft } }).discovery : settings.discovery;
+    const login = await this.viewerLogin();
+    const queries: DiscoveryPreview['queries'] = [];
+    const results: { source: DiscoverySource; hits: SearchHit[] }[] = [];
+    for (const q of discoveryQueries(d, this.now())) {
+      try {
+        const { hits } = await this.github.searchPulls(q.query);
+        queries.push({ ...q, count: hits.length, error: null });
+        results.push({ source: q.source, hits });
+      } catch (error) {
+        if (error instanceof GitHubError && (error.code === 'AUTH' || error.code === 'MISSING_GH')) throw error;
+        queries.push({ ...q, count: 0, error: errorText(error) });
+      }
+    }
+    const pulls = [...mergeHits(d, results)].map(([key, { hit, sources }]) => {
+      const own = hit.author.toLowerCase() === login.toLowerCase();
+      const excluded = !this.store.repoEnabled(hit.repo, settings.repoScope)
+        ? `O repositório ${hit.repo} está fora do escopo (Repositórios).`
+        : (excludedBy(hit, d) ?? (authorAllowed(hit.author, own, d) ? null : `O autor ${hit.author} não está na lista de autores.`));
+      return { key, title: hit.title, author: hit.author, sources: [...sources], draft: hit.draft, excluded };
+    });
+    pulls.sort((a, b) => Number(!!a.excluded) - Number(!!b.excluded) || a.key.localeCompare(b.key));
+    return {
+      queries,
+      pulls: pulls.slice(0, 300),
+      followUp: d.followUp ? this.followUpKeys().length : 0,
+      summary: discoverySummary(d, settings.repoScope),
+    };
   }
 
   async loadRepositories() {
@@ -358,13 +775,13 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
   setReposEnabled(names: string[], enabled: boolean) {
     this.store.setReposEnabled(names.map(checkRepo), enabled);
     if (enabled) this.status = { ...this.status, unselectedPending: this.status.unselectedPending.filter((u) => !names.includes(u.repo)) };
-    if (enabled) this.schedule(0);
+    this.requestSync();
     this.changed();
   }
 
   setOwnerEnabled(owner: string, enabled: boolean) {
     this.store.setOwnerEnabled(owner, enabled);
-    if (enabled) this.schedule(0);
+    this.requestSync();
     this.changed();
   }
 
@@ -403,7 +820,9 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     const round = this.store.round(id);
     if (!round || (round.status !== 'pending' && round.status !== 'simulated')) throw Error('Só é possível descartar uma rodada pendente ou simulada.');
     this.store.setRoundStatus(id, 'discarded');
+    this.store.addStep(id, 'Descartada por você');
     this.store.log('info', `Rodada descartada em ${round.prKey}`);
+    void this.evaluate(round.prKey, { network: false }).catch(() => undefined);
     this.changed();
   }
 
@@ -417,8 +836,10 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     if (pull.headSha !== round.headSha) throw Error('A PR recebeu novos commits depois desta rodada. Rode a revisão de novo.');
     const payload = this.rebuild(id);
     const sent = await this.submit(ref, payload);
-    this.store.markPublished(id, sent.url, sent.payload.body, JSON.stringify(sent.payload));
+    this.store.markPublished(id, sent.url, sent.payload.body, JSON.stringify(sent.payload), sent.id);
+    this.store.addGithubReview(round.prKey, { id: sent.id, state: REVIEW_STATE[sent.payload.event], commitId: round.headSha, submittedAt: this.now().toISOString(), hasBody: true });
     this.store.log('info', `Rodada publicada em ${round.prKey}`);
+    await this.evaluate(round.prKey, { network: false });
     this.changed();
   }
 
@@ -495,8 +916,9 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       '',
       'Não aponte:',
       '- Problemas que o diff não comprova ou que dependem de código fora dele.',
+      '- Preferências pessoais sem um problema concreto no código alterado.',
       '',
-      'Severidade típica: `minor`; `major` quando houver risco real.',
+      'Severidade típica: `minor`; `major` quando houver um risco concreto.',
     ].join('\n');
   }
 
@@ -665,7 +1087,8 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
 
   private samplePrompt(kind: PromptKind, body: string, target?: { promptId?: number; focusId?: number }) {
     const settings = this.store.settings();
-    if (kind === 'confirm') return { prompt: buildConfirmPrompt({ pull: SAMPLE_PULL, diff: SAMPLE_DIFF, blocking: [SAMPLE_BLOCKER] }, body), slugs: [] as string[] };
+    if (kind === 'confirm')
+      return { prompt: buildConfirmPrompt({ pull: SAMPLE_PULL, diff: SAMPLE_DIFF, blocking: [SAMPLE_BLOCKER], repositoryInstructions: SAMPLE_REPO_INSTRUCTIONS }, body), slugs: [] as string[] };
     const focusId = kind === 'focus' ? (target?.focusId ?? (target?.promptId ? this.store.prompt(target.promptId)?.focusId : undefined)) : undefined;
     if (kind === 'focus' && !focusId) throw new Error('Escolha o foco deste prompt.');
     const plan = this.composeFocuses({}, focusId ? { promptId: target?.promptId, focusId, body } : undefined);
@@ -741,15 +1164,88 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     return this.store.stats();
   }
 
-  clearData(kind: 'old-rounds' | 'history' | 'logs' | 'agents' | 'settings', days = 30) {
-    let removed = 0;
-    if (kind === 'old-rounds') removed = this.store.clearRoundsOlderThan(Math.max(1, Math.round(days)));
-    else if (kind === 'history') removed = this.store.clearHistory();
-    else if (kind === 'logs') removed = this.store.clearLogs();
-    else if (kind === 'agents') this.clearAgentCache();
-    else this.resetSettings();
-    this.changed();
-    return removed;
+  async clearData(scope: DataScope, options: ClearOptions = {}): Promise<ClearResult> {
+    if (this.clearing) throw new Error('Já existe uma limpeza em andamento.');
+    this.clearing = true;
+    clearTimeout(this.timer);
+    const cancelsRunning = scope === 'history' || scope === 'factory';
+    try {
+      if (cancelsRunning) this.current?.controller.abort('Cancelada pela limpeza de dados.');
+      await this.busy?.catch(() => undefined);
+      let removed = 0;
+      let message: string;
+      const settings = this.store.settings();
+      switch (scope) {
+        case 'cache':
+          removed = this.store.clearCache();
+          this.detected = [];
+          this.detectedAt = 0;
+          this.diffs.clear();
+          this.compareFailed.clear();
+          resetShellPath();
+          message = 'Cache apagado. Agentes e PATH voltam a ser verificados agora.';
+          break;
+        case 'old-rounds':
+          removed = this.store.clearRoundsOlderThan(Math.max(1, Math.round(options.days ?? 30)));
+          message = `${removed} rodada(s) antiga(s) apagada(s).`;
+          break;
+        case 'history':
+          removed = this.store.clearHistory(options.forgetPosted === true);
+          message = `${removed} rodada(s) apagada(s).`;
+          break;
+        case 'logs':
+          removed = this.store.clearLogs();
+          message = `${removed} linha(s) de log apagada(s).`;
+          break;
+        case 'queue':
+          removed = this.store.clearQueue();
+          this.waiting.clear();
+          message = `${removed} item(ns) removido(s) da fila.`;
+          break;
+        case 'synced':
+          removed = this.store.clearSynced();
+          this.diffs.clear();
+          this.compareFailed.clear();
+          message = 'Dados sincronizados apagados. A lista volta a ser montada a partir do GitHub na próxima verificação.';
+          break;
+        case 'settings': {
+          const preserved = Object.fromEntries(PRESERVED_ON_RESET.map((k) => [k, settings[k]])) as Partial<Settings>;
+          this.store.resetSettings(preserved, options.includeRepoSettings === true);
+          message = 'Configurações restauradas para o padrão.';
+          break;
+        }
+        case 'factory':
+          removed = this.store.factoryReset({ paused: true, githubDisconnected: settings.githubDisconnected, autostart: settings.autostart });
+          this.detected = [];
+          this.detectedAt = 0;
+          this.diffs.clear();
+          this.compareFailed.clear();
+          this.waiting.clear();
+          this.failures = 0;
+          this.lastFailure = null;
+          resetShellPath();
+          message = 'Todos os dados locais foram apagados. O serviço ficou pausado.';
+          break;
+        default:
+          throw new Error('Escopo de limpeza desconhecido.');
+      }
+      if (scope !== 'logs' && scope !== 'factory') this.store.log('info', `Limpeza de dados: ${message}`);
+      if (['queue', 'history', 'synced', 'factory', 'settings'].includes(scope)) this.waiting.clear();
+      this.status = {
+        ...this.status,
+        unselectedPending: scope === 'synced' || scope === 'factory' || scope === 'settings' ? [] : this.status.unselectedPending,
+        limitUntil: scope === 'cache' ? this.status.limitUntil : null,
+        lastCheck: scope === 'factory' || scope === 'synced' ? null : this.status.lastCheck,
+        ...(scope === 'factory' ? { state: 'paused' as const, message: 'Pausado' } : {}),
+      };
+      return { scope, removed, message };
+    } finally {
+      this.clearing = false;
+      if (scope === 'cache' || scope === 'factory' || scope === 'settings') void this.refreshAgents(true).catch(() => undefined);
+      this.changed();
+      const latest = this.store.settings();
+      this.schedule(this.nextDelay(latest));
+    }
   }
 
   private schedule(delayMs: number | null) {
@@ -758,8 +1254,9 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       this.status = { ...this.status, nextCheck: null };
       return;
     }
-    this.status = { ...this.status, nextCheck: new Date(this.now().getTime() + delayMs).toISOString() };
-    this.timer = setTimeout(() => void this.tick(), delayMs);
+    const delay = Math.max(0, Math.round(delayMs));
+    this.status = { ...this.status, nextCheck: new Date(this.now().getTime() + delay).toISOString() };
+    this.timer = setTimeout(() => void this.tick(), delay);
   }
 
   private setStatus(patch: Partial<ServiceStatus>) {
@@ -767,197 +1264,509 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     this.changed();
   }
 
+  private retryDelay(settings: Settings) {
+    if (!this.failures) return 0;
+    const backoff = Math.min(settings.intervalMinutes * 60_000, CYCLE_RETRY_BASE_MS * 2 ** (this.failures - 1));
+    const limit = this.status.limitUntil ? Date.parse(this.status.limitUntil) - this.now().getTime() : 0;
+    return Math.max(backoff, limit);
+  }
+
+  private nextDelay(settings: Settings) {
+    if (settings.githubDisconnected) return null;
+    const retry = this.retryDelay(settings);
+    if (this.syncRequested || this.store.hasManualReady(this.now())) return retry;
+    const now = this.now().getTime();
+    const pending = this.store.queueEntries().filter((e) => !e.startedAt && e.notBefore && (e.manual || !settings.paused));
+    const waits = pending.map((e) => Date.parse(e.notBefore!) - now).filter((w) => w > 0);
+    if (settings.paused) return waits.length ? Math.max(retry, Math.min(...waits)) : null;
+    const interval = settings.intervalMinutes * 60_000;
+    const limit = this.status.limitUntil ? Date.parse(this.status.limitUntil) - now : Infinity;
+    return Math.max(1_000, retry, Math.min(interval, limit, ...waits));
+  }
+
   private async tick() {
-    if (this.busy) {
-      await this.busy;
-      return this.schedule(0);
+    if (this.busy || this.clearing) {
+      await this.busy?.catch(() => undefined);
+      if (this.clearing) return;
+      return this.schedule(this.nextDelay(this.store.settings()));
     }
     const settings = this.store.settings();
-    const manual = this.manual.length > 0;
+    const manual = this.store.hasManualReady(this.now());
+    const syncRequested = this.syncRequested;
     if (settings.githubDisconnected) {
-      this.manual.splice(0);
+      this.syncRequested = false;
       this.setStatus({ state: 'disconnected', message: 'GitHub desconectado do app', current: null });
       return this.schedule(null);
     }
-    if (settings.paused && !manual) {
-      this.setStatus({ state: 'paused', message: 'Pausado', current: null });
-      return this.schedule(null);
+    const inSchedule = withinSchedule(settings.schedule, this.now());
+    const auto = !settings.paused && inSchedule;
+    if (!auto && !manual && !syncRequested) {
+      if (settings.paused) this.setStatus({ state: 'paused', message: 'Pausado', current: null });
+      else this.setStatus({ state: 'off-hours', message: 'Fora do horário de revisão', current: null });
+      return this.schedule(this.nextDelay(settings));
     }
-    if (!manual && !withinSchedule(settings.schedule, this.now())) {
-      this.setStatus({ state: 'off-hours', message: 'Fora do horário de revisão', current: null });
-      return this.schedule(settings.intervalMinutes * 60_000);
-    }
-    this.busy = this.cycle(settings).finally(() => {
+    this.syncRequested = false;
+    this.busy = this.cycle({ sync: auto || syncRequested, auto }).finally(() => {
       this.busy = undefined;
     });
     await this.busy;
-    const latest = this.store.settings();
-    this.schedule(latest.paused || latest.githubDisconnected ? null : this.manual.length ? 0 : latest.intervalMinutes * 60_000);
+    if (this.clearing) return;
+    this.schedule(this.nextDelay(this.store.settings()));
   }
-
-  private readonly waiting = new Map<string, { key: string; since: number; pending: string[]; cycle: number }>();
-  private cycleNumber = 0;
 
   private async loadChecks(pull: PullRequest, settings: Settings): Promise<CheckRun[] | null> {
     try {
       const ignored = nameMatcher(settings.checks.ignored);
       return (await this.github.checks(pull.repo, pull.headSha)).map((c) => ({ ...c, ignored: ignored(c.name) }));
     } catch (error) {
-      if (error instanceof GitHubError && (error.code === 'AUTH' || error.code === 'RATE_LIMIT')) throw error;
-      this.store.log('warn', `${prKey(pull.repo, pull.number)}: não foi possível ler os checks (${error instanceof Error ? error.message : String(error)}).`);
+      if (fatal(error)) throw error;
+      this.store.log('warn', `${prKey(pull.repo, pull.number)}: não foi possível ler os checks (${errorText(error)}).`);
       return null;
     }
   }
 
-  private async cycle(settings: Settings) {
-    this.setStatus({ state: 'checking', message: 'Procurando PRs para revisar…', current: null });
+  private async cycle(mode: { sync: boolean; auto: boolean }) {
+    this.setStatus({ state: 'checking', message: mode.sync ? 'Procurando PRs para revisar…' : 'Processando pedidos manuais…', current: null });
     try {
       const login = await this.github.viewer();
       this.account = { ...this.account, state: 'connected', login };
       await this.refreshAgents();
-      const candidates = await this.candidates(settings);
-      this.cycleNumber++;
-      let reviewed = 0;
-      for (const candidate of candidates) {
-        if (this.stopped) break;
-        const current = this.store.settings();
-        if ((current.paused || current.githubDisconnected) && !candidate.manual) continue;
-        if (!candidate.manual && this.store.roundsSince(new Date(this.now().getTime() - 3_600_000)) >= current.maxReviewsPerHour) {
-          this.store.log('warn', 'Limite de revisões por hora atingido. As próximas PRs ficam para depois.');
-          break;
-        }
-        if (await this.reviewIfNeeded(candidate, current, login)) reviewed++;
-      }
-      for (const [id, entry] of this.waiting) if (entry.cycle !== this.cycleNumber) this.waiting.delete(id);
-      this.status = {
-        ...this.status,
-        waitingChecks: [...this.waiting.values()].map((w) => ({ key: w.key, since: new Date(w.since).toISOString(), pending: w.pending })),
-      };
-      const paused = this.store.settings().paused;
+      if (mode.sync) await this.sync(login);
+      await this.evaluateAll();
+      const reviewed = await this.drain(mode.auto);
+      const settings = this.store.settings();
+      const paused = settings.paused;
+      const limited = this.status.limitUntil && Date.parse(this.status.limitUntil) > this.now().getTime();
       this.setStatus({
         state: paused ? 'paused' : 'idle',
-        message: paused ? 'Pausado' : reviewed ? `${reviewed} PR(s) revisada(s) nesta verificação` : 'Nenhuma PR nova para revisar',
-        lastCheck: this.now().toISOString(),
+        message: paused
+          ? mode.sync
+            ? 'Pausado · lista sincronizada'
+            : 'Pausado'
+          : limited
+            ? `Limite de ${settings.maxReviewsPerHour} revisões por hora atingido`
+            : reviewed
+              ? `${reviewed} PR(s) revisada(s) nesta verificação`
+              : 'Nenhuma PR nova para revisar',
+        lastCheck: mode.sync ? this.now().toISOString() : this.status.lastCheck,
         current: null,
       });
+      this.failures = 0;
+      this.lastFailure = null;
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = errorText(error);
       if (error instanceof GitHubError && (error.code === 'AUTH' || error.code === 'MISSING_GH'))
         this.account = { ...this.account, state: error.code === 'AUTH' ? 'logged-out' : 'missing-gh', login: null };
-      this.store.log('error', message);
-      this.setStatus({ state: 'error', message, lastCheck: this.now().toISOString(), current: null });
+      let text = message;
+      if (error instanceof GitHubError && error.code === 'RATE_LIMIT') {
+        const reset = (await this.github.rateReset('search')) ?? (await this.github.rateReset('core'));
+        const until = reset ?? new Date(this.now().getTime() + 60_000);
+        this.status = { ...this.status, limitUntil: until.toISOString() };
+        text = `Limite da API do GitHub atingido. Nova tentativa às ${until.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}.`;
+      }
+      this.failures++;
+      if (text !== this.lastFailure) this.store.log('error', text);
+      this.lastFailure = text;
+      this.setStatus({ state: 'error', message: text, lastCheck: this.now().toISOString(), current: null });
     }
   }
 
-  private async candidates(settings: Settings): Promise<Candidate[]> {
-    const result = new Map<string, Candidate>();
-    const add = (ref: PullRef, source: Candidate['source']) => {
-      const key = prKey(ref.repo, ref.number);
-      if (!result.has(key)) result.set(key, { ...ref, manual: source === 'manual', source });
-    };
-    for (const ref of this.manual.splice(0)) add(ref, 'manual');
-    if (settings.paused) return [...result.values()];
-    const unselected = new Map<string, number>();
-    const requested = await this.github.requested(settings.triggers.teamRequests);
-    const authored = settings.triggers.ownPullRequests ? await this.github.authored() : [];
-    const tracked = this.store.trackedPulls(new Date(this.now().getTime() - TRACK_WINDOW_DAYS * 86_400_000));
-    const groups: [PullRef[], Candidate['source']][] = [
-      [requested, 'requested'],
-      [authored, 'authored'],
-      [tracked, 'tracked'],
-    ];
-    for (const [refs, source] of groups) {
-      for (const ref of refs) {
-        this.store.seeRepo(ref.repo);
-        if (!this.store.repoEnabled(ref.repo, settings.repoScope)) {
-          if (source === 'requested') unselected.set(ref.repo, (unselected.get(ref.repo) ?? 0) + 1);
-          continue;
-        }
-        add(ref, source);
+  private async sync(login: string) {
+    const settings = this.store.settings();
+    const d = settings.discovery;
+    const results: { source: DiscoverySource; hits: SearchHit[] }[] = [];
+    const failed: DiscoverySource[] = [];
+    for (const query of discoveryQueries(d, this.now())) {
+      if (this.stopped || this.clearing) return;
+      try {
+        const { hits, truncated } = await this.github.searchPulls(query.query);
+        results.push({ source: query.source, hits });
+        if (truncated) this.store.log('warn', `A busca “${query.label}” trouxe resultados demais; só as primeiras ${hits.length} PRs foram consideradas.`);
+      } catch (error) {
+        if (fatal(error)) throw error;
+        failed.push(query.source);
+        this.store.log('warn', `A busca “${query.label}” falhou: ${errorText(error)}`);
       }
     }
+    const found = new Map<string, Set<DiscoverySource>>();
+    const hits = new Map<string, SearchHit>();
+    const unselected = new Map<string, number>();
+    for (const [key, { hit, sources }] of mergeHits(d, results)) {
+      this.store.seeRepo(hit.repo);
+      if (!this.store.repoEnabled(hit.repo, settings.repoScope)) {
+        if (sources.has('direct') || sources.has('team')) unselected.set(hit.repo, (unselected.get(hit.repo) ?? 0) + 1);
+        continue;
+      }
+      const own = hit.author.toLowerCase() === login.toLowerCase();
+      if (excludedBy(hit, d) || !authorAllowed(hit.author, own, d)) continue;
+      found.set(key, new Set(sources));
+      hits.set(key, hit);
+    }
+    for (const source of failed)
+      for (const key of this.store.evaluationKeys()) {
+        const facts = this.store.facts(key);
+        if (facts?.sources.includes(source)) found.set(key, new Set([...(found.get(key) ?? []), source]));
+      }
+    if (d.followUp) for (const key of this.followUpKeys()) found.set(key, new Set([...(found.get(key) ?? []), 'follow-up']));
+    for (const [key, sources] of found) {
+      if (this.stopped || this.clearing) return;
+      const hit = hits.get(key);
+      const [repo, number] = [key.slice(0, key.lastIndexOf('#')), Number(key.slice(key.lastIndexOf('#') + 1))];
+      const followOnly = !hit && sources.has('follow-up');
+      try {
+        if (followOnly || this.store.needsRefresh(key, hit?.updatedAt ?? null, REFRESH_MAX_AGE_MS)) await this.refreshPull({ repo, number }, login, hit?.updatedAt);
+        else if (hit) this.store.touchFromHit(hit);
+      } catch (error) {
+        if (fatal(error)) throw error;
+        found.delete(key);
+        this.store.log('warn', `${key}: não foi possível atualizar (${errorText(error)}).`);
+      }
+    }
+    const known = new Map([...found].filter(([key]) => this.store.facts(key)).map(([key, sources]) => [key, [...sources]] as [string, DiscoverySource[]]));
+    const lost = this.store.setSources(known);
+    for (const key of lost) {
+      const facts = this.store.facts(key);
+      if (!facts?.open || this.stopped || this.clearing) continue;
+      try {
+        await this.refreshPull({ repo: facts.repo, number: facts.number }, login);
+      } catch (error) {
+        if (fatal(error)) throw error;
+      }
+      if (d.followUp && this.followUpDue(key)) this.store.addSource(key, 'follow-up');
+    }
     this.status = { ...this.status, unselectedPending: [...unselected].map(([repo, count]) => ({ repo, count })) };
-    return [...result.values()];
   }
 
-  private async reviewIfNeeded(candidate: Candidate, settings: Settings, login: string) {
-    const key = prKey(candidate.repo, candidate.number);
-    if (!candidate.manual && this.store.isIgnored(key)) return false;
-    const pull = await this.github.pull(candidate);
-    this.store.upsertPull(pull);
-    if (!pull.open || pull.draft) {
-      if (!pull.open) this.store.setPullOpen(key, false);
+  private followUpDue(key: string) {
+    const facts = this.store.facts(key);
+    if (!facts?.open || facts.ignored) return false;
+    const since = new Date(this.now().getTime() - FOLLOW_UP_DAYS * 86_400_000);
+    return needsFollowUp(latestBaseline(this.store.githubReviews(key), this.store.roundFacts(key)), since);
+  }
+
+  private followUpKeys() {
+    return this.store.evaluationKeys().filter((key) => this.followUpDue(key));
+  }
+
+  private async refreshPull(ref: PullRef, login: string, seen?: string | null) {
+    const key = prKey(ref.repo, ref.number);
+    let pull: PullRequest;
+    try {
+      pull = await this.github.pull(ref);
+    } catch (error) {
+      if (error instanceof GitHubError && error.code === 'NOT_FOUND' && this.store.facts(key)) {
+        this.store.setPullOpen(key, false);
+        this.store.dequeue(key);
+        return null;
+      }
+      throw error;
+    }
+    const realKey = prKey(pull.repo, pull.number);
+    this.store.upsertPull(pull, seen ?? null);
+    if (pull.open) this.store.replaceGithubReviews(realKey, await this.github.reviews({ repo: pull.repo, number: pull.number }, login));
+    else this.store.dequeue(realKey);
+    return pull;
+  }
+
+  private async evaluateAll() {
+    for (const key of this.store.evaluationKeys()) {
+      if (this.stopped || this.clearing) return;
+      try {
+        await this.evaluate(key, { network: true });
+      } catch (error) {
+        if (fatal(error)) throw error;
+        this.store.log('warn', `${key}: não foi possível avaliar a elegibilidade (${errorText(error)}).`);
+      }
+    }
+  }
+
+  private baselineRecord(baseline: Baseline | null): BaselineRecord | null {
+    return baseline ? { kind: baseline.kind, sha: baseline.sha, at: baseline.at, state: baseline.state, roundId: baseline.roundId } : null;
+  }
+
+  private async evaluate(key: string, options: { network: boolean; manual?: boolean }): Promise<EligibilityResult | null> {
+    const facts = this.store.facts(key);
+    if (!facts) return null;
+    const global = this.store.settings();
+    const settings = effectiveSettings(global, this.store.repoOverrides(facts.repo));
+    const entry = this.store.queueEntry(key);
+    const manual = options.manual ?? entry?.manual ?? false;
+    const rounds = this.store.roundFacts(key);
+    const reviews = this.store.githubReviews(key);
+    const input: EligibilityInput = {
+      now: this.now(),
+      viewer: this.account.login ?? '',
+      manual,
+      running: this.current?.key === key || !!entry?.startedAt,
+      incrementalEnabled: settings.incremental && !entry?.full,
+      pull: { repo: facts.repo, author: facts.author, labels: facts.labels, draft: facts.draft, open: facts.open, headSha: facts.headSha },
+      prefs: { ignored: facts.ignored, disabled: facts.disabled, skipSha: facts.skipSha, settledSha: facts.settledSha },
+      sources: facts.sources.filter((s) => s !== 'manual'),
+      discovery: global.discovery,
+      repoEnabled: this.store.repoEnabled(facts.repo, global.repoScope),
+      rounds,
+      reviews,
+      change: undefined,
+    };
+    const baseline = latestBaseline(reviews, rounds);
+    const reference = latestReference(reviews, rounds);
+    let result = evaluateEligibility(input);
+    if (result.eligible && reference && reference.sha !== facts.headSha) {
+      input.change = await this.changeSince(facts, reference.sha, settings, options.network);
+      if (input.change !== undefined) result = evaluateEligibility(input);
+    }
+    const current = this.store.facts(key);
+    if (!current || current.headSha !== facts.headSha) return result;
+    this.store.setEligibility(key, result, this.baselineRecord(baseline));
+    this.syncQueue(current, result, this.store.queueEntry(key));
+    return result;
+  }
+
+  private syncQueue(facts: PullFacts, result: EligibilityResult, entry: QueueEntry | null) {
+    if (entry?.startedAt) return;
+    if (!facts.open || facts.ignored) {
+      if (entry) this.store.dequeue(facts.key);
+      return;
+    }
+    if (result.eligible) {
+      this.store.enqueue(facts.key, facts.headSha, {
+        manual: entry?.manual,
+        full: entry?.full,
+        notBefore: entry?.manual ? entry.notBefore : result.retryAt,
+        note: result.retryAt && !entry?.manual ? 'Nova tentativa depois de uma falha' : undefined,
+      });
+    } else if (entry && !entry.manual) {
+      this.store.dequeue(facts.key);
+      this.waiting.delete(facts.key);
+    }
+  }
+
+  private async changeSince(facts: PullFacts, sha: string, settings: Settings, network: boolean): Promise<SnapshotChange | null | undefined> {
+    const ignored = pathMatcher(settings.ignoredPaths);
+    const after = this.store.snapshot(facts.key, facts.headSha) ?? (network ? await this.headSnapshot(facts) : null);
+    const before = this.store.snapshot(facts.key, sha) ?? (network ? await this.snapshotAt(facts, sha) : null);
+    if (!after || !before) return network ? null : undefined;
+    return compareSnapshots(before, after, ignored);
+  }
+
+  private async pullDiff(ref: PullRef, headSha: string, signal?: AbortSignal) {
+    const id = `${prKey(ref.repo, ref.number)}@${headSha}`;
+    const cached = this.diffs.get(id);
+    if (cached !== undefined) return cached;
+    const diff = await this.github.diff(ref, signal);
+    this.diffs.set(id, diff);
+    while (this.diffs.size > MAX_DIFF_CACHE) this.diffs.delete(this.diffs.keys().next().value!);
+    return diff;
+  }
+
+  private async headSnapshot(facts: PullFacts): Promise<Snapshot | null> {
+    try {
+      const snapshot = snapshotFromDiff(await this.pullDiff(facts, facts.headSha));
+      this.store.saveSnapshot(facts.key, facts.headSha, snapshot);
+      return snapshot;
+    } catch (error) {
+      if (fatal(error)) throw error;
+      this.store.log('warn', `${facts.key}: não foi possível ler o diff para comparar (${errorText(error)}).`);
+      return null;
+    }
+  }
+
+  private async snapshotAt(facts: PullFacts, sha: string): Promise<Snapshot | null> {
+    const id = `${facts.key}@${sha}`;
+    if (this.compareFailed.has(id) || !facts.baseRef) return null;
+    try {
+      const snapshot = snapshotFromFiles(await this.github.compareFiles(facts.repo, facts.baseRef, sha));
+      this.store.saveSnapshot(facts.key, sha, snapshot);
+      return snapshot;
+    } catch (error) {
+      if (fatal(error)) throw error;
+      this.compareFailed.add(id);
+      this.store.log('warn', `${facts.key}: não foi possível comparar com o commit ${sha.slice(0, 7)} da última revisão (${errorText(error)}). A próxima revisão será completa.`);
+      return null;
+    }
+  }
+
+  private async drain(auto: boolean) {
+    let reviewed = 0;
+    let autoAllowed = auto;
+    const tried = new Set<string>();
+    this.status = { ...this.status, limitUntil: null };
+    while (!this.stopped && !this.clearing) {
+      const settings = this.store.settings();
+      const now = this.now().getTime();
+      const entry = this.store
+        .queueEntries()
+        .find((e) => !e.startedAt && !tried.has(e.key) && (e.manual || autoAllowed) && (!e.notBefore || Date.parse(e.notBefore) <= now));
+      if (!entry) break;
+      if (!entry.manual) {
+        if (settings.paused || settings.githubDisconnected || !withinSchedule(settings.schedule, this.now())) {
+          autoAllowed = false;
+          continue;
+        }
+        const since = new Date(now - HOUR_MS);
+        if (this.store.roundsSince(since) >= settings.maxReviewsPerHour) {
+          const oldest = this.store.oldestRoundSince(since);
+          const until = new Date((oldest ? Date.parse(oldest) : now) + HOUR_MS);
+          this.status = { ...this.status, limitUntil: until.toISOString() };
+          this.store.log('warn', `Limite de ${settings.maxReviewsPerHour} revisões por hora atingido. A fila continua às ${until.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}.`);
+          autoAllowed = false;
+          continue;
+        }
+      }
+      tried.add(entry.key);
+      if (await this.runEntry(entry)) reviewed++;
+    }
+    return reviewed;
+  }
+
+  private async runEntry(entry: QueueEntry) {
+    const key = entry.key;
+    const ref = { repo: entry.repo, number: entry.number };
+    const login = this.account.login ?? (await this.github.viewer());
+    let pull: PullRequest | null;
+    try {
+      pull = await this.refreshPull(ref, login);
+    } catch (error) {
+      if (fatal(error)) throw error;
+      this.store.setQueueWait(key, new Date(this.now().getTime() + QUEUE_RETRY_MS).toISOString(), `Falha ao consultar a PR: ${errorText(error)}`.slice(0, 300));
       return false;
     }
-    const own = pull.author.toLowerCase() === login.toLowerCase();
-    if (!candidate.manual) {
-      if (own && !settings.triggers.ownPullRequests) return false;
-      const { authors, labels } = settings.triggers;
-      if (!own && authors.length && !authors.some((a) => a.toLowerCase() === pull.author.toLowerCase())) return false;
-      if (labels.length && !pull.labels.some((l) => labels.some((x) => x.toLowerCase() === l.toLowerCase()))) return false;
-      if (this.store.hasRound(key, pull.headSha)) return false;
-      if (this.store.failedAttempts(key, pull.headSha) >= MAX_FAILED_ATTEMPTS) return false;
+    if (!pull) return false;
+    const result = await this.evaluate(key, { network: true, manual: entry.manual });
+    if (!result?.eligible) {
+      this.store.dequeue(key);
+      this.waiting.delete(key);
+      if (result) this.store.log('info', `${key}: saiu da fila antes de começar (${result.message})`);
+      return false;
     }
+    if (!entry.manual && result.retryAt && Date.parse(result.retryAt) > this.now().getTime()) return false;
+    const facts = this.store.facts(key)!;
     const overrides = this.store.repoOverrides(pull.repo);
+    const settings = effectiveSettings(this.store.settings(), overrides);
     let checks: CheckRun[] | null | undefined;
     if (settings.checks.enabled) {
       checks = await this.loadChecks(pull, settings);
-      const id = key + '@' + pull.headSha;
       const pending = checks ? checkSummary(checks).pending : [];
-      if (!candidate.manual && settings.checks.waitPending && pending.length) {
-        const since = this.waiting.get(id)?.since ?? this.now().getTime();
-        if (this.now().getTime() - since < settings.checks.maxWaitMinutes * 60_000) {
-          if (!this.waiting.has(id)) this.store.log('info', `${key}: aguardando ${pending.length} check(s) terminarem antes de revisar.`);
-          this.waiting.set(id, { key, since, pending: pending.map((c) => c.name), cycle: this.cycleNumber });
+      if (!entry.manual && settings.checks.waitPending && pending.length) {
+        const now = this.now().getTime();
+        const since = entry.checksSince && entry.headSha === pull.headSha ? Date.parse(entry.checksSince) : now;
+        if (now - since < settings.checks.maxWaitMinutes * 60_000) {
+          if (!entry.checksSince) this.store.log('info', `${key}: aguardando ${pending.length} check(s) terminarem antes de revisar.`);
+          const names = pending.map((c) => c.name);
+          this.waiting.set(key, names);
+          this.store.setQueueWait(key, new Date(now + CHECKS_RETRY_MS).toISOString(), `Aguardando ${pending.length} check(s): ${names.slice(0, 5).join(', ')}`.slice(0, 300), new Date(since).toISOString());
+          this.store.setEligibility(key, { code: 'waiting-checks', eligible: true, message: `Aguardando ${pending.length} check(s) terminarem (até ${settings.checks.maxWaitMinutes} min).`, checkedAt: this.now().toISOString() }, this.baselineRecord(result.baseline));
           return false;
         }
       }
-      this.waiting.delete(id);
     }
-    await this.reviewPull(pull, effectiveSettings(settings, overrides), own, overrides, checks);
+    this.waiting.delete(key);
+    const own = pull.author.toLowerCase() === login.toLowerCase();
+    const controller = new AbortController();
+    this.current = { key, controller };
+    this.store.markQueueStarted(key, true);
+    try {
+      await this.reviewPull(pull, settings, own, overrides, checks, {
+        manual: entry.manual,
+        full: entry.full,
+        baseline: result.baseline,
+        incremental: result.incremental && !entry.full,
+        signal: controller.signal,
+      });
+    } finally {
+      this.current = undefined;
+      this.store.dequeue(key, true);
+      if (facts) await this.evaluate(key, { network: false }).catch(() => undefined);
+    }
     return true;
   }
 
   private readonly onAgentFailure = (agent: AgentId, error: AgentError) => {
-    if (error.retryAt) this.store.setAgentStatus(agent, error.retryAt, error.message);
-    this.store.log('warn', error.message);
+    if (error.retryAt) this.store.setAgentStatus(agent, error.retryAt, redact(error.message));
+    this.store.log('warn', redact(error.message));
   };
 
-  private async reviewPull(pull: PullRequest, settings: Settings, own: boolean, overrides: RepoOverrides = {}, checks?: CheckRun[] | null) {
+  private async incrementalScope(pull: PullRequest, raw: string, after: Snapshot, plan: RunPlan, ignored: (path: string) => boolean): Promise<Scope | null> {
+    if (!plan.incremental || plan.full || !plan.baseline || plan.baseline.sha === pull.headSha) return null;
+    const facts = this.store.facts(prKey(pull.repo, pull.number));
+    if (!facts) return null;
+    const before = this.store.snapshot(facts.key, plan.baseline.sha) ?? (await this.snapshotAt(facts, plan.baseline.sha));
+    if (!before) return null;
+    const change = compareSnapshots(before, after, ignored);
+    if (!hasRelevantChange(change)) return null;
+    const files = [...change.changed, ...change.added];
+    return { baseline: plan.baseline, files, unchanged: change.unchanged, ranges: focusRanges(raw, before, files) };
+  }
+
+  private carriedFindings(scope: Scope | null, findings: PreparedFinding[]): PreparedFinding[] {
+    if (!scope?.baseline.roundId) return [];
+    const unchanged = new Set(scope.unchanged);
+    const have = new Set(findings.map((f) => f.fingerprint));
+    return this.store
+      .findings(scope.baseline.roundId)
+      .filter((f) => unchanged.has(f.path) && !have.has(f.fingerprint))
+      .map(({ id: _id, ...f }) => ({ ...f, inline: false, repeated: true }));
+  }
+
+  private async reviewPull(pull: PullRequest, settings: Settings, own: boolean, overrides: RepoOverrides, checks: CheckRun[] | null | undefined, plan: RunPlan) {
     const key = prKey(pull.repo, pull.number);
     const ref = { repo: pull.repo, number: pull.number };
-    this.setStatus({ state: 'reviewing', message: `Revisando ${key}`, current: key });
-    const roundId = this.store.startRound(key, pull.headSha);
-    this.changed();
+    const roundId = this.store.startRound(key, pull.headSha, plan.manual ? 'manual' : 'auto');
+    this.setStatus({ state: 'reviewing', message: `Revisando ${key}`, current: key, runningSince: this.now().toISOString(), step: 'Iniciando' });
+    const step = (label: string) => {
+      this.store.addStep(roundId, label);
+      this.setStatus({ step: label });
+    };
     let attempts: AgentAttempt[] = [];
     let agent = '';
     try {
+      step('Lendo o diff da PR');
       const ignored = pathMatcher(settings.ignoredPaths);
-      const diff = prepareDiff(await this.github.diff(ref), ignored);
+      const raw = await this.pullDiff(ref, pull.headSha, plan.signal);
+      const headSnapshot = snapshotFromDiff(raw);
+      this.store.saveSnapshot(key, pull.headSha, headSnapshot);
+      const scope = await this.incrementalScope(pull, raw, headSnapshot, plan, ignored);
+      const diff = prepareDiff(scope ? restrictDiff(raw, scope.files) : raw, ignored);
+      this.store.setRoundScope(roundId, scope ? 'incremental' : 'full', scope?.baseline.sha ?? plan.baseline?.sha ?? null, diff.files);
       const notes: string[] = [];
+      if (scope) {
+        notes.push(`Revisão incremental: ${scope.files.length} arquivo(s) mudaram desde ${scope.baseline.label}.`);
+        step(`Escopo incremental: ${scope.files.length} arquivo(s) desde ${scope.baseline.sha.slice(0, 7)}`);
+      } else step(plan.full ? 'Escopo: revisão completa pedida por você' : 'Escopo: PR inteira');
       if (diff.truncated) notes.push('O diff é grande demais e foi analisado só em parte.');
       if (diff.skipped.length) notes.push(`Arquivos ignorados pela configuração: ${diff.skipped.slice(0, 10).join(', ')}${diff.skipped.length > 10 ? '…' : ''}.`);
       if (own) notes.push('PR própria: a revisão só comenta.');
       const posted = this.store.postedFindings(key);
-      const plan = this.composeFocuses(overrides);
+      const focusPlan = this.composeFocuses(overrides);
       const promptIds: number[] = [];
       if (settings.checks.enabled && checks === null) notes.push('Não foi possível consultar os checks da PR.');
       let findings: PreparedFinding[] = [];
       let summary = 'A PR só altera arquivos ignorados pela configuração.';
       if (diff.files.length) {
+        step('Lendo as instruções do repositório');
         const reviewPrompt = this.resolvePrompt('review', settings.reviewPrompt);
         this.store.setRoundPrompt(roundId, reviewPrompt);
-        promptIds.push(reviewPrompt.id, ...plan.promptIds);
-        const prompt = buildPrompt({
-          pull,
-          diff: diff.text,
-          repositoryInstructions: await this.github.instructions(pull.repo, pull.baseRef),
-          globalInstructions: settings.instructions,
-          previous: [...posted.values()],
-          focuses: plan.sections,
-          allowNits: settings.allowNits,
-          checks: settings.checks.enabled ? checks : undefined,
-        }, reviewPrompt.body);
+        promptIds.push(reviewPrompt.id, ...focusPlan.promptIds);
+        const incremental: IncrementalScope | undefined = scope
+          ? { since: scope.baseline.label, files: scope.files.map((path) => ({ path, ranges: scope.ranges[path] ?? [] })), unchanged: scope.unchanged }
+          : undefined;
+        const repositoryInstructions = await this.github.instructions(pull.repo, pull.baseRef);
+        const prompt = buildPrompt(
+          {
+            pull,
+            diff: diff.text,
+            repositoryInstructions,
+            globalInstructions: settings.instructions,
+            previous: [...posted.values()],
+            focuses: focusPlan.sections,
+            allowNits: settings.allowNits,
+            checks: settings.checks.enabled ? checks : undefined,
+            incremental,
+            truncated: diff.truncated,
+            omitted: diff.skipped,
+          },
+          reviewPrompt.body,
+        );
         const ranked = await runRanked({
           order: settings.agents,
           agents: this.agentInfos(),
@@ -965,9 +1774,11 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
           prompt,
           schema: reviewJsonSchema,
           execute: this.execute,
-          parse: (value) => parseAgentReview(value, plan.slugs),
+          parse: (value) => parseAgentReview(value, focusPlan.slugs),
           onFailure: this.onAgentFailure,
           now: this.now(),
+          signal: plan.signal,
+          onAttempt: (id) => step(`Analisando com ${agentLabels[id]}`),
         });
         attempts = ranked.attempts;
         agent = ranked.agent;
@@ -982,6 +1793,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
         });
         const blocking = findings.flatMap((f, i) => (SEVERITY_RANK[f.severity] >= SEVERITY_RANK[settings.blockOn] && !f.repeated ? [i] : []));
         if (settings.secondOpinion && blocking.length) {
+          step('Pedindo segunda opinião');
           const confirmPrompt = this.resolvePrompt('confirm', settings.confirmPrompt);
           try {
             const second = await runRanked({
@@ -989,12 +1801,13 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
               agents: this.agentInfos(),
               exclude: [ranked.agent],
               role: 'second-opinion',
-              prompt: buildConfirmPrompt({ pull, diff: diff.text, blocking: blocking.map((i) => findings[i]!) }, confirmPrompt.body),
+              prompt: buildConfirmPrompt({ pull, diff: diff.text, blocking: blocking.map((i) => findings[i]!), repositoryInstructions }, confirmPrompt.body),
               schema: confirmationJsonSchema,
               execute: this.execute,
               parse: parseConfirmations,
               onFailure: this.onAgentFailure,
               now: this.now(),
+              signal: plan.signal,
             });
             attempts = [...attempts, ...second.attempts];
             promptIds.push(confirmPrompt.id);
@@ -1006,11 +1819,18 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
                 : `Segunda opinião (${second.agent}) confirmou os apontamentos bloqueantes.`,
             );
           } catch (error) {
+            if (isCancelled(error) || plan.signal.aborted) throw error;
             attempts = [...attempts, ...((error as { attempts?: AgentAttempt[] }).attempts ?? [])];
             notes.push('Segunda opinião indisponível: os bloqueantes não foram confirmados por outro agente.');
           }
         }
       } else notes.push('Nenhum arquivo analisável.');
+      if (plan.signal.aborted) throw new CancelledError();
+      const carried = this.carriedFindings(scope, findings);
+      if (carried.length) {
+        findings = [...findings, ...carried];
+        notes.push(`${carried.length} apontamento(s) da revisão anterior continuam valendo: os arquivos deles não mudaram.`);
+      }
       let decision = decide(findings, settings.blockOn, !diff.truncated && diff.files.length > 0);
       if (settings.checks.enabled && checks) {
         const summaryOfChecks = checkSummary(checks);
@@ -1021,15 +1841,25 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
         if (summaryOfChecks.pending.length) notes.push(`${summaryOfChecks.pending.length} check(s) ainda em andamento quando a revisão rodou.`);
       }
       decision = applyDecisionMode(decision, settings.decisionMode, own);
-      const payload = buildPayload({ summary, findings, decision, notes, footer: settings.footer, focusNames: plan.names, checks: settings.checks.enabled ? checks : undefined });
+      if (scope && scope.baseline.kind === 'github' && scope.baseline.roundId === null && scope.baseline.state === 'CHANGES_REQUESTED' && decision === 'APPROVE') {
+        decision = 'COMMENT';
+        notes.push('Sua última revisão manual pediu mudanças: numa revisão incremental o app não aprova por cima dela.');
+      }
+      step('Montando a revisão');
+      const payload = buildPayload({ summary, findings, decision, notes, footer: settings.footer, focusNames: focusPlan.names, checks: settings.checks.enabled ? checks : undefined });
       let status: 'simulated' | 'pending' | 'published' = settings.publishMode === 'review' ? 'pending' : 'simulated';
       let githubUrl: string | undefined;
+      let githubReviewId: number | undefined;
       let sent = payload;
+      if (plan.signal.aborted) throw new CancelledError();
       if (settings.publishMode === 'auto') {
+        step('Publicando no GitHub');
         const result = await this.submit(ref, payload);
         status = 'published';
         githubUrl = result.url;
+        githubReviewId = result.id;
         sent = result.payload;
+        this.store.addGithubReview(key, { id: result.id, state: REVIEW_STATE[sent.event], commitId: pull.headSha, submittedAt: this.now().toISOString(), hasBody: true });
       }
       this.store.finishRound(roundId, {
         status,
@@ -1042,18 +1872,28 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
         notes,
         findings,
         githubUrl,
+        githubReviewId,
         checks: checks ?? [],
-        focuses: plan.focuses,
+        focuses: focusPlan.focuses,
         promptIds,
       });
-      this.store.log('info', `${key}: ${decision} (${status}) com ${agent || 'nenhum agente'}`);
+      this.store.addStep(roundId, status === 'published' ? 'Publicada no GitHub' : status === 'pending' ? 'Aguardando sua publicação' : 'Simulação concluída: nada foi publicado');
+      this.store.log('info', `${key}: ${decision} (${status}) com ${agent || 'nenhum agente'}${scope ? ', revisão incremental' : ''}`);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
       attempts = [...attempts, ...((error as { attempts?: AgentAttempt[] }).attempts ?? [])];
-      this.store.failRound(roundId, message, attempts, agent, checks ?? []);
-      this.store.log('error', `${key}: ${message}`);
-      if (error instanceof GitHubError && (error.code === 'AUTH' || error.code === 'RATE_LIMIT')) throw error;
+      if (isCancelled(error) || plan.signal.aborted) {
+        const reason = typeof plan.signal.reason === 'string' ? plan.signal.reason : 'Cancelada.';
+        this.store.cancelRound(roundId, reason, attempts, agent);
+        this.store.log('info', `${key}: ${reason}`);
+      } else {
+        const text = redact(errorText(error));
+        this.store.addStep(roundId, 'Falhou');
+        this.store.failRound(roundId, text, attempts, agent, checks ?? []);
+        this.store.log('error', `${key}: ${text}`);
+        if (fatal(error)) throw error;
+      }
     } finally {
+      this.status = { ...this.status, step: null, runningSince: null, current: null };
       const done = this.store.round(roundId);
       if (done) this.emit('round', done);
       this.changed();
