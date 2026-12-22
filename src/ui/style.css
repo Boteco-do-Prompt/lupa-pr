@@ -48,7 +48,10 @@
   color-scheme: dark;
 }
 
+@custom-variant short (@media (max-height: 640px));
+
 @theme inline {
+  --container-8xl: 96rem;
   --color-bg: var(--bg);
   --color-card: var(--card);
   --color-line: var(--line);
@@ -68,7 +71,30 @@ body {
   color: var(--fg);
 }
 
-:where(a, button, input, textarea, select, [tabindex]):focus-visible {
-  outline: 2px solid var(--brand);
-  outline-offset: 2px;
+@layer base {
+  :where(a, button, input, textarea, select, summary, [tabindex]):focus-visible {
+    outline: 2px solid var(--brand);
+    outline-offset: 2px;
+  }
+
+  :where(input:not([type='checkbox'], [type='radio'], [type='range']), textarea, select):focus-visible {
+    outline-offset: -1px;
+  }
+}
+
+.anchored {
+  inset: auto;
+  margin: 0.25rem 0;
+  max-height: 22rem;
+  position-area: block-end span-inline-end;
+  position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline, --below-tight;
+}
+
+.anchored-end {
+  position-area: block-end span-inline-start;
+}
+
+@position-try --below-tight {
+  position-area: block-end span-inline-end;
+  max-height: calc(100% - 0.75rem);
 }

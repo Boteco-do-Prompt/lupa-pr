@@ -34,8 +34,8 @@ test('cenário 1: PR ignorada não volta à fila na sincronização nem depois d
     assert.equal(t.store.pull('time/app#8')!.ignored, true, 'continua ignorada depois de reiniciar');
     assert.equal(t.rounds('time/app#8').length, 0);
     assert.equal(t.hub.calls.filter((c) => /\/reviews$/.test(c)).length, 0, 'ignorar não escreve nada no GitHub');
-    assert.equal(t.store.listPulls({ page: 1, pageSize: 25, filters: { view: 'active' } }).rows.some((r) => r.key === 'time/app#8'), false);
-    assert.equal(t.store.listPulls({ page: 1, pageSize: 25, filters: { view: 'ignored' } }).total, 1);
+    assert.equal(t.store.listPulls({ page: 1, pageSize: 25 }).rows.some((r) => r.key === 'time/app#8'), false, 'ignorada some da lista padrão');
+    assert.equal(t.store.listPulls({ page: 1, pageSize: 25, filters: { situation: 'ignored' } }).total, 1);
     await t.service.pullAction(['time/app#8'], 'restore');
     assert.ok(t.store.queueEntry('time/app#8'), 'restaurar devolve à fila');
     await t.service.pullAction(['time/app#8'], 'ignore');
@@ -177,7 +177,7 @@ test('cenário 7: revisões manuais no GitHub são reconhecidas; comentário sim
     assert.equal(pull.eligibility.code, 'reviewed');
     assert.match(pull.eligibility.message, /no GitHub/);
     assert.equal(pull.reviewedBy, 'github');
-    assert.equal(t.store.listGithubReviews({ page: 1, pageSize: 10, filters: { pr: KEY } }).total, 3, 'só as revisões da sua conta ficam guardadas');
+    assert.equal(t.store.listHistory({ page: 1, pageSize: 10, filters: { pr: KEY } }).total, 3, 'só as revisões da sua conta ficam guardadas');
 
     t.hub.pulls[0]!.head = SHA2;
     t.hub.requested = [];
@@ -220,7 +220,7 @@ test('cenários 10 e 11: critérios de descoberta são respeitados e PR achada p
     assert.ok(t.hub.queries.some((q) => q.includes('user-review-requested:@me')));
     assert.ok(!t.hub.queries.some((q) => / review-requested:@me/.test(q)), 'pedido à equipe desligado não é consultado');
     assert.ok(t.hub.queries.every((q) => q.includes('-label:wip') && q.includes('org:time') && q.includes('draft:false')));
-    const pulls = t.store.listPulls({ page: 1, pageSize: 25, filters: { view: 'all' } }).rows;
+    const pulls = t.store.listPulls({ page: 1, pageSize: 25 }).rows;
     assert.deepEqual(pulls.map((p) => p.key), [KEY], 'equipe, label excluída, outra organização e rascunho ficam de fora');
     assert.deepEqual(pulls[0]!.sources.sort(), ['assigned', 'direct', 'mentioned']);
     assert.equal(t.store.queueEntries().length, 1, 'sem duplicata na fila');
@@ -232,10 +232,11 @@ test('cenários 10 e 11: critérios de descoberta são respeitados e PR achada p
     t.service.updateSettings({ discovery: { ...discovery, team: true, direct: false, mentioned: false, assigned: false } });
     await t.sync();
     assert.deepEqual(t.store.pull('time/app#8')!.sources, ['team'], 'só pedido à equipe');
-    assert.equal(t.store.pull(KEY)!.eligibility.code, 'not-matched', 'pedido direto não conta como pedido à equipe');
+    assert.deepEqual(t.store.pull(KEY)!.sources, [], 'pedido direto não conta como pedido à equipe');
     t.service.updateSettings({ discovery: { ...discovery, direct: false, team: false, mentioned: false, assigned: false, followUp: false } });
     await t.sync();
-    assert.equal(t.store.pull(KEY)!.eligibility.code, 'not-matched');
+    assert.equal(t.store.pull('time/app#8')!.eligibility.code, 'not-matched');
+    assert.equal(t.store.pull(KEY)!.eligibility.code, 'analyzed', 'commit já revisado continua em dia mesmo fora dos critérios');
     assert.equal(t.store.queueEntries().length, 0, 'quem deixa de atender aos critérios sai da fila');
     assert.equal(t.rounds().length, 1, 'mudar critérios não apaga histórico');
   } finally {
@@ -322,7 +323,8 @@ test('cenário 12: cada escopo de limpeza remove só o que promete', async () =>
     t.store.log('warn', 'antes');
     await t.service.clearData('factory');
     stats = t.store.stats();
-    assert.deepEqual([stats.pulls, stats.rounds, stats.logs, stats.queue, stats.posted, stats.repos, stats.githubReviews, stats.snapshots, stats.customPrompts, stats.focuses], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert.equal(t.store.listLogs({ page: 1, pageSize: 100 }).rows.some((l) => l.message === 'antes'), false, 'o registro anterior some');
+    assert.deepEqual([stats.pulls, stats.rounds, stats.queue, stats.posted, stats.repos, stats.githubReviews, stats.snapshots, stats.customPrompts, stats.focuses], [0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert.equal(stats.prompts, 17, 'os prompts e focos originais voltam');
     assert.equal(t.store.settings().paused, true, 'depois de apagar tudo o serviço fica pausado');
     assert.equal(t.service.state().status.state, 'paused');
@@ -425,6 +427,7 @@ test('falhas: nova tentativa com espera crescente e no máximo três por commit'
     assert.equal(t.rounds().length, 3);
     assert.equal(t.store.pull(KEY)!.eligibility.code, 'failed');
     delete t.behavior.fail.claude;
+    assert.match(t.lastRound().pullReason!, /Falhou 3 vezes neste commit/);
     await t.service.pullAction([KEY], 'review');
     await t.drainManual();
     assert.equal(t.lastRound().status, 'pending', '“Revisar agora” tenta de novo depois do limite');
@@ -443,6 +446,8 @@ test('rodada pendente antiga é descartada quando uma mais nova termina e a fila
     await t.cycle();
     assert.equal(t.store.round(first.id)!.status, 'discarded');
     assert.match(t.store.round(first.id)!.notes.join(' '), /rodada mais nova/);
+    assert.deepEqual(t.store.round(first.id)!.newer, { id: t.lastRound().id, seq: 2 });
+    assert.equal(t.lastRound().newer, null);
 
     t.store.saveSettings({ paused: true });
     t.hub.diffs[SHA3] = diffWith('// muda de novo');
@@ -492,16 +497,20 @@ test('agentes: detecção em paralelo e única, caminho manual validado e diagn�
     await Promise.all([t.service.refreshAgents(), t.service.refreshAgents(), t.service.refreshAgents()]);
     assert.equal(calls, 1, 'chamadas simultâneas compartilham a mesma detecção');
     const infos = t.service.agentInfos();
-    assert.deepEqual(infos.map((a) => [a.id, a.status, a.isDefault]), [
+    assert.deepEqual(infos.map((a) => [a.id, a.status, a.active]), [
       ['claude', 'available', true],
       ['codex', 'available', false],
+    ]);
+    assert.deepEqual(t.service.providerInfos().map((p) => [p.id, p.status, p.ready]), [
+      ['claude', 'available', true],
+      ['codex', 'available', true],
       ['ollama', 'missing', false],
     ]);
-    await assert.rejects(t.service.setAgentPath('claude', 'relativo/claude'), /caminho completo/);
-    await assert.rejects(t.service.setAgentPath('claude', '/nao/existe/claude'), /não existe/);
+    await assert.rejects(t.service.setProviderPath('claude', 'relativo/claude'), /caminho completo/);
+    await assert.rejects(t.service.setProviderPath('claude', '/nao/existe/claude'), /não existe/);
     t.service.setDefaultAgent('codex');
     assert.equal(t.service.agentInfos()[0]!.id, 'codex');
-    const diag = t.service.agentDiagnostics('claude');
+    const diag = t.service.providerDiagnostics('claude');
     assert.ok(diag.checks.some((c) => c.label === 'Executável' && c.ok === true));
     assert.doesNotMatch(JSON.stringify(diag), /gho_|sk-/);
   } finally {

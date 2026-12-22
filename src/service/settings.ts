@@ -1,24 +1,31 @@
 import { z } from 'zod';
 import {
-  agentIds,
   decisionModes,
   checkFailureModes,
   notificationModes,
+  providerIds,
+  providerLabels,
   publishModes,
   type AgentSetting,
   type ChecksSettings,
   type DiscoverySettings,
+  type ProviderId,
+  type ProviderProbe,
+  type ProviderSetting,
   type RepoOverrides,
   type Settings,
 } from './types.ts';
 
 const defaultChecks: ChecksSettings = { enabled: true, onFailure: 'no-approve', waitPending: true, maxWaitMinutes: 60, ignored: [] };
 
-const defaultAgents: AgentSetting[] = [
-  { id: 'claude', enabled: true, model: '', path: '' },
-  { id: 'codex', enabled: true, model: '', path: '' },
-  { id: 'ollama', enabled: true, model: 'qwen2.5-coder:7b', path: '' },
-];
+const SUGGESTED_OLLAMA_MODEL = 'qwen2.5-coder:7b';
+const defaultModel: Record<ProviderId, string> = { claude: '', codex: '', ollama: SUGGESTED_OLLAMA_MODEL };
+const defaultProviders = Object.fromEntries(providerIds.map((id) => [id, { path: '', seen: false }])) as Record<ProviderId, ProviderSetting>;
+
+export const MAX_AGENTS = 20;
+export const MAX_AGENT_NAME = 60;
+export const MODEL_NAME = /^[A-Za-z0-9][\w.:/@[\]-]{0,99}$/;
+const AGENT_ID = /^[a-z0-9-]{1,60}$/;
 
 export const defaultDiscovery: DiscoverySettings = {
   direct: true,
@@ -53,8 +60,10 @@ export const defaultSettings: Settings = {
   incremental: true,
   schedule: { enabled: false, days: [1, 2, 3, 4, 5], start: '09:00', end: '18:00' },
   repoScope: 'all',
-  agents: defaultAgents,
+  agents: [],
+  providers: defaultProviders,
   secondOpinion: false,
+  confirmAgent: '',
   ignoredPaths: ['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lock', 'Cargo.lock', 'go.sum', '**/dist/**', '**/*.min.js', '**/*.snap'],
   footer: 'Revisão gerada automaticamente por IA (Lupa PR).',
   instructions: '',
@@ -114,15 +123,31 @@ const agentPath = z
   .refine((s) => !/[\0\n\r]/.test(s))
   .catch('');
 
+const modelName = z
+  .string()
+  .transform((s) => s.trim())
+  .refine((s) => s === '' || MODEL_NAME.test(s))
+  .catch('');
+
+const agentSchema = z.object({
+  id: z.string().regex(AGENT_ID),
+  name: z.string().transform((s) => s.trim().slice(0, MAX_AGENT_NAME)),
+  provider: z.enum(providerIds),
+  model: modelName,
+  enabled: z.boolean().catch(true),
+});
+
 const agentsSchema = z.array(z.unknown()).transform((items): AgentSetting[] => {
   const seen = new Map<string, AgentSetting>();
   for (const item of items) {
-    const parsed = z.object({ id: z.enum(agentIds), enabled: z.boolean().catch(true), model: text(100).catch(''), path: agentPath.optional().transform((v) => v ?? '') }).safeParse(item);
-    if (parsed.success && !seen.has(parsed.data.id)) seen.set(parsed.data.id, parsed.data);
+    const parsed = agentSchema.safeParse(item);
+    if (parsed.success && !seen.has(parsed.data.id)) seen.set(parsed.data.id, { ...parsed.data, name: parsed.data.name || providerLabels[parsed.data.provider] });
   }
-  for (const agent of defaultAgents) if (!seen.has(agent.id)) seen.set(agent.id, agent);
-  return [...seen.values()];
+  return [...seen.values()].slice(0, MAX_AGENTS);
 });
+
+const providerSchema = z.object({ path: agentPath, seen: z.boolean().catch(false) }).catch({ path: '', seen: false });
+const providersSchema = z.object({ claude: providerSchema, codex: providerSchema, ollama: providerSchema });
 
 const schema = z.object({
   paused: z.boolean().catch(defaultSettings.paused),
@@ -146,8 +171,10 @@ const schema = z.object({
     })
     .catch(defaultSettings.schedule),
   repoScope: z.enum(['all', 'selected']).catch(defaultSettings.repoScope),
-  agents: agentsSchema.catch(defaultAgents),
+  agents: agentsSchema.catch([]),
+  providers: providersSchema.catch(defaultProviders),
   secondOpinion: z.boolean().catch(false),
+  confirmAgent: z.string().max(60).catch(''),
   ignoredPaths: list(200).catch(defaultSettings.ignoredPaths),
   footer: text(300).catch(defaultSettings.footer),
   instructions: text(20_000).catch(''),
@@ -176,6 +203,47 @@ function discoveryFromTriggers(raw: unknown): Partial<DiscoverySettings> | undef
   };
 }
 
+function agentsFromProviders(raw: unknown[]): Pick<Settings, 'agents' | 'providers'> {
+  const providers = { ...defaultProviders };
+  const agents: AgentSetting[] = [];
+  for (const item of raw) {
+    const legacy = z.object({ id: z.enum(providerIds), enabled: z.boolean().catch(true), model: modelName, path: agentPath.optional().transform((v) => v ?? '') }).safeParse(item);
+    if (!legacy.success || agents.some((a) => a.id === legacy.data.id)) continue;
+    const { id, enabled, model, path } = legacy.data;
+    const customized = !!path || (!!model && model !== defaultModel[id]);
+    providers[id] = { path, seen: customized || !enabled };
+    if (id === 'ollama' && !enabled && !customized) continue;
+    agents.push({ id, name: providerLabels[id], provider: id, model: model || defaultModel[id], enabled });
+  }
+  return { agents, providers };
+}
+
+function isUsable(probe: ProviderProbe) {
+  if (!probe.installed || probe.error) return false;
+  return probe.id === 'ollama' ? probe.authenticated === true && probe.models.includes(defaultModel.ollama) : probe.authenticated !== false;
+}
+
+export function reconcileAgents(settings: Pick<Settings, 'agents' | 'providers'>, probes: readonly ProviderProbe[]) {
+  let agents = settings.agents;
+  const providers = { ...settings.providers };
+  const added: AgentSetting[] = [];
+  const removed: AgentSetting[] = [];
+  for (const probe of probes) {
+    if (!probe.checkedAt || providers[probe.id].seen) continue;
+    const own = agents.filter((a) => a.provider === probe.id);
+    if (isUsable(probe)) {
+      if (!own.length && agents.length < MAX_AGENTS) added.push({ id: probe.id, name: providerLabels[probe.id], provider: probe.id, model: defaultModel[probe.id], enabled: true });
+      providers[probe.id] = { ...providers[probe.id], seen: true };
+    } else if (!probe.installed && !probe.error) {
+      const untouched = own.filter((a) => a.id === probe.id && a.enabled && a.model === defaultModel[probe.id]);
+      removed.push(...untouched);
+      agents = agents.filter((a) => !untouched.includes(a));
+    }
+  }
+  const changed = added.length > 0 || removed.length > 0 || probes.some((p) => providers[p.id].seen !== settings.providers[p.id].seen);
+  return changed ? { agents: [...agents, ...added], providers, added, removed } : null;
+}
+
 export function normalizeSettings(raw: Record<string, unknown>): Settings {
   const filled: Record<string, unknown> = { ...defaultSettings };
   for (const [key, value] of Object.entries(raw)) if (key in defaultSettings && value !== undefined) filled[key] = value;
@@ -183,6 +251,7 @@ export function normalizeSettings(raw: Record<string, unknown>): Settings {
   if (raw.footer === LEGACY_FOOTER) filled.footer = defaultSettings.footer;
   if (raw.discovery === undefined && raw.triggers !== undefined) filled.discovery = discoveryFromTriggers(raw.triggers) ?? defaultDiscovery;
   if (filled.discovery && typeof filled.discovery === 'object') filled.discovery = { ...defaultDiscovery, ...(filled.discovery as object) };
+  if (raw.providers === undefined && Array.isArray(raw.agents)) Object.assign(filled, agentsFromProviders(raw.agents));
   const legacyFocus = raw.focus as { nits?: unknown } | undefined;
   if (raw.allowNits === undefined && typeof legacyFocus?.nits === 'boolean') filled.allowNits = legacyFocus.nits;
   return schema.parse(filled) as Settings;
@@ -193,8 +262,8 @@ const FOCUS_SLUG = /^[a-z0-9-]{1,40}$/;
 const overridesSchema = z.object({
   decisionMode: z.enum(decisionModes).optional().catch(undefined),
   publishMode: z.enum(publishModes).optional().catch(undefined),
-  agent: z.enum(agentIds).optional().catch(undefined),
-  model: text(100).optional().catch(undefined),
+  agent: z.string().regex(AGENT_ID).optional().catch(undefined),
+  model: z.string().transform((s) => s.trim()).refine((s) => s === '' || MODEL_NAME.test(s)).optional().catch(undefined),
   instructions: text(20_000).optional().catch(undefined),
   ignoredPaths: list(200).optional().catch(undefined),
   focus: z.record(z.string().regex(FOCUS_SLUG), z.boolean()).optional().catch(undefined),
@@ -218,15 +287,14 @@ export function normalizeOverrides(raw: unknown): RepoOverrides {
     if (key === 'focus' && !Object.keys(value as object).length) continue;
     (out as Record<string, unknown>)[key] = value;
   }
+  if (!out.agent) delete out.model;
   return out;
 }
 
 export function effectiveSettings(settings: Settings, overrides: RepoOverrides): Settings {
   let agents = settings.agents;
-  if (overrides.agent) {
-    const chosen = agents.find((a) => a.id === overrides.agent)!;
-    agents = [{ ...chosen, enabled: true, model: overrides.model ?? chosen.model }, ...agents.filter((a) => a.id !== overrides.agent)];
-  }
+  const chosen = agents.find((a) => a.id === overrides.agent);
+  if (chosen) agents = [{ ...chosen, enabled: true, model: overrides.model ?? chosen.model }, ...agents.filter((a) => a.id !== chosen.id)];
   return {
     ...settings,
     decisionMode: overrides.decisionMode ?? settings.decisionMode,
@@ -257,14 +325,14 @@ export function enabledFocuses<T extends { slug: string; enabled: boolean }>(foc
   return focuses.filter((f) => overrides.focus?.[f.slug] ?? f.enabled);
 }
 
-export function slugify(name: string) {
+export function slugify(name: string, fallback = 'foco') {
   return name
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 40) || 'foco';
+    .slice(0, 40) || fallback;
 }
 
 function wildcard(pattern: string) {

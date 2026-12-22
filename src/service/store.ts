@@ -2,12 +2,12 @@ import { existsSync, statSync } from 'node:fs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import type { Snapshot } from './diff.ts';
 import type { SearchHit } from './discovery.ts';
-import type { RoundFact } from './eligibility.ts';
+import { isFormalReview, type RoundFact } from './eligibility.ts';
 import { builtinFocusSql } from './focuses.ts';
 import { LEGACY_SETTING_KEYS, normalizeOverrides, normalizeSettings, slugify } from './settings.ts';
+import { hiddenSituations, pullSituations, storageGroups } from './types.ts';
 import type {
   AgentAttempt,
-  AgentId,
   CheckRun,
   FocusRow,
   DataStats,
@@ -15,9 +15,11 @@ import type {
   DiscoverySource,
   Eligibility,
   EligibilityCode,
+  Facets,
   FindingRow,
   GithubReview,
   GithubReviewRow,
+  HistoryRow,
   ListQuery,
   ListResult,
   LogRow,
@@ -28,8 +30,9 @@ import type {
   PromptRow,
   PromptVersionRow,
   PullRequest,
+  PullResult,
   PullRow,
-  PullView,
+  PullSituation,
   QueueRow,
   RepoOverrides,
   RepoRow,
@@ -39,6 +42,8 @@ import type {
   RoundStep,
   Settings,
   Severity,
+  StorageGroup,
+  Suggestions,
 } from './types.ts';
 
 const BASE_SCHEMA = `
@@ -169,6 +174,14 @@ const MIGRATIONS: string[] = [
   update prs set sources = '["direct"]' where open = 1 and ignored = 0;
   delete from settings where key = 'triggers' and exists (select 1 from settings where key = 'discovery');
   `,
+  `
+  update rounds set agent = case agent when 'claude' then 'Claude Code' when 'codex' then 'Codex' else 'Ollama' end where agent in ('claude', 'codex', 'ollama');
+  update rounds set attempts = replace(replace(replace(attempts, '"agent":"claude"', '"agent":"Claude Code"'), '"agent":"codex"', '"agent":"Codex"'), '"agent":"ollama"', '"agent":"Ollama"')
+    where attempts != '[]';
+  create index if not exists rounds_github_review on rounds(github_review_id);
+  update prompts set description = (select f.description from focuses f where f.id = prompts.focus_id)
+    where builtin like 'focus:%' and description like 'Verificações padrão do foco %' and focus_id in (select id from focuses);
+  `,
 ];
 
 const RESEED_SQL = `
@@ -196,37 +209,47 @@ export type PromptRecord = {
 
 export type FocusRecord = { id: number; slug: string; name: string; description: string; builtin: boolean; enabled: boolean; position: number };
 
-const PR_VIEW = `
-  select p.*,
-    (select count(*) from rounds r where r.pr_key = p.key) as rounds,
-    l.id as last_round_id, l.status as last_status, l.decision as last_decision, coalesce(l.started_at, p.updated_at) as last_at,
-    q.manual as q_manual, q.enqueued_at as q_enqueued_at, q.not_before as q_not_before, q.note as q_note, q.started_at as q_started_at,
-    case when q.pr_key is null then null when q.started_at is not null then 'running' else 'queued' end as q_status,
-    case
-      when l.status = 'running' then 'reviewing'
-      when p.open = 0 then 'closed'
-      when l.status is null then 'waiting'
-      when l.status = 'published' and l.decision = 'APPROVE' then 'approved'
-      when l.status = 'published' and l.decision = 'REQUEST_CHANGES' then 'changes'
-      when l.status = 'published' then 'commented'
-      else l.status
-    end as state
+const REVIEWED = `('pending','simulated','published','discarded')`;
+
+const PR_JOINS = `
   from prs p
   left join rounds l on l.id = (select max(id) from rounds where pr_key = p.key)
+  left join rounds f on f.id = (select max(id) from rounds where pr_key = p.key and status != 'running')
+  left join rounds a on a.id = (select max(id) from rounds where pr_key = p.key and status in ${REVIEWED})
   left join queue q on q.pr_key = p.key
 `;
 
-const QUEUE_ORDER = `(q.started_at is null), q.manual desc, p.priority desc, q.enqueued_at, q.pr_key`;
+const PR_STATUS = `
+    case
+      when q.started_at is not null or l.status = 'running' then 'running'
+      when p.open = 0 then 'closed'
+      when p.ignored = 1 then 'ignored'
+      when q.pr_key is not null and p.eligibility = 'waiting-checks' then 'waiting-checks'
+      when q.pr_key is not null then 'queued'
+      when a.status = 'pending' then 'pending'
+      when p.eligibility is null or p.eligibility in ('unknown', 'closed', 'ignored') then 'unknown'
+      when p.eligibility in ('eligible', 'queued', 'running', 'waiting-checks') then 'eligible'
+      when p.eligibility = 'analyzed' and a.status = 'simulated' then 'simulated'
+      else p.eligibility
+    end as situation,
+    case when f.id is null then 'none' when f.status in ('failed', 'cancelled', 'discarded') then f.status else f.decision end as result
+`;
 
-const VIEW_FILTERS: Record<PullView, string | null> = {
-  active: 'open = 1 and ignored = 0',
-  queue: 'q_status is not null',
-  blocked: 'open = 1 and ignored = 0 and disabled = 0 and eligibility_ok = 0 and q_status is null',
-  disabled: 'disabled = 1 and ignored = 0',
-  ignored: 'ignored = 1',
-  closed: 'open = 0',
-  all: null,
-};
+const PR_VIEW = `
+  select p.*,
+    (select count(*) from rounds r where r.pr_key = p.key) as rounds,
+    a.id as review_round_id, a.decision as review_decision, a.head_sha as review_sha, coalesce(l.started_at, p.updated_at) as last_at,
+    q.manual as q_manual, q.enqueued_at as q_enqueued_at, q.not_before as q_not_before, q.note as q_note, q.started_at as q_started_at,
+    case when q.pr_key is null then null when q.started_at is not null then 'running' else 'queued' end as q_status,
+    ${PR_STATUS}
+  ${PR_JOINS}
+`;
+
+const PR_FACET_VIEW = `select p.repo, p.author, p.title, p.head_ref, p.number, p.priority, p.labels, p.sources, ${PR_STATUS} ${PR_JOINS}`;
+
+const SITUATION_RANK = `case situation ${pullSituations.map((s, i) => `when '${s}' then ${i}`).join(' ')} end`;
+
+const QUEUE_ORDER = `(q.started_at is null), q.manual desc, p.priority desc, q.enqueued_at, q.pr_key`;
 
 export type PullFacts = {
   key: string;
@@ -264,8 +287,6 @@ export type QueueEntry = {
   checksSince: string | null;
 };
 
-const REVIEWED = `('pending','simulated','published','discarded')`;
-
 type Row = Record<string, unknown>;
 
 export function prKey(repo: string, number: number) {
@@ -292,8 +313,45 @@ function page(query: ListQuery) {
 function orderBy(query: ListQuery, columns: Sortable, fallback: string) {
   const column = query.sort && Object.hasOwn(columns, query.sort) ? columns[query.sort] : undefined;
   if (!column) return fallback;
-  return `${column} ${query.dir === 'asc' ? 'asc' : 'desc'}`;
+  return `${column} ${query.dir === 'asc' ? 'asc' : 'desc'}, ${fallback}`;
 }
+
+type Clause = { sql: string; params: SQLInputValue[] };
+
+type FacetSpec = { column: string; list?: boolean; numeric?: boolean };
+
+const MAX_FACET_VALUES = 500;
+
+export function filterValues(query: ListQuery, key: string): string[] {
+  return [query.filters?.[key] ?? []].flat().map(String).filter(Boolean);
+}
+
+const filterValue = (query: ListQuery, key: string) => filterValues(query, key)[0];
+
+const marks = (list: readonly unknown[]) => list.map(() => '?').join(', ');
+
+function filterClause(spec: FacetSpec, values: string[]): Clause {
+  if (spec.list) return { sql: `exists (select 1 from json_each(${spec.column}) x where x.value in (${marks(values)}))`, params: values };
+  return { sql: `${spec.column} in (${marks(values)})`, params: spec.numeric ? values.map(Number) : values };
+}
+
+function searchClause(query: ListQuery, columns: string[], number?: string): Clause[] {
+  const text = query.search?.trim();
+  if (!text) return [];
+  const like = '%' + text + '%';
+  const parts = columns.map((c) => `${c} like ?`);
+  const params: SQLInputValue[] = columns.map(() => like);
+  if (number) {
+    parts.push(`cast(${number} as text) = ?`);
+    params.push(text.replace(/^#/, ''));
+  }
+  return [{ sql: `(${parts.join(' or ')})`, params }];
+}
+
+const whereOf = (clauses: Clause[]): Clause => ({
+  sql: clauses.length ? ' where ' + clauses.map((c) => c.sql).join(' and ') : '',
+  params: clauses.flatMap((c) => c.params),
+});
 
 export function copyLegacyDatabase(legacyFile: string, file: string) {
   if (existsSync(file) || !existsSync(legacyFile)) return false;
@@ -423,6 +481,10 @@ export class Store {
     if (!row || row.open !== 1 || !row.synced_at) return true;
     if (remoteUpdatedAt && remoteUpdatedAt !== str(row.seen_updated_at)) return true;
     return this.now().getTime() - Date.parse(String(row.synced_at)) > maxAgeMs;
+  }
+
+  unmatchedSince(limit: Date) {
+    return this.all(`select key from prs where open = 1 and sources = '[]' and coalesce(synced_at, '') < ? order by synced_at, key`, limit.toISOString()).map((r) => String(r.key));
   }
 
   setPullOpen(key: string, open: boolean, merged = false) {
@@ -559,21 +621,21 @@ export class Store {
     }));
   }
 
-  listGithubReviews(query: ListQuery): ListResult<GithubReviewRow> {
-    const base = `select g.*, (select x.id from rounds x where x.github_review_id = g.id limit 1) as round_id from github_reviews g`;
-    const where: string[] = [];
-    const params: SQLInputValue[] = [];
-    if (query.filters?.pr) where.push('pr_key = ?') && params.push(query.filters.pr);
-    const order = orderBy(query, { submittedAt: 'submitted_at', state: 'state' }, 'submitted_at desc, id desc');
-    return this.paged(base, where, params, order, query, (r) => ({
-      id: Number(r.id),
-      prKey: String(r.pr_key),
-      state: String(r.state),
-      commitId: str(r.commit_id),
-      submittedAt: str(r.submitted_at),
-      hasBody: r.has_body === 1,
-      roundId: r.round_id === null ? null : Number(r.round_id),
-    }));
+  listHistory(query: ListQuery): ListResult<HistoryRow> {
+    const base = `
+      select 'round' as kind, id, coalesce(finished_at, started_at) as at, pr_key, github_review_id from rounds
+      union all
+      select 'github', g.id, g.submitted_at, g.pr_key, null from github_reviews g where not exists (select 1 from rounds x where x.github_review_id = g.id)`;
+    return this.paged(base, ['pr_key = ?'], [filterValue(query, 'pr') ?? ''], 'at desc, id desc', query, (r): HistoryRow => {
+      const at = str(r.at) ?? '';
+      if (r.kind === 'round') {
+        const dismissed = !!this.get(`select 1 from github_reviews where id = ? and state = 'DISMISSED'`, r.github_review_id as SQLInputValue);
+        return { key: 'round-' + r.id, at, kind: 'round', round: this.toRound(this.get(this.roundSelect + ' where r.id = ?', Number(r.id))!), dismissed };
+      }
+      const g = this.get('select * from github_reviews where id = ?', Number(r.id))!;
+      const review: GithubReviewRow = { id: Number(g.id), prKey: String(g.pr_key), state: String(g.state), commitId: str(g.commit_id), submittedAt: str(g.submitted_at), hasBody: g.has_body === 1 };
+      return { key: 'github-' + r.id, at, kind: 'github', review, counts: isFormalReview(review) };
+    });
   }
 
   saveSnapshot(key: string, sha: string, snapshot: Snapshot) {
@@ -888,10 +950,11 @@ export class Store {
       trigger: row.trigger === 'manual' ? 'manual' : 'auto',
       scope: row.scope === 'incremental' ? 'incremental' : 'full',
       outdated: (row.status === 'pending' || row.status === 'simulated') && String(row.head_sha) !== String(row.current_sha),
+      closed: row.pr_open === 0,
     };
   }
 
-  private roundSelect = `select r.*, p.repo, p.number, p.title, p.author, p.url, p.head_sha as current_sha,
+  private roundSelect = `select r.*, p.repo, p.number, p.title, p.author, p.url, p.head_sha as current_sha, p.open as pr_open, p.eligibility_note,
       (select count(*) from rounds x where x.pr_key = r.pr_key and x.id <= r.id) as seq,
       (select count(*) from findings f where f.round_id = r.id) as finding_count
     from rounds r join prs p on p.key = r.pr_key`;
@@ -899,8 +962,11 @@ export class Store {
   round(id: number): RoundDetail | null {
     const row = this.get(this.roundSelect + ' where r.id = ?', id);
     if (!row) return null;
+    const newer = this.get(this.roundSelect + ' where r.pr_key = ? and r.id > ? order by r.id desc limit 1', String(row.pr_key), id);
     return {
       ...this.toRound(row),
+      newer: newer ? { id: Number(newer.id), seq: Number(newer.seq) } : null,
+      pullReason: str(row.eligibility_note),
       author: String(row.author),
       url: String(row.url),
       summary: String(row.summary),
@@ -969,10 +1035,12 @@ export class Store {
       createdAt: str(row.created_at),
       remoteUpdatedAt: str(row.remote_updated_at),
       syncedAt: str(row.synced_at),
-      state: String(row.state) as PullRow['state'],
-      decision: (str(row.last_decision) as Decision | null) ?? null,
+      situation: String(row.situation) as PullSituation,
+      result: String(row.result) as PullResult,
+      decision: (str(row.review_decision) as Decision | null) ?? null,
       rounds: Number(row.rounds),
-      lastRoundId: num(row.last_round_id),
+      reviewRoundId: num(row.review_round_id),
+      reviewOutdated: row.review_sha !== null && String(row.review_sha) !== String(row.head_sha),
       updatedAt: String(row.last_at),
       reviewedSha: baseline?.sha ?? null,
       reviewedAt: baseline?.at ?? null,
@@ -1005,70 +1073,123 @@ export class Store {
     return { rows: rows.map(map), total };
   }
 
-  listPulls(query: ListQuery): ListResult<PullRow> {
-    const where: string[] = [];
-    const params: SQLInputValue[] = [];
-    const f = query.filters ?? {};
-    const view = (f.view && f.view in VIEW_FILTERS ? f.view : 'all') as PullView;
-    const viewFilter = VIEW_FILTERS[view];
-    if (viewFilter) where.push(viewFilter);
-    if (query.search?.trim()) {
-      where.push(`(title like ? or repo like ? or author like ? or head_ref like ? or cast(number as text) = ?)`);
-      const like = '%' + query.search.trim() + '%';
-      params.push(like, like, like, like, query.search.trim().replace(/^#/, ''));
+  private faceted<T>(input: {
+    view: string;
+    facetView: string;
+    specs: Record<string, FacetSpec>;
+    always: Clause[];
+    fallback?: Record<string, Clause>;
+    order: string;
+    query: ListQuery;
+    map: (row: Row) => T;
+  }): ListResult<T> {
+    const active = new Map<string, Clause>();
+    for (const [key, spec] of Object.entries(input.specs)) {
+      const values = filterValues(input.query, key);
+      const clause = values.length ? filterClause(spec, values) : input.fallback?.[key];
+      if (clause) active.set(key, clause);
     }
-    if (f.repo) where.push('repo = ?') && params.push(f.repo);
-    if (f.state) where.push('state = ?') && params.push(f.state);
-    if (f.decision) where.push('last_decision = ?') && params.push(f.decision);
-    if (f.source) where.push('exists (select 1 from json_each(sources) j where j.value = ?)') && params.push(f.source);
-    if (f.eligibility) where.push('eligibility = ?') && params.push(f.eligibility);
-    if (f.priority) where.push('priority = ?') && params.push(Number(f.priority));
-    const size = `coalesce(additions, 0) + coalesce(deletions, 0)`;
-    const order = orderBy(
-      query,
-      { repo: 'repo', title: 'title', author: 'author', state: 'state', rounds: 'rounds', updatedAt: 'last_at', priority: 'priority', size, remoteUpdatedAt: 'remote_updated_at', eligibility: 'eligibility_ok' },
-      'priority desc, last_at desc',
-    );
-    const positions = this.queuePositions();
-    return this.paged(PR_VIEW, where, params, order, query, (r) => this.toPull(r, positions));
+    const without = (skipped?: string) => whereOf([...input.always, ...[...active].filter(([key]) => key !== skipped).map(([, clause]) => clause)]);
+    const all = without();
+    const parts: Clause[] = [{ sql: `select '' as facet, null as value, count(*) as n from v${all.sql}`, params: all.params }];
+    for (const [key, spec] of Object.entries(input.specs)) {
+      const where = without(key);
+      parts.push({
+        sql: spec.list
+          ? `select '${key}', j.value, count(*) from v, json_each(v.${spec.column}) j${where.sql} group by j.value`
+          : `select '${key}', ${spec.column}, count(*) from v${where.sql} group by ${spec.column}`,
+        params: where.params,
+      });
+    }
+    const counted = this.all(`with v as materialized (${input.facetView}) ${parts.map((p) => p.sql).join(' union all ')}`, ...parts.flatMap((p) => p.params));
+    const facets: Facets = Object.fromEntries(Object.keys(input.specs).map((key) => [key, []]));
+    let total = 0;
+    for (const row of counted) {
+      if (row.facet === '') total = Number(row.n);
+      else if (row.value !== null && row.value !== '') facets[String(row.facet)]!.push({ value: String(row.value), count: Number(row.n) });
+    }
+    for (const key of Object.keys(facets)) facets[key] = facets[key]!.sort((a, b) => b.count - a.count || a.value.localeCompare(b.value)).slice(0, MAX_FACET_VALUES);
+    const { limit, offset } = page(input.query);
+    const rows = this.all(`select * from (${input.view})${all.sql} order by ${input.order} limit ? offset ?`, ...all.params, limit, offset);
+    return { rows: rows.map(input.map), total, facets };
   }
 
-  pullCounts() {
-    const counts = {} as Record<PullView, number>;
-    for (const [view, filter] of Object.entries(VIEW_FILTERS) as [PullView, string | null][])
-      counts[view] = Number(this.get(`select count(*) as n from (${PR_VIEW})${filter ? ' where ' + filter : ''}`)!.n);
-    return counts;
+  listPulls(query: ListQuery): ListResult<PullRow> {
+    const recent = 'coalesce(remote_updated_at, updated_at)';
+    const order = orderBy(
+      query,
+      {
+        title: 'title collate nocase',
+        author: 'author collate nocase',
+        repo: 'repo collate nocase',
+        situation: SITUATION_RANK,
+        size: 'coalesce(additions, 0) + coalesce(deletions, 0)',
+        review: `json_extract(baseline, '$.at')`,
+        remoteUpdatedAt: recent,
+      },
+      `${SITUATION_RANK}, priority desc, ${recent} desc, key`,
+    );
+    const positions = this.queuePositions();
+    return this.faceted({
+      view: PR_VIEW,
+      facetView: PR_FACET_VIEW,
+      specs: {
+        situation: { column: 'situation' },
+        repo: { column: 'repo' },
+        author: { column: 'author' },
+        result: { column: 'result' },
+        label: { column: 'labels', list: true },
+        source: { column: 'sources', list: true },
+        priority: { column: 'priority', numeric: true },
+      },
+      always: searchClause(query, ['title', 'repo', 'author', 'head_ref'], 'number'),
+      fallback: { situation: { sql: `situation not in (${marks(hiddenSituations)})`, params: [...hiddenSituations] } },
+      order,
+      query,
+      map: (r) => this.toPull(r, positions),
+    });
   }
 
   listRounds(query: ListQuery): ListResult<RoundRow> {
-    const where: string[] = [];
-    const params: SQLInputValue[] = [];
-    const f = query.filters ?? {};
-    if (f.pr) where.push('pr_key = ?') && params.push(f.pr);
-    if (f.status) where.push('status = ?') && params.push(f.status);
-    if (f.decision) where.push('decision = ?') && params.push(f.decision);
-    if (f.repo) where.push('repo = ?') && params.push(f.repo);
-    if (f.trigger) where.push('trigger = ?') && params.push(f.trigger);
-    if (f.scope) where.push('scope = ?') && params.push(f.scope);
-    if (f.agent) where.push('agent like ?') && params.push('%' + f.agent + '%');
-    if (f.prompt) where.push('(prompt_id = ? or exists (select 1 from json_each(prompt_ids) j where j.value = ?))') && params.push(Number(f.prompt), Number(f.prompt));
-    if (query.search?.trim()) {
-      const like = '%' + query.search.trim() + '%';
-      where.push('(title like ? or repo like ? or agent like ? or cast(number as text) = ?)');
-      params.push(like, like, like, query.search.trim().replace(/^#/, ''));
-    }
-    const order = orderBy(query, { seq: 'id', startedAt: 'id', status: 'status', decision: 'decision', agent: 'agent', findings: 'finding_count', durationMs: 'duration_ms', title: 'title' }, 'id desc');
-    return this.paged(this.roundSelect, where, params, order, query, (r) => this.toRound(r));
+    const always: Clause[] = searchClause(query, ['title', 'repo', 'agent'], 'number');
+    const pr = filterValue(query, 'pr');
+    if (pr) always.push({ sql: 'pr_key = ?', params: [pr] });
+    const prompt = Number(filterValue(query, 'prompt'));
+    if (prompt) always.push({ sql: '(prompt_id = ? or exists (select 1 from json_each(prompt_ids) x where x.value = ?))', params: [prompt, prompt] });
+    return this.faceted({
+      view: this.roundSelect,
+      facetView: `select r.pr_key, r.status, r.decision, r.trigger, r.scope, r.agent, r.prompt_id, r.prompt_ids, p.repo, p.title, p.number from rounds r join prs p on p.key = r.pr_key`,
+      specs: {
+        status: { column: 'status' },
+        decision: { column: 'decision' },
+        repo: { column: 'repo' },
+        trigger: { column: 'trigger' },
+        scope: { column: 'scope' },
+        agent: { column: 'agent' },
+      },
+      always,
+      order: orderBy(
+        query,
+        { seq: 'seq', startedAt: 'id', status: 'status', decision: 'decision', agent: 'agent collate nocase', findings: 'finding_count', durationMs: 'duration_ms', title: 'title collate nocase' },
+        'id desc',
+      ),
+      query,
+      map: (r) => this.toRound(r),
+    });
   }
 
   listFindings(roundId: number, query: ListQuery): ListResult<FindingRow> {
-    const where = ['round_id = ?'];
-    const params: SQLInputValue[] = [roundId];
-    if (query.filters?.severity) where.push('severity = ?') && params.push(query.filters.severity);
-    if (query.filters?.focus) where.push('focus = ?') && params.push(query.filters.focus);
+    const view = `select * from findings where round_id = ${Number(roundId) || 0}`;
     const severityRank = `case severity when 'blocker' then 3 when 'major' then 2 when 'minor' then 1 else 0 end`;
-    const order = orderBy(query, { severity: severityRank, path: 'path', confidence: 'confidence', title: 'title', focus: 'focus' }, `${severityRank} desc, id`);
-    return this.paged('select * from findings', where, params, order, query, (r) => this.toFinding(r));
+    return this.faceted({
+      view,
+      facetView: view,
+      specs: { severity: { column: 'severity' }, focus: { column: 'focus' } },
+      always: searchClause(query, ['title', 'body', 'path']),
+      order: orderBy(query, { severity: severityRank, path: 'path', confidence: 'confidence', title: 'title', focus: 'focus' }, `${severityRank} desc, id`),
+      query,
+      map: (r) => this.toFinding(r),
+    });
   }
 
   seeRepo(name: string) {
@@ -1115,30 +1236,47 @@ export class Store {
   }
 
   listRepos(query: ListQuery, scope: Settings['repoScope']): ListResult<RepoRow> {
-    const base = `select r.name, r.owner, r.enabled as explicit_enabled, r.overrides, r.seen_at,
-        coalesce(r.enabled, ${scope === 'all' ? 1 : 0}) as effective,
-        (select count(*) from prs p where p.repo = r.name collate nocase) as pulls,
-        (select count(*) from rounds x join prs p on p.key = x.pr_key where p.repo = r.name collate nocase) as round_count
-      from repos r`;
-    const where: string[] = [];
-    const params: SQLInputValue[] = [];
-    const f = query.filters ?? {};
-    if (query.search?.trim()) where.push('name like ?') && params.push('%' + query.search.trim() + '%');
-    if (f.owner) where.push('owner = ? collate nocase') && params.push(f.owner);
-    if (f.enabled === 'yes') where.push('effective = 1');
-    if (f.enabled === 'no') where.push('effective = 0');
-    if (f.custom === 'yes') where.push(`overrides != '{}'`);
-    const order = orderBy(query, { name: 'name', owner: 'owner', pulls: 'pulls', rounds: 'round_count', enabled: 'effective', seenAt: 'seen_at' }, 'pulls desc, name');
-    return this.paged(base, where, params, order, query, (r) => ({
-      name: String(r.name),
-      owner: String(r.owner),
-      enabled: r.effective === 1,
-      explicit: r.explicit_enabled !== null,
-      overrides: normalizeOverrides(json(r.overrides, {})),
-      pulls: Number(r.pulls),
-      rounds: Number(r.round_count),
-      seenAt: String(r.seen_at),
-    }));
+    const view = `select r.name, r.owner, r.enabled as explicit_enabled, r.overrides, r.seen_at,
+        case when coalesce(r.enabled, ${scope === 'all' ? 1 : 0}) = 1 then 'yes' else 'no' end as enabled,
+        case when r.overrides != '{}' then 'yes' else 'no' end as custom,
+        coalesce(c.pulls, 0) as pulls, coalesce(c.rounds, 0) as round_count
+      from repos r
+      left join (
+        select lower(p.repo) as name, count(*) as pulls, sum((select count(*) from rounds x where x.pr_key = p.key)) as rounds from prs p group by lower(p.repo)
+      ) c on c.name = lower(r.name)`;
+    return this.faceted({
+      view,
+      facetView: view,
+      specs: { owner: { column: 'owner' }, enabled: { column: 'enabled' }, custom: { column: 'custom' } },
+      always: searchClause(query, ['name']),
+      order: orderBy(query, { name: 'name', owner: 'owner', pulls: 'pulls', rounds: 'round_count', enabled: 'enabled', seenAt: 'seen_at' }, 'pulls desc, name'),
+      query,
+      map: (r) => ({
+        name: String(r.name),
+        owner: String(r.owner),
+        enabled: r.enabled === 'yes',
+        explicit: r.explicit_enabled !== null,
+        overrides: normalizeOverrides(json(r.overrides, {})),
+        pulls: Number(r.pulls),
+        rounds: Number(r.round_count),
+        seenAt: String(r.seen_at),
+      }),
+    });
+  }
+
+  suggestions(scope: Settings['repoScope']): Suggestions {
+    const list = (sql: string) => this.all(sql).map((r) => ({ value: String(r.value), count: Number(r.n), ...(r.enabled === undefined ? {} : { enabled: r.enabled === 1 }) }));
+    const repos = `select r.name as value, r.owner, coalesce(c.n, 0) as n, coalesce(r.enabled, ${scope === 'all' ? 1 : 0}) as enabled
+      from repos r left join (select lower(repo) as name, count(*) as n from prs where open = 1 group by lower(repo)) c on c.name = lower(r.name)`;
+    return {
+      orgs: list(`select owner as value, sum(n) as n from (${repos}) group by owner collate nocase order by n desc, owner collate nocase`),
+      repos: list(`select value, n, enabled from (${repos}) order by n desc, value collate nocase`),
+      labels: list(`select j.value as value, count(*) as n from prs p, json_each(p.labels) j group by j.value order by n desc, j.value collate nocase limit ${MAX_FACET_VALUES}`),
+      authors: list(`select author as value, count(*) as n from prs where author != '' group by author collate nocase order by n desc, author collate nocase limit ${MAX_FACET_VALUES}`),
+      checks: list(
+        `select json_extract(j.value, '$.name') as value, count(distinct r.pr_key) as n from rounds r, json_each(r.checks) j group by 1 order by n desc, 1 collate nocase limit ${MAX_FACET_VALUES}`,
+      ),
+    };
   }
 
   owners() {
@@ -1150,21 +1288,32 @@ export class Store {
   }
 
   agentCooldowns() {
-    const map = new Map<AgentId, { until: string | null; error: string | null }>();
-    for (const r of this.all('select * from agent_status')) map.set(String(r.agent) as AgentId, { until: str(r.cooldown_until), error: str(r.last_error) });
+    const map = new Map<string, { until: string | null; error: string | null }>();
+    for (const r of this.all('select * from agent_status')) map.set(String(r.agent), { until: str(r.cooldown_until), error: str(r.last_error) });
     return map;
   }
 
-  setAgentStatus(agent: AgentId, cooldownUntil: Date | null, error: string | null) {
+  setAgentStatus(key: string, cooldownUntil: Date | null, error: string | null) {
     this.run(
       `insert into agent_status(agent, cooldown_until, last_error) values (?, ?, ?)
        on conflict(agent) do update set cooldown_until = excluded.cooldown_until, last_error = excluded.last_error`,
-      agent, cooldownUntil?.toISOString() ?? null, error,
+      key, cooldownUntil?.toISOString() ?? null, error,
     );
   }
 
-  clearAgentStatus() {
-    this.run('delete from agent_status');
+  clearAgentStatus(...keys: string[]) {
+    this.run(`delete from agent_status where agent in (${marks(keys)})`, ...keys);
+  }
+
+  agentPreferences() {
+    return new Map(
+      this.all(`select json_extract(overrides, '$.agent') as agent, count(*) as n from repos where json_extract(overrides, '$.agent') is not null group by 1`).map((r) => [String(r.agent), Number(r.n)]),
+    );
+  }
+
+  forgetAgent(id: string) {
+    this.clearAgentStatus(id);
+    return Number(this.run(`update repos set overrides = json_remove(overrides, '$.agent', '$.model') where json_extract(overrides, '$.agent') = ?`, id).changes);
   }
 
   overview(): Overview {
@@ -1181,6 +1330,12 @@ export class Store {
     return {
       today: { reviewed: Number(today.reviewed ?? 0), approved: Number(today.approved ?? 0), changes: Number(today.changes ?? 0), failed: Number(today.failed ?? 0) },
       pending: Number(this.get(`select count(*) as n from rounds where status = 'pending'`)!.n),
+      failing: Number(
+        this.get(
+          `select count(*) as n from prs where open = 1 and ignored = 0 and eligibility = 'failed'
+             and key not in (select pr_key from queue) and key not in (select pr_key from rounds where status = 'pending')`,
+        )!.n,
+      ),
       pulls: Number(this.get('select count(*) as n from prs where open = 1 and ignored = 0')!.n),
       queued: Number(this.get('select count(*) as n from queue')!.n),
       lastHour: this.roundsSince(new Date(this.now().getTime() - 3_600_000)),
@@ -1195,10 +1350,30 @@ export class Store {
   listLogs(query: ListQuery): ListResult<LogRow> {
     const where: string[] = [];
     const params: SQLInputValue[] = [];
-    if (query.filters?.level) where.push('level = ?') && params.push(query.filters.level);
+    const levels = filterValues(query, 'level');
+    if (levels.length) where.push(`level in (${marks(levels)})`) && params.push(...levels);
     if (query.search?.trim()) where.push('message like ?') && params.push('%' + query.search.trim() + '%');
     const order = orderBy(query, { at: 'id', level: 'level' }, 'id desc');
     return this.paged('select * from log', where, params, order, query, (r) => ({ id: Number(r.id), at: String(r.at), level: String(r.level), message: String(r.message) }));
+  }
+
+  private groupBytes(): Record<StorageGroup, number> | null {
+    const groups: Record<StorageGroup, string[]> = {
+      history: ['rounds', 'findings', 'posted'],
+      pulls: ['prs', 'github_reviews', 'repos', 'queue'],
+      snapshots: ['snapshots'],
+      log: ['log'],
+      prompts: ['prompts', 'prompt_versions', 'focuses'],
+      settings: ['settings', 'agent_status'],
+    };
+    try {
+      const sizes = new Map(
+        this.all(`select m.tbl_name as name, sum(s.pgsize) as bytes from dbstat s join sqlite_master m on m.name = s.name where s.aggregate = true group by m.tbl_name`).map((r) => [String(r.name), Number(r.bytes)]),
+      );
+      return Object.fromEntries(storageGroups.map((g) => [g, groups[g].reduce((sum, table) => sum + (sizes.get(table) ?? 0), 0)])) as Record<StorageGroup, number>;
+    } catch {
+      return null;
+    }
   }
 
   stats(): DataStats {
@@ -1214,6 +1389,8 @@ export class Store {
     return {
       bytes: pageCount * pageSize,
       walBytes,
+      freeBytes: Number(this.get('pragma freelist_count')!.freelist_count) * pageSize,
+      groupBytes: this.groupBytes(),
       pulls: count('prs'),
       rounds: count('rounds'),
       findings: count('findings'),
@@ -1260,8 +1437,16 @@ export class Store {
     return removed;
   }
 
+  private cutoff(days: number) {
+    return new Date(this.now().getTime() - days * 86_400_000).toISOString();
+  }
+
+  countRoundsOlderThan(days: number) {
+    return Number(this.get(`select count(*) as n from rounds where started_at < ? and status != 'running'`, this.cutoff(days))!.n);
+  }
+
   clearRoundsOlderThan(days: number) {
-    const cutoff = new Date(this.now().getTime() - days * 86_400_000).toISOString();
+    const cutoff = this.cutoff(days);
     const removed = this.transaction(() => {
       this.run(
         `update prs set settled_sha = head_sha where exists (select 1 from rounds r where r.pr_key = prs.key and r.head_sha = prs.head_sha and r.status in ${REVIEWED} and r.started_at < ?)`,
@@ -1426,32 +1611,32 @@ export class Store {
 
   listPrompts(query: ListQuery, defaults: { review: number; confirm: number }): ListResult<PromptRow> {
     const used = `exists (select 1 from json_each(r.prompt_ids) j where j.value = p.id)`;
-    const base = `select p.*, fo.name as focus_name, fo.position as focus_position,
-        ((p.kind = 'review' and p.id = ${Number(defaults.review)}) or (p.kind = 'confirm' and p.id = ${Number(defaults.confirm)})) as is_default,
+    const isDefault = `((p.kind = 'review' and p.id = ${Number(defaults.review)}) or (p.kind = 'confirm' and p.id = ${Number(defaults.confirm)}))`;
+    const usage = `case when ${isDefault} or (p.kind = 'focus' and p.enabled = 1)
+        or exists (select 1 from repos u where json_extract(u.overrides, '$.prompt') = p.id) then 'active' else 'inactive' end as usage`;
+    const base = `select p.*, ${usage}, fo.name as focus_name, fo.position as focus_position,
+        ${isDefault} as is_default,
         (select count(*) from repos r where json_extract(r.overrides, '$.prompt') = p.id) as repo_count,
         (select count(*) from rounds r where ${used} and r.status != 'failed') as round_count,
         (select count(*) from rounds r where ${used} and r.status != 'failed' and r.decision = 'REQUEST_CHANGES') as change_count,
         (select avg(c) from (select count(f.id) as c from rounds r left join findings f on f.round_id = r.id
            and (p.kind != 'focus' or f.focus = fo.slug) where ${used} and r.status != 'failed' group by r.id)) as findings_avg
       from prompts p left join focuses fo on fo.id = p.focus_id`;
-    const where: string[] = [];
-    const params: SQLInputValue[] = [];
-    if (query.filters?.kind) where.push('kind = ?') && params.push(query.filters.kind);
-    if (query.filters?.focus) where.push('focus_id = ?') && params.push(Number(query.filters.focus));
-    if (query.filters?.state === 'active') where.push(`(is_default = 1 or (kind = 'focus' and enabled = 1))`);
-    if (query.filters?.state === 'inactive') where.push(`(kind = 'focus' and enabled = 0)`);
-    if (query.search?.trim()) {
-      const like = '%' + query.search.trim() + '%';
-      where.push('(name like ? or description like ?)');
-      params.push(like, like);
-    }
     const kindOrder = `case kind when 'review' then 0 when 'focus' then 1 else 2 end`;
     const order = orderBy(
       query,
       { name: 'name collate nocase', kind: kindOrder, rounds: 'round_count', updatedAt: 'updated_at', repos: 'repo_count' },
       `${kindOrder}, focus_position, builtin is null, name collate nocase`,
     );
-    return this.paged(base, where, params, order, query, (r) => this.toPromptRow(r));
+    return this.faceted({
+      view: base,
+      facetView: `select p.name, p.description, p.kind, p.focus_id, ${usage} from prompts p`,
+      specs: { kind: { column: 'kind' }, focus: { column: 'focus_id', numeric: true }, state: { column: 'usage' } },
+      always: searchClause(query, ['name', 'description']),
+      order,
+      query,
+      map: (r) => this.toPromptRow(r),
+    });
   }
 
   promptRow(id: number, defaults: { review: number; confirm: number }) {
@@ -1584,8 +1769,8 @@ export class Store {
       where.push('(name like ? or description like ? or slug like ?)');
       params.push(like, like, like);
     }
-    if (query.filters?.enabled === 'yes') where.push('enabled = 1');
-    if (query.filters?.enabled === 'no') where.push('enabled = 0');
+    const enabled = filterValues(query, 'enabled');
+    if (enabled.length) where.push(`enabled in (${marks(enabled)})`) && params.push(...enabled.map((v) => (v === 'yes' ? 1 : 0)));
     const order = orderBy(query, { position: 'position', name: 'name collate nocase', findings: 'finding_count', prompts: 'prompt_count' }, 'position, id');
     return this.paged(base, where, params, order, query, (r) => ({
       ...this.toFocus(r),

@@ -1,4 +1,5 @@
-import type { AgentSource, AgentStatus, DataScope, Decision, DecisionMode, DiscoverySource, EligibilityCode, Priority, PublishMode, PullState, RoundStatus, Severity } from '../service/types.ts';
+import type { AgentSource, AgentStatus, Decision, DecisionMode, DiscoverySource, Priority, PublishMode, PullResult, PullSituation, RoundStatus, Severity } from '../service/types.ts';
+import type { PickerOption } from './Picker.tsx';
 
 export function time(iso: string | null) {
   if (!iso) return '—';
@@ -16,11 +17,16 @@ export function duration(ms: number | null) {
   return s < 60 ? s + ' s' : Math.floor(s / 60) + ' min ' + (s % 60) + ' s';
 }
 
-export function bytes(n: number) {
-  if (n < 1024) return n + ' B';
-  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
-  return (n / 1024 / 1024).toFixed(1) + ' MB';
+const BYTE_UNITS = ['B', 'KB', 'MB', 'GB'];
+
+export function bytes(n: number | null) {
+  if (n === null) return '—';
+  const unit = Math.min(BYTE_UNITS.length - 1, n > 0 ? Math.floor(Math.log2(n) / 10) : 0);
+  const value = n / 1024 ** unit;
+  return value.toLocaleString('pt-BR', { maximumFractionDigits: unit && value < 100 ? 1 : 0 }) + ' ' + BYTE_UNITS[unit];
 }
+
+export const count = (n: number, one: string, many: string) => `${n.toLocaleString('pt-BR')} ${n === 1 ? one : many}`;
 
 export const decisionText: Record<Decision, string> = {
   APPROVE: 'Aprovar',
@@ -38,18 +44,47 @@ export const roundStatusText: Record<RoundStatus, string> = {
   cancelled: 'Cancelada',
 };
 
-export const pullStateText: Record<PullState, string> = {
-  waiting: 'Aguardando',
-  reviewing: 'Revisando',
+export const situationText: Record<PullSituation, string> = {
   pending: 'Pendente de você',
-  simulated: 'Simulada',
-  approved: 'Aprovada',
-  changes: 'Mudanças pedidas',
-  commented: 'Comentada',
   failed: 'Falhou',
-  discarded: 'Descartada',
+  running: 'Em revisão',
+  queued: 'Na fila',
+  'waiting-checks': 'Esperando checks',
+  eligible: 'Aguardando revisão',
+  unknown: 'Não avaliada',
+  simulated: 'Simulada',
+  reviewed: 'Revisada',
+  analyzed: 'Analisada',
+  'no-changes': 'Sem mudança nova',
   cancelled: 'Cancelada',
-  closed: 'Fechada',
+  disabled: 'Automação desligada',
+  draft: 'Rascunho',
+  own: 'PR sua',
+  filtered: 'Filtrada',
+  'not-matched': 'Fora dos critérios',
+  'out-of-scope': 'Repositório desligado',
+  ignored: 'Ignorada',
+  closed: 'Encerrada',
+};
+
+const situationGroups: [string, PullSituation[]][] = [
+  ['Precisa de você', ['pending', 'failed']],
+  ['Em andamento', ['running', 'queued', 'waiting-checks', 'eligible', 'unknown']],
+  ['Em dia', ['simulated', 'reviewed', 'analyzed', 'no-changes']],
+  ['Sem revisão automática', ['cancelled', 'disabled', 'draft', 'own', 'filtered', 'not-matched', 'out-of-scope']],
+  ['Ocultas da lista', ['ignored', 'closed']],
+];
+
+export const situationOptions: PickerOption[] = situationGroups.flatMap(([group, values]) => values.map((value) => ({ value, label: situationText[value], group })));
+
+export const resultText: Record<PullResult, string> = {
+  APPROVE: 'Aprovar',
+  REQUEST_CHANGES: 'Pedir mudanças',
+  COMMENT: 'Comentar',
+  failed: 'Falhou',
+  cancelled: 'Cancelada',
+  discarded: 'Descartada',
+  none: 'Nunca revisada',
 };
 
 export const severityText: Record<Severity, string> = {
@@ -60,16 +95,22 @@ export const severityText: Record<Severity, string> = {
 };
 
 export const decisionModeText: Record<DecisionMode, string> = {
-  auto: 'Automático (aprova ou pede mudanças)',
-  'never-approve': 'Nunca aprovar (comenta ou pede mudanças)',
+  auto: 'Aprovar, pedir mudanças ou comentar',
+  'never-approve': 'Pedir mudanças ou comentar, nunca aprovar',
   'comment-only': 'Só comentar',
 };
 
 export const publishModeText: Record<PublishMode, string> = {
-  simulate: 'Simular (não publica)',
-  review: 'Revisar antes de publicar',
+  simulate: 'Só simular',
+  review: 'Esperar minha aprovação',
   auto: 'Publicar direto',
 };
+
+export const publishChoices: { value: PublishMode; label: string; description: string }[] = [
+  { value: 'simulate', label: publishModeText.simulate, description: 'Nada vai para o GitHub. Bom para avaliar os resultados.' },
+  { value: 'review', label: publishModeText.review, description: 'Fica em “Pendentes de você” para conferir, ajustar e publicar.' },
+  { value: 'auto', label: publishModeText.auto, description: 'Vai para o GitHub em seu nome assim que termina.' },
+];
 
 export const options = <K extends string>(record: Record<K, string>) => (Object.keys(record) as K[]).map((value) => ({ value, label: record[value] }));
 
@@ -93,6 +134,8 @@ export const checkFailureText: Record<'no-approve' | 'request-changes' | 'note',
   note: 'Só mencionar no texto',
 };
 
+export const decimal = (n: number) => n.toLocaleString('pt-BR', { maximumFractionDigits: 1 });
+
 export const percent = (part: number, total: number) => (total ? Math.round((part / total) * 100) + '%' : '—');
 
 export function relative(iso: string | null) {
@@ -110,30 +153,9 @@ export const sha = (value: string | null) => (value ? value.slice(0, 7) : '—')
 
 export function sizeText(additions: number | null, deletions: number | null, files?: number | null) {
   if (additions === null && deletions === null) return '—';
-  const lines = `+${additions ?? 0} −${deletions ?? 0}`;
-  return files ? `${lines} · ${files} arquivo${files === 1 ? '' : 's'}` : lines;
+  const lines = `+${(additions ?? 0).toLocaleString('pt-BR')} −${(deletions ?? 0).toLocaleString('pt-BR')}`;
+  return files ? `${lines} · ${count(files, 'arquivo', 'arquivos')}` : lines;
 }
-
-export const eligibilityText: Record<EligibilityCode, string> = {
-  eligible: 'Elegível',
-  queued: 'Na fila',
-  running: 'Em revisão',
-  closed: 'Fechada',
-  ignored: 'Ignorada',
-  disabled: 'Automação desligada',
-  'not-matched': 'Fora dos critérios',
-  draft: 'Rascunho',
-  'out-of-scope': 'Fora do escopo',
-  filtered: 'Filtrada',
-  own: 'PR sua',
-  cancelled: 'Cancelada',
-  analyzed: 'Já analisada',
-  reviewed: 'Já revisada',
-  'no-changes': 'Sem mudança nova',
-  failed: 'Falhas seguidas',
-  'waiting-checks': 'Esperando checks',
-  unknown: 'Não avaliada',
-};
 
 export const sourceText: Record<DiscoverySource, string> = {
   direct: 'Pedido a você',
@@ -159,6 +181,7 @@ export const agentStatusText: Record<AgentStatus, string> = {
   missing: 'Não encontrado',
   'not-running': 'Parado',
   'no-models': 'Sem modelo',
+  'model-missing': 'Modelo ausente',
   unauthenticated: 'Sem login',
   error: 'Com erro',
   cooldown: 'Em pausa',
@@ -175,18 +198,10 @@ export const agentSourceText: Record<AgentSource, string> = {
 
 export const githubReviewText: Record<string, string> = {
   APPROVED: 'Aprovou',
+  APPROVE: 'Aprovou',
   CHANGES_REQUESTED: 'Pediu mudanças',
+  REQUEST_CHANGES: 'Pediu mudanças',
   COMMENTED: 'Comentou',
+  COMMENT: 'Comentou',
   DISMISSED: 'Descartada',
-};
-
-export const dataScopeText: Record<DataScope, string> = {
-  cache: 'Cache e diagnósticos',
-  'old-rounds': 'Rodadas antigas',
-  history: 'Histórico de revisões',
-  logs: 'Registro de atividade',
-  queue: 'Fila',
-  synced: 'Dados sincronizados do GitHub',
-  settings: 'Configurações',
-  factory: 'Todos os dados locais',
 };

@@ -1,16 +1,46 @@
 export const severities = ['blocker', 'major', 'minor', 'nit'] as const;
 export type Severity = (typeof severities)[number];
 
-export const agentIds = ['claude', 'codex', 'ollama'] as const;
-export type AgentId = (typeof agentIds)[number];
+export const providerIds = ['claude', 'codex', 'ollama'] as const;
+export type ProviderId = (typeof providerIds)[number];
+
+export const providerLabels: Record<ProviderId, string> = { claude: 'Claude Code', codex: 'Codex', ollama: 'Ollama' };
 
 export type Decision = 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT';
 
 export const roundStatuses = ['running', 'pending', 'simulated', 'published', 'failed', 'discarded', 'cancelled'] as const;
 export type RoundStatus = (typeof roundStatuses)[number];
 
-export const pullStates = ['waiting', 'reviewing', 'pending', 'simulated', 'approved', 'changes', 'commented', 'failed', 'discarded', 'cancelled', 'closed'] as const;
-export type PullState = (typeof pullStates)[number];
+export const pullSituations = [
+  'pending',
+  'failed',
+  'running',
+  'queued',
+  'waiting-checks',
+  'eligible',
+  'unknown',
+  'simulated',
+  'reviewed',
+  'analyzed',
+  'no-changes',
+  'cancelled',
+  'disabled',
+  'draft',
+  'own',
+  'filtered',
+  'not-matched',
+  'out-of-scope',
+  'ignored',
+  'closed',
+] as const;
+export type PullSituation = (typeof pullSituations)[number];
+
+export const hiddenSituations: readonly PullSituation[] = ['ignored', 'closed'];
+
+export const MAX_FAILED_ATTEMPTS = 3;
+
+export const pullResults = ['APPROVE', 'REQUEST_CHANGES', 'COMMENT', 'failed', 'cancelled', 'discarded', 'none'] as const;
+export type PullResult = (typeof pullResults)[number];
 
 export const discoverySources = ['direct', 'team', 'mentioned', 'assigned', 'authored', 'reviewed', 'commented', 'follow-up', 'manual'] as const;
 export type DiscoverySource = (typeof discoverySources)[number];
@@ -41,9 +71,6 @@ export type Eligibility = { code: EligibilityCode; eligible: boolean; message: s
 
 export const priorities = [1, 0, -1] as const;
 export type Priority = (typeof priorities)[number];
-
-export const pullViews = ['active', 'queue', 'blocked', 'disabled', 'ignored', 'closed', 'all'] as const;
-export type PullView = (typeof pullViews)[number];
 
 export const decisionModes = ['auto', 'never-approve', 'comment-only'] as const;
 export type DecisionMode = (typeof decisionModes)[number];
@@ -94,7 +121,13 @@ export type PreparedFinding = Finding & {
   repeated: boolean;
 };
 
-export type AgentSetting = { id: AgentId; enabled: boolean; model: string; path: string };
+export type AgentSetting = { id: string; name: string; provider: ProviderId; model: string; enabled: boolean };
+
+export type AgentDraft = Pick<AgentSetting, 'name' | 'provider' | 'model'>;
+
+export type AgentTarget = { id?: string; provider?: ProviderId; model?: string };
+
+export type ProviderSetting = { path: string; seen: boolean };
 
 export type Schedule = { enabled: boolean; days: number[]; start: string; end: string };
 
@@ -132,7 +165,9 @@ export type Settings = {
   schedule: Schedule;
   repoScope: 'all' | 'selected';
   agents: AgentSetting[];
+  providers: Record<ProviderId, ProviderSetting>;
   secondOpinion: boolean;
+  confirmAgent: string;
   ignoredPaths: string[];
   footer: string;
   instructions: string;
@@ -148,7 +183,7 @@ export type Settings = {
 export type RepoOverrides = {
   decisionMode?: DecisionMode;
   publishMode?: PublishMode;
-  agent?: AgentId;
+  agent?: string;
   model?: string;
   instructions?: string;
   ignoredPaths?: string[];
@@ -182,14 +217,13 @@ export type PullRequest = {
 
 export type GithubReview = { id: number; state: string; commitId: string | null; submittedAt: string | null; hasBody: boolean };
 
-export const agentStatuses = ['available', 'checking', 'missing', 'not-running', 'no-models', 'unauthenticated', 'error', 'cooldown', 'disabled'] as const;
+export const agentStatuses = ['available', 'checking', 'missing', 'not-running', 'no-models', 'model-missing', 'unauthenticated', 'error', 'cooldown', 'disabled'] as const;
 export type AgentStatus = (typeof agentStatuses)[number];
 
 export type AgentSource = 'custom' | 'path' | 'shell' | 'known' | 'service';
 
-export type AgentProbe = {
-  id: AgentId;
-  label: string;
+export type ProviderProbe = {
+  id: ProviderId;
   installed: boolean;
   authenticated: boolean | null;
   version: string | null;
@@ -201,28 +235,52 @@ export type AgentProbe = {
   models: string[];
   checkedAt: string | null;
   durationMs: number | null;
+};
+
+export type ProviderInfo = ProviderProbe & {
+  label: string;
+  status: AgentStatus;
+  reason: string;
+  ready: boolean;
+  customPath: string;
+  cooldownUntil: string | null;
   loginCommand: string | null;
   installUrl: string;
   capabilities: string[];
 };
 
-export type AgentInfo = AgentProbe & {
+export type AgentInfo = AgentSetting & {
+  providerLabel: string;
+  modelLabel: string;
   status: AgentStatus;
   reason: string | null;
   available: boolean;
-  enabled: boolean;
   rank: number;
-  isDefault: boolean;
+  active: boolean;
+  confirms: boolean;
+  repos: number;
   cooldownUntil: string | null;
-  lastError: string | null;
+};
+
+export type ModelOption = { id: string; label: string; description: string; unavailable: string | null };
+
+export type ModelSource = 'catalog' | 'bundled' | 'aliases' | 'local' | 'unknown';
+
+export type ModelList = {
+  provider: ProviderId;
+  source: ModelSource;
+  options: ModelOption[];
+  custom: boolean;
+  defaultLabel: string | null;
+  note: string;
 };
 
 export type AgentCheck = { label: string; ok: boolean | null; detail: string };
 
 export type ShellPathInfo = { status: 'pending' | 'ok' | 'failed' | 'skipped'; detail: string; dirs: number };
 
-export type AgentDiagnostics = {
-  id: AgentId;
+export type ProviderDiagnostics = {
+  id: ProviderId;
   status: AgentStatus;
   reason: string | null;
   checks: AgentCheck[];
@@ -235,7 +293,7 @@ export type AgentDiagnostics = {
 
 export type AgentTestResult = { ok: boolean; ms: number; message: string };
 
-export type AgentAttempt = { agent: AgentId; ok: boolean; error?: string; role: 'review' | 'second-opinion' };
+export type AgentAttempt = { agent: string; model?: string; ok: boolean; error?: string; role: 'review' | 'second-opinion' };
 
 export type ServiceState = 'idle' | 'checking' | 'reviewing' | 'paused' | 'error' | 'disconnected' | 'off-hours';
 
@@ -261,6 +319,7 @@ export type GithubStatus = {
 export type Overview = {
   today: { reviewed: number; approved: number; changes: number; failed: number };
   pending: number;
+  failing: number;
   pulls: number;
   queued: number;
   lastHour: number;
@@ -287,8 +346,8 @@ export type AppState = {
   settings: Settings;
   github: GithubStatus;
   agents: AgentInfo[];
+  providers: ProviderInfo[];
   overview: Overview;
-  counts: Record<PullView, number>;
   version: number;
 };
 
@@ -322,10 +381,12 @@ export type PullRow = {
   createdAt: string | null;
   remoteUpdatedAt: string | null;
   syncedAt: string | null;
-  state: PullState;
+  situation: PullSituation;
+  result: PullResult;
   decision: Decision | null;
   rounds: number;
-  lastRoundId: number | null;
+  reviewRoundId: number | null;
+  reviewOutdated: boolean;
   updatedAt: string;
   reviewedSha: string | null;
   reviewedAt: string | null;
@@ -340,7 +401,7 @@ export type PullRow = {
   queue: QueueInfo | null;
 };
 
-export type GithubReviewRow = GithubReview & { prKey: string; roundId: number | null };
+export type GithubReviewRow = GithubReview & { prKey: string };
 
 export type QueueRow = QueueInfo & {
   key: string;
@@ -382,7 +443,13 @@ export type RoundRow = {
   trigger: 'auto' | 'manual';
   scope: 'full' | 'incremental';
   outdated: boolean;
+  closed: boolean;
 };
+
+export type HistoryRow = { key: string; at: string } & (
+  | { kind: 'round'; round: RoundRow; dismissed: boolean }
+  | { kind: 'github'; review: GithubReviewRow; counts: boolean }
+);
 
 export type RoundDetail = RoundRow & {
   author: string;
@@ -399,9 +466,20 @@ export type RoundDetail = RoundRow & {
   scopeFiles: string[];
   steps: RoundStep[];
   finishedAt: string | null;
+  newer: { id: number; seq: number } | null;
+  pullReason: string | null;
 };
 
 export type FindingRow = PreparedFinding & { id: number };
+
+export type PullDetail = {
+  pull: PullRow;
+  review: RoundDetail | null;
+  findings: FindingRow[];
+  running: { roundId: number; startedAt: string; step: string | null } | null;
+  failure: { roundId: number; error: string; at: string } | null;
+  waiting: string[];
+};
 
 export type RepoRow = {
   name: string;
@@ -416,7 +494,7 @@ export type RepoRow = {
 
 export type LogRow = { id: number; at: string; level: string; message: string };
 
-export type ListName = 'pulls' | 'rounds' | 'pending' | 'queue' | 'github-reviews' | 'repos' | 'logs' | 'findings' | 'prompts' | 'prompt-versions' | 'focuses';
+export type ListName = 'pulls' | 'rounds' | 'pending' | 'queue' | 'history' | 'repos' | 'logs' | 'findings' | 'prompts' | 'prompt-versions' | 'focuses';
 
 export type ListQuery = {
   page: number;
@@ -424,10 +502,12 @@ export type ListQuery = {
   sort?: string;
   dir?: 'asc' | 'desc';
   search?: string;
-  filters?: Record<string, string>;
+  filters?: Record<string, string | string[]>;
 };
 
-export type ListResult<T> = { rows: T[]; total: number };
+export type Facets = Record<string, { value: string; count: number }[]>;
+
+export type ListResult<T> = { rows: T[]; total: number; facets?: Facets };
 
 export type RoundEdits = {
   summary?: string;
@@ -435,9 +515,14 @@ export type RoundEdits = {
   findings?: { id: number; severity?: Severity; title?: string; body?: string; suggestion?: string | null; remove?: boolean }[];
 };
 
+export const storageGroups = ['history', 'pulls', 'snapshots', 'log', 'prompts', 'settings'] as const;
+export type StorageGroup = (typeof storageGroups)[number];
+
 export type DataStats = {
   bytes: number;
   walBytes: number;
+  freeBytes: number;
+  groupBytes: Record<StorageGroup, number> | null;
   pulls: number;
   rounds: number;
   findings: number;
@@ -463,7 +548,7 @@ export type ClearOptions = { days?: number; forgetPosted?: boolean; includeRepoS
 
 export type ClearResult = { scope: DataScope; removed: number; message: string };
 
-export type StorageInfo = { dataDir: string; dbFile: string; profileDir: string; profileBytes: number | null; updatesDir: string };
+export type StorageInfo = { dataDir: string; dbFile: string; windowBytes: number | null; updatesBytes: number | null };
 
 export type DiscoveryQuery = { source: DiscoverySource; label: string; query: string };
 
@@ -475,6 +560,13 @@ export type DiscoveryPreview = {
   followUp: number;
   summary: string[];
 };
+
+export type Suggestion = { value: string; count: number; enabled?: boolean };
+
+export const suggestionKinds = ['orgs', 'repos', 'labels', 'authors'] as const;
+export type SuggestionKind = (typeof suggestionKinds)[number];
+
+export type Suggestions = Record<SuggestionKind | 'checks', Suggestion[]>;
 
 export type GithubDetails = { scopes: string[] | null; rate: { resource: string; limit: number; remaining: number; reset: string }[] };
 

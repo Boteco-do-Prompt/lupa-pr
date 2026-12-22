@@ -3,7 +3,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { detectAgents, redact } from '../src/service/agents.ts';
+import { detectProviders, redact } from '../src/service/agents.ts';
 import { compareSnapshots, focusRanges, hasRelevantChange, restrictDiff, snapshotFromDiff, snapshotFromFiles } from '../src/service/diff.ts';
 import { discoveryQueries, discoverySummary, excludedBy, mergeHits, type SearchHit } from '../src/service/discovery.ts';
 import { evaluateEligibility, isFormalReview, latestBaseline, latestReference, needsFollowUp, type EligibilityInput, type RoundFact } from '../src/service/eligibility.ts';
@@ -125,6 +125,9 @@ test('elegibilidade: motivos claros e ordem das regras', () => {
   assert.equal(code({ pull: { ...input().pull, draft: true } }), 'draft');
   assert.equal(code({ pull: { ...input().pull, labels: ['wip'] }, discovery: { ...defaultDiscovery, excludeLabels: ['WIP'] } }), 'filtered');
   assert.equal(code({ sources: [] }), 'not-matched');
+  assert.equal(code({ sources: [], rounds: [round({})] }), 'reviewed', 'revisada neste commit fica em dia mesmo sem pedido de revisão');
+  assert.equal(code({ repoEnabled: false, rounds: [round({ status: 'simulated' })] }), 'analyzed');
+  assert.equal(code({ prefs: { ...input().prefs, disabled: true }, rounds: [round({})] }), 'disabled', 'sua preferência aparece antes');
   assert.equal(code({ pull: { ...input().pull, author: 'EU' } }), 'own');
   assert.equal(code({ prefs: { ...input().prefs, skipSha: A } }), 'cancelled');
   assert.equal(code({ prefs: { ...input().prefs, settledSha: A } }), 'analyzed');
@@ -144,7 +147,7 @@ test('elegibilidade: commit novo, sem mudança efetiva, falhas com espera cresce
   const changed = evaluateEligibility(input({ rounds: old, change: some }));
   assert.equal(changed.code, 'eligible');
   assert.equal(changed.incremental, true);
-  assert.match(changed.message, /1 arquivo\(s\) com mudanças/);
+  assert.match(changed.message, /: 1 arquivo mudou\./);
   assert.equal(evaluateEligibility(input({ rounds: old, change: some, incrementalEnabled: false })).incremental, false);
   const failed = (n: number) => Array.from({ length: n }, (_, i) => round({ id: 10 + i, status: 'failed', finishedAt: `2026-12-16T11:5${i}:00Z` }));
   assert.equal(evaluateEligibility(input({ rounds: failed(1) })).retryAt, null, 'a espera já passou');
@@ -175,7 +178,7 @@ test('descoberta: consultas por critério, equipe separada do pedido direto e fi
   assert.equal(excludedBy(hit({ repo: 'acme/x' }), multi), null);
   assert.match(excludedBy(hit({ repo: 'outra/x' }), multi)!, /Fora das organizações/);
   assert.match(excludedBy(hit({ labels: ['Não Revisar'] }), d)!, /label excluída/);
-  assert.match(excludedBy(hit({ draft: true }), d)!, /Rascunho/);
+  assert.match(excludedBy(hit({ draft: true }), d)!, /rascunhos de fora/);
   assert.equal(excludedBy(hit({ draft: true }), { ...d, drafts: true }), null);
   const summary = discoverySummary(d, 'all');
   assert.match(summary[0]!, /diretamente ou por uma das suas equipes/);
@@ -190,7 +193,7 @@ test('configurações antigas de gatilhos viram critérios de descoberta', () =>
   );
   const invalid = normalizeSettings({ discovery: { orgs: ['ok', 'não ok', '../x'], repos: ['a/b', 'semdono'], updatedWithinDays: 9999 } });
   assert.deepEqual([invalid.discovery.orgs, invalid.discovery.repos, invalid.discovery.updatedWithinDays], [['ok'], ['a/b'], 365]);
-  assert.equal(normalizeSettings({ agents: [{ id: 'claude', enabled: true, model: '', path: '/opt/claude\n--x' }] }).agents[0]!.path, '');
+  assert.equal(normalizeSettings({ providers: { claude: { path: '/opt/claude\n--x', seen: true } } }).providers.claude.path, '');
 });
 
 test('PATH: pastas de gerenciadores de versão entram, a mais nova primeiro', () => {
@@ -228,7 +231,7 @@ test('detecção de agentes: cada um isolado, com versão, login e motivo, sem v
   const fetchImpl = (async () => {
     throw new Error('ECONNREFUSED');
   }) as unknown as typeof fetch;
-  const probes = await detectAgents({
+  const probes = await detectProviders({
     run,
     fetchImpl,
     locate: (name) => (name === 'claude' ? { path: '/bin/claude', source: 'shell' } : name === 'codex' ? { path: '/bin/codex', source: 'known' } : null),
@@ -241,7 +244,7 @@ test('detecção de agentes: cada um isolado, com versão, login e motivo, sem v
   assert.match(ollama!.detail, /não responde/);
   const text = JSON.stringify(probes);
   assert.doesNotMatch(text, /pessoa@example\.com|Empresa|sk-ant/);
-  const withPath = await detectAgents({ run, fetchImpl, settings: [{ id: 'claude', enabled: true, model: '', path: '/nao/existe' }], locate: () => null, check: () => 'O arquivo não existe.' });
+  const withPath = await detectProviders({ run, fetchImpl, providers: { claude: { path: '/nao/existe', seen: true } }, locate: () => null, check: () => 'O arquivo não existe.' });
   assert.match(withPath[0]!.error!, /Caminho informado para Claude Code: O arquivo não existe/);
 });
 
@@ -251,7 +254,7 @@ test('codex: login por chave de API é reconhecido sem mostrar a chave', async (
     if (args[0] === 'login') return 'Logged in using an API key - sk-proj-***ABCD';
     throw new CommandError('MISSING_TOOL', command);
   };
-  const [, codex] = await detectAgents({ run, fetchImpl: (async () => Promise.reject(new Error('x'))) as unknown as typeof fetch, locate: (n) => (n === 'codex' ? { path: '/x/codex', source: 'path' } : null) });
+  const [, codex] = await detectProviders({ run, fetchImpl: (async () => Promise.reject(new Error('x'))) as unknown as typeof fetch, locate: (n) => (n === 'codex' ? { path: '/x/codex', source: 'path' } : null) });
   assert.deepEqual([codex!.authenticated, codex!.authDetail, codex!.version], [true, 'Login com chave de API', '0.80.0']);
   assert.doesNotMatch(JSON.stringify(codex), /sk-proj/);
 });

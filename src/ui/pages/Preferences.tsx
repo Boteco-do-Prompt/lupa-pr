@@ -2,9 +2,9 @@ import { CircleArrowUp, ExternalLink, Loader2, RefreshCw } from 'lucide-react';
 import { useState } from 'react';
 import type { NotificationMode, Settings, UpdateKind, UpdateStatus } from '../../service/types.ts';
 import { api } from '../api.ts';
-import { Button, PageHeader, Row, Section, Select, Switch } from '../components.tsx';
+import { Button, PageHeader, Row, Section, Select, Switch, useBusy } from '../components.tsx';
 import { useAppState } from '../context.ts';
-import { time } from '../format.ts';
+import { options, relative } from '../format.ts';
 
 const RELEASES_URL = 'https://github.com/Boteco-do-Prompt/lupa-pr/releases/latest';
 
@@ -12,7 +12,7 @@ const kindText: Record<UpdateKind, string> = {
   deb: 'Instalado pelo pacote .deb: o app baixa sozinho e pede sua senha para instalar.',
   mac: 'O app baixa sozinho e instala ao fechar.',
   squirrel: 'O app baixa sozinho e usa a nova versão na próxima abertura.',
-  manual: 'Esta instalação não se atualiza sozinha: o app avisa e você baixa o instalador.',
+  manual: 'Esta instalação não se atualiza sozinha: quando sai uma versão nova, você baixa o instalador.',
 };
 
 const installText: Record<UpdateKind, string> = {
@@ -24,6 +24,7 @@ const installText: Record<UpdateKind, string> = {
 
 function UpdateSection({ update, autoUpdate }: { update: UpdateStatus; autoUpdate: boolean }) {
   const [error, setError] = useState<string | null>(null);
+  const automatic = update.kind === 'manual' ? 'Avisar quando sair uma versão nova' : 'Atualizar automaticamente';
   const busy = update.state === 'checking' || update.state === 'downloading' || update.state === 'installing';
   const act = (action: () => Promise<unknown>) => {
     setError(null);
@@ -31,7 +32,7 @@ function UpdateSection({ update, autoUpdate }: { update: UpdateStatus; autoUpdat
   };
   return (
     <Section title="Atualizações" description={kindText[update.kind]}>
-      <Row title={`Versão ${update.current}`} description={update.checkedAt ? `Última verificação: ${time(update.checkedAt)}` : 'Ainda não verificado nesta sessão.'}>
+      <Row title={`Versão ${update.current}`} description={update.checkedAt ? `Verificada ${relative(update.checkedAt)}` : 'Ainda não verificada desde que o app abriu.'}>
         <div className="flex items-center gap-2">
           {update.state === 'ready' && (
             <Button size="sm" variant="primary" onClick={() => act(api.installUpdate)}>
@@ -64,52 +65,55 @@ function UpdateSection({ update, autoUpdate }: { update: UpdateStatus; autoUpdat
           )}
         </p>
       )}
-      <Row title="Atualizar automaticamente" description="Procura uma nova versão ao abrir e a cada 6 horas, e baixa sozinho.">
-        <Switch label="Atualizar automaticamente" checked={autoUpdate} onChange={(value) => api.saveSettings({ autoUpdate: value })} />
-      </Row>
+      <div className="border-t border-line">
+        <Row title={automatic} description={`Procura uma versão nova ao abrir o app e a cada 6 horas${update.kind === 'manual' ? ', e avisa aqui e no topo da janela' : ', e já deixa baixada'}.`}>
+          <Switch label={automatic} checked={autoUpdate} onChange={(value) => act(() => api.saveSettings({ autoUpdate: value }))} />
+        </Row>
+      </div>
     </Section>
   );
 }
 
 const notificationText: Record<NotificationMode, string> = {
   all: 'Todas as rodadas',
-  important: 'Pendentes de você, mudanças pedidas e falhas',
+  important: 'Pendências, mudanças pedidas e falhas',
   failures: 'Só falhas',
   none: 'Nenhuma',
 };
 
 export function PreferencesPage() {
   const { settings, update } = useAppState();
+  const { run, note } = useBusy();
+  const save = (patch: Partial<Settings>) => void run(() => api.saveSettings(patch));
   return (
     <>
-      <PageHeader title="Preferências" description="Aparência e comportamento do aplicativo nesta máquina." />
-      <Section title="Aparência">
-        <Row title="Tema">
-          <div className="w-48">
-            <Select<Settings['theme']>
-              label="Tema"
-              value={settings.theme}
-              onChange={(theme) => api.saveSettings({ theme })}
-              options={[
-                { value: 'system', label: 'Do sistema' },
-                { value: 'light', label: 'Claro' },
-                { value: 'dark', label: 'Escuro' },
-              ]}
-            />
-          </div>
-        </Row>
-      </Section>
-      <Section title="Notificações">
-        <Row title="Avisar quando" description="Clicar na notificação abre a rodada.">
-          <div className="w-80">
-            <Select<NotificationMode> label="Notificações" value={settings.notifications} onChange={(notifications) => api.saveSettings({ notifications })} options={(Object.keys(notificationText) as NotificationMode[]).map((value) => ({ value, label: notificationText[value] }))} />
-          </div>
-        </Row>
-      </Section>
-      <Section title="Sistema">
-        <Row title="Iniciar com o sistema" description="Abre o app escondido na bandeja ao entrar na sessão.">
-          <Switch label="Iniciar com o sistema" checked={settings.autostart} onChange={(autostart) => api.saveSettings({ autostart })} />
-        </Row>
+      <PageHeader title="Preferências" description="Como o app se comporta nesta máquina. As mudanças valem na hora." />
+      <Section title="Aplicativo">
+        <div className="divide-y divide-line">
+          <Row title="Tema">
+            <span className="w-48 shrink-0">
+              <Select<Settings['theme']>
+                label="Tema"
+                value={settings.theme}
+                onChange={(theme) => save({ theme })}
+                options={[
+                  { value: 'system', label: 'Do sistema' },
+                  { value: 'light', label: 'Claro' },
+                  { value: 'dark', label: 'Escuro' },
+                ]}
+              />
+            </span>
+          </Row>
+          <Row title="Notificações" description="Clicar numa notificação abre a rodada.">
+            <span className="w-80 min-w-0">
+              <Select<NotificationMode> label="Notificações" value={settings.notifications} onChange={(notifications) => save({ notifications })} options={options(notificationText)} />
+            </span>
+          </Row>
+          <Row title="Iniciar com o sistema" description="Abre escondido na bandeja quando você entra na sessão.">
+            <Switch label="Iniciar com o sistema" checked={settings.autostart} onChange={(autostart) => save({ autostart })} />
+          </Row>
+        </div>
+        {note}
       </Section>
       {update && <UpdateSection update={update} autoUpdate={settings.autoUpdate} />}
     </>

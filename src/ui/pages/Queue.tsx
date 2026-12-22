@@ -1,15 +1,15 @@
-import { Clock, Hourglass, Loader2, PauseCircle, RefreshCw, XCircle } from 'lucide-react';
+import { ListX, Loader2, RefreshCw, XCircle } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { QueueRow } from '../../service/types.ts';
 import { api } from '../api.ts';
-import { Badge, Button, Card, Menu, Notice, PageHeader } from '../components.tsx';
+import { QueueBlockers } from '../Blocker.tsx';
+import { Button, ConfirmDialog, Menu, PageHeader, StatusPanel, useBusy } from '../components.tsx';
 import { useAppState } from '../context.ts';
 import { DataTable } from '../DataTable.tsx';
-import { duration, relative, sha, time } from '../format.ts';
+import { count, duration, relative, time } from '../format.ts';
+import { PrCell } from '../PrCell.tsx';
 import { usePullActions, type PullTarget } from '../pullActions.tsx';
-import { go } from '../router.ts';
-import { PriorityBadge } from '../Status.tsx';
-import { PrCell } from './Overview.tsx';
+import { go, href } from '../router.ts';
 
 const target = (r: QueueRow): PullTarget => ({
   key: r.key,
@@ -36,127 +36,113 @@ function Running() {
   const elapsed = useElapsed(status.current ? status.runningSince : null);
   const actions = usePullActions();
   if (!status.current) return null;
+  const running: PullTarget = {
+    key: status.current,
+    url: '',
+    open: true,
+    ignored: false,
+    disabled: false,
+    priority: 0,
+    queue: { status: 'running', position: null, manual: false, enqueuedAt: '', notBefore: null, note: null },
+  };
   return (
-    <Card className="flex flex-wrap items-center gap-4 border-brand/40 p-5">
-      <Loader2 className="size-6 shrink-0 animate-spin text-brand" />
-      <div className="min-w-0 flex-1">
-        <p className="text-xs text-muted">Em andamento · {duration(elapsed)}</p>
-        <a className="font-semibold hover:underline" href={'#/pull/' + encodeURIComponent(status.current)}>
-          {status.current}
-        </a>
-        <p className="text-sm text-muted">{status.step ?? status.message}</p>
-      </div>
-      <Button
-        variant="danger"
-        disabled={actions.busy}
-        onClick={() =>
-          actions.request(
-            [{ key: status.current!, url: '', open: true, ignored: false, disabled: false, priority: 0, queue: { status: 'running', position: null, manual: false, enqueuedAt: '', notBefore: null, note: null } }],
-            'cancel',
-          )
-        }
-      >
-        <XCircle className="size-4" />
-        Cancelar
-      </Button>
-      {actions.note && <div className="w-full">{actions.note}</div>}
+    <StatusPanel
+      tone="brand"
+      icon={<Loader2 className="size-6 shrink-0 animate-spin text-brand" />}
+      title={
+        <>
+          Revisando{' '}
+          <a className="rounded hover:text-brand" href={href(['pull', status.current])}>
+            {status.current}
+          </a>
+        </>
+      }
+      note={actions.note}
+      actions={
+        <Button disabled={actions.busy} onClick={() => actions.request([running], 'cancel')}>
+          <XCircle className="size-4" />
+          Cancelar
+        </Button>
+      }
+    >
+      {status.step ?? status.message} · <span className="tabular-nums">{duration(elapsed)}</span>
       {actions.dialog}
-    </Card>
+    </StatusPanel>
   );
 }
 
-function Blockers() {
-  const { status, settings, github, overview } = useAppState();
-  if (github.state !== 'connected' || settings.githubDisconnected)
-    return (
-      <Notice tone="warn" icon={<PauseCircle className="size-4" />} title="GitHub desconectado" action={<Button size="sm" onClick={() => go(['account'])}>Conectar</Button>}>
-        Nada sai da fila até você conectar a conta do gh.
-      </Notice>
-    );
-  if (settings.paused)
-    return (
-      <Notice icon={<PauseCircle className="size-4" />} title="Serviço pausado: a fila automática está parada" action={<Button size="sm" onClick={() => api.saveSettings({ paused: false })}>Retomar</Button>}>
-        Pedidos manuais (“Revisar agora”) continuam rodando.
-      </Notice>
-    );
-  if (status.state === 'off-hours')
-    return (
-      <Notice icon={<Clock className="size-4" />} title="Fora do horário de revisão" action={<Button size="sm" onClick={() => go(['rules'])}>Ajustar</Button>}>
-        A fila automática volta na próxima janela. Pedidos manuais rodam agora.
-      </Notice>
-    );
-  if (status.limitUntil && Date.parse(status.limitUntil) > Date.now())
-    return (
-      <Notice tone="warn" icon={<Hourglass className="size-4" />} title={`Limite de ${settings.maxReviewsPerHour} rodadas por hora atingido`} action={<Button size="sm" onClick={() => go(['rules'])}>Ajustar</Button>}>
-        {overview.lastHour} rodada(s) na última hora. A fila automática volta {relative(status.limitUntil)}. Pedidos manuais não esperam.
-      </Notice>
-    );
-  return null;
+function Wait({ row }: { row: QueueRow }) {
+  if (row.status === 'running') return <>Revisando agora</>;
+  const reason = row.note ?? (row.manual ? 'Pedido manual' : row.eligibility.code === 'waiting-checks' ? row.eligibility.message : 'Pronta para rodar');
+  const retry = row.notBefore && Date.parse(row.notBefore) > Date.now() ? ` · tenta de novo ${relative(row.notBefore)}` : '';
+  return <span title={reason + retry}>{reason + retry}</span>;
 }
 
 export function QueuePage() {
-  const { github } = useAppState();
+  const { github, status, overview } = useAppState();
   const actions = usePullActions();
+  const [emptying, setEmptying] = useState(false);
+  const { busy, run, note } = useBusy();
   return (
     <>
       <PageHeader
         title="Fila"
-        description="Uma revisão por vez, nesta ordem: a que está rodando, pedidos manuais, prioridade e ordem de chegada. Mudar a prioridade não interrompe a revisão em andamento."
+        description="Roda uma revisão por vez: primeiro os pedidos manuais, depois por prioridade e ordem de chegada."
         actions={
-          <Button disabled={github.state !== 'connected'} onClick={() => api.checkNow()}>
-            <RefreshCw className="size-4" />
-            Sincronizar agora
-          </Button>
+          <>
+            {overview.queued > 0 && (
+              <Button disabled={busy} onClick={() => setEmptying(true)}>
+                <ListX className="size-4" />
+                Esvaziar fila
+              </Button>
+            )}
+            <Button disabled={github.state !== 'connected'} onClick={() => api.checkNow()}>
+              <RefreshCw className="size-4" />
+              Sincronizar agora
+            </Button>
+          </>
         }
       />
-      <Blockers />
+      {note}
+      <QueueBlockers />
       <Running />
       {actions.note}
       <DataTable<QueueRow>
         source="queue"
         rowKey={(r) => r.key}
-        searchPlaceholder="Buscar por título, repositório ou autor"
+        rowLabel={(r) => r.key}
+        searchPlaceholder="Buscar título, repositório ou autor"
         selectable
         bulkActions={(rows, clear) => actions.bulk(rows.map(target), clear)}
         onRowClick={(r) => go(['pull', r.key])}
-        empty="A fila está vazia. PRs elegíveis entram aqui na próxima sincronização."
+        empty={status.current ? 'Nada mais na fila.' : 'A fila está vazia. As PRs que precisam de revisão entram aqui sozinhas.'}
         columns={[
+          { key: 'position', header: 'Ordem', className: 'w-16 tabular-nums', render: (r) => (r.status === 'running' ? <Loader2 className="size-4 animate-spin text-brand" aria-label="Revisando agora" /> : <span className="font-semibold">{r.position}º</span>) },
           {
-            key: 'position',
-            header: 'Ordem',
-            render: (r) => (r.status === 'running' ? <Badge tone="brand">Rodando</Badge> : <span className="font-semibold">{r.position}º</span>),
+            key: 'title',
+            header: 'Pull request',
+            className: 'w-full max-w-0 min-w-64',
+            render: (r) => <PrCell title={r.title} repo={r.repo} number={r.number} author={r.author} priority={r.priority} to={href(['pull', r.key])} />,
           },
-          { key: 'title', header: 'Pull request', render: (r) => <PrCell repo={r.repo} number={r.number} title={r.title} /> },
-          { key: 'author', header: 'Autor', render: (r) => r.author },
-          { key: 'priority', header: 'Prioridade', render: (r) => <PriorityBadge priority={r.priority} /> },
-          { key: 'manual', header: 'Pedido', render: (r) => (r.manual ? <Badge tone="brand">Manual</Badge> : <span className="text-xs text-muted">Automático</span>) },
-          { key: 'headSha', header: 'Commit', render: (r) => <code className="text-xs">{sha(r.headSha)}</code> },
-          { key: 'enqueuedAt', header: 'Entrou', className: 'whitespace-nowrap', render: (r) => time(r.enqueuedAt) },
-          {
-            key: 'wait',
-            header: 'Espera',
-            render: (r) => (
-              <div className="max-w-[36ch] text-xs text-muted">
-                {r.status === 'running' && r.startedAt && <p>Começou {time(r.startedAt)}</p>}
-                {r.notBefore && Date.parse(r.notBefore) > Date.now() && <p>Tenta de novo {relative(r.notBefore)}</p>}
-                {r.eligibility.code === 'waiting-checks' && <p>{r.eligibility.message}</p>}
-                {r.note && <p>{r.note}</p>}
-              </div>
-            ),
-          },
-          {
-            key: 'actions',
-            header: '',
-            className: 'w-10',
-            render: (r) => (
-              <div onClick={(e) => e.stopPropagation()}>
-                <Menu label={`Ações para ${r.repo}#${r.number}`} items={actions.items(target(r), { automation: false })} />
-              </div>
-            ),
-          },
+          { key: 'wait', header: 'Espera', className: 'hidden min-w-48 text-muted @2xl:table-cell', render: (r) => <span className="line-clamp-2 max-w-[44ch]"><Wait row={r} /></span> },
+          { key: 'enqueuedAt', header: 'Entrou', className: 'hidden whitespace-nowrap text-muted @xl:table-cell', render: (r) => <span title={time(r.enqueuedAt)}>{relative(r.enqueuedAt)}</span> },
+          { key: 'actions', header: '', className: 'w-10', render: (r) => <Menu label={`Ações para ${r.key}`} items={actions.items(target(r), { automation: false })} /> },
         ]}
       />
       {actions.dialog}
+      <ConfirmDialog
+        open={emptying}
+        danger
+        title={`Tirar ${count(overview.queued, 'PR', 'PRs')} da fila?`}
+        confirmLabel="Esvaziar fila"
+        onCancel={() => setEmptying(false)}
+        onConfirm={() => {
+          setEmptying(false);
+          void run(() => api.clearData('queue'), 'Fila esvaziada.');
+        }}
+      >
+        Cada uma só volta com um commit novo ou com “Revisar agora”.{status.current && ` A revisão de ${status.current} continua.`}
+      </ConfirmDialog>
     </>
   );
 }

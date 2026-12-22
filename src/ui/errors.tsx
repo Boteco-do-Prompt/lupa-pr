@@ -69,7 +69,7 @@ export function ErrorToasts({ errors, onDismiss }: { errors: UiError[]; onDismis
   );
 }
 
-export class PageBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+export class PageBoundary extends Component<{ page: string; children: ReactNode }, { error: Error | null }> {
   override state: { error: Error | null } = { error: null };
 
   static getDerivedStateFromError(error: Error) {
@@ -78,6 +78,10 @@ export class PageBoundary extends Component<{ children: ReactNode }, { error: Er
 
   override componentDidCatch(error: Error) {
     report(`Erro ao mostrar a tela: ${errorMessage(error)}`);
+  }
+
+  override componentDidUpdate(previous: { page: string }) {
+    if (this.state.error && previous.page !== this.props.page) this.setState({ error: null });
   }
 
   override render() {

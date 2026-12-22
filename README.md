@@ -41,24 +41,29 @@ Dá para desligar em **Preferências › Atualizações**.
 
 ## Como funciona
 
-1. A cada 2 minutos (configurável) o app busca as PRs abertas pelos **critérios de descoberta** que você escolher: pedidos de revisão para você ou para suas equipes, menções, PRs atribuídas a você, criadas por você ou em que você já revisou ou comentou. Dá para filtrar por organização, repositório, label, autor, rascunho e atividade recente, e cada PR mostra por que foi encontrada.
+1. A cada 2 minutos (configurável) o app busca as PRs abertas pelos **critérios de descoberta** que você escolher: pedidos de revisão para você ou para suas equipes, menções, PRs atribuídas a você, criadas por você ou em que você já revisou ou comentou. Dá para filtrar por organização, repositório, label, autor, rascunho e atividade recente, escolhendo de listas que vêm do seu GitHub, e testar os critérios antes de salvar.
 2. Você decide quais repositórios revisar: **todos** ou **só os selecionados**, ligando um por um ou a organização inteira. Cada repositório pode ter regras próprias.
-3. Cada PR mostra o motivo de estar ou não na fila (por exemplo, "sem mudança nova desde a sua última revisão"). Você pode ignorar uma PR, desligar a revisão automática dela, mudar a prioridade, pedir uma revisão agora ou cancelar, uma a uma ou em lote. Nada disso mexe no GitHub.
+3. Cada PR mostra a situação, o motivo (por exemplo, "commits novos, mas o código não mudou") e a próxima ação. Você pode ignorar uma PR, desligar a revisão automática dela, mudar a prioridade, pedir uma revisão agora ou cancelar, uma a uma ou em lote. Nada disso mexe no GitHub.
 4. O app reconhece as suas revisões no GitHub, inclusive as feitas à mão, e só revisa de novo quando o código muda de verdade: rebase, merge da base, commit vazio ou revert não disparam revisão. Com commits novos, a revisão é **incremental**: foca no que mudou desde a última revisão concluída.
 5. Ele lê o diff com `gh pr diff`, ignora lockfiles e arquivos gerados e lê `AGENTS.md`, `CLAUDE.md` e `.lupa.md` da branch alvo.
-6. O primeiro agente disponível do seu ranking recebe só texto, sem nenhuma ferramenta, e responde em JSON. Se ele estiver sem cota ou sem login, entra em pausa e o próximo assume na mesma rodada. O app encontra os agentes mesmo quando aberto pelo menu (lê o PATH do seu shell e as pastas de nvm, asdf, mise, Volta, Homebrew e outras), e a tela Agentes mostra versão, caminho, login e um diagnóstico.
+6. Você monta a lista de agentes, cada um com um nome, um provedor e um modelo escolhido entre os que ele oferece. O primeiro disponível recebe só texto, sem nenhuma ferramenta, e responde em JSON. Se ele estiver sem cota ou sem login, entra em pausa e o próximo assume na mesma rodada. O app encontra os agentes mesmo quando aberto pelo menu (lê o PATH do seu shell e as pastas de nvm, asdf, mise, Volta, Homebrew e outras), e a tela Agentes mostra o que falta para usar cada provedor.
 7. O prompt junta o prompt base com um bloco para cada **foco** ligado (segurança, bugs, regressões, testes, desempenho, legibilidade, código limpo, arquitetura limpa e outros que você criar). Cada apontamento volta marcado com o foco dele.
 8. O app lê os **checks da PR** (GitHub Actions e outros CIs). Ele espera os que estão rodando até um prazo, mostra o resultado ao agente e no texto da revisão e, por padrão, não aprova uma PR com check falhando.
 9. O app filtra o ruído e decide entre **pedir mudanças**, **aprovar** ou **só comentar**, respeitando o modo de decisão (por exemplo, "nunca aprovar").
 10. Ele nunca repete um comentário já publicado. Depois que você aprova, o acompanhamento para; a PR só volta se um critério a encontrar de novo (por exemplo, um novo pedido de revisão).
 
-**Nada é publicado sem você.** O padrão é **Revisar antes de publicar**: cada rodada vai para **Pendentes de você**, onde você pode editar o resumo, a decisão e os apontamentos, e então publicar ou descartar. Em **Regras de revisão** dá para trocar por **Só simular** ou por **Publicar direto**.
+**Nada é publicado sem você.** O padrão é **Esperar minha aprovação**: cada rodada vai para **Pendentes de você**, onde você pode editar o resumo, a decisão e os apontamentos, e então publicar ou descartar. Em **Automação › Regras de revisão** dá para trocar por **Só simular** ou por **Publicar direto**.
 
 ## Telas
 
-- **Revisão:** Painel, Pull requests (abas por situação, o motivo de cada PR e ações por linha e em lote; cada PR abre o detalhe com as rodadas e as suas revisões no GitHub), Fila (ordem de execução, revisão em andamento e cancelar), Execuções (todas as rodadas, com etapas, duração e revisar de novo) e Pendentes de você.
-- **Configuração:** Descoberta de PRs (critérios, filtros, resumo e teste), Repositórios, Agentes (ordem, situação, versão, caminho, login, teste, diagnóstico, caminho manual e como instalar), Conta GitHub (conectar, desconectar, escopos do token e limites da API), Regras de revisão (inclui os checks da PR e a revisão incremental) e Prompts (na aba Focos, escolha quais focos são usados na revisão, crie e ordene focos; com "Ver prompt final", veja o prompt montado; na aba Prompts, ative ou desative prompts de cada foco, edite o prompt base, crie variações por repositório, teste com uma PR de exemplo, volte a versões anteriores e compare os resultados).
-- **Sistema:** Dados locais (limpezas por escopo: cache, registro, fila, rodadas antigas, histórico, dados sincronizados, configurações e apagar tudo, cada uma dizendo o que remove, o que mantém e se dá para recuperar), Registro de atividade e Preferências (tema, notificações e início com o sistema).
+- **Revisão:** Painel (o que está acontecendo e o que precisa de você), Pull requests (uma lista com filtros por situação, repositório, autor e outros, e ações por linha e em lote; cada PR abre com a situação, a próxima ação, o resultado e o histórico), Pendentes de você, Fila (ordem de execução, revisão em andamento, cancelar e esvaziar) e Execuções (todas as rodadas, com etapas, duração e revisar de novo).
+- **Configuração:**
+  - **Automação:** quais PRs entram (Descoberta de PRs), como são revisadas (Regras de revisão) e quando (Agenda e limites);
+  - **Repositórios:** onde o app revisa sozinho e as regras próprias de cada um;
+  - **Agentes:** a tabela de agentes (ordem, provedor, modelo, situação, ligar e desligar), os provedores desta máquina, com teste, diagnóstico, caminho manual e como instalar, e a segunda opinião;
+  - **Prompts:** na aba Focos, escolha quais focos são usados na revisão, crie e ordene focos; com "Ver prompt final", veja o prompt montado; na aba Prompts, ative ou desative prompts de cada foco, edite o prompt base, crie variações por repositório, teste com uma PR de exemplo, volte a versões anteriores e compare os resultados;
+  - **Conta GitHub:** conectar, desconectar, permissões do token e cota da API.
+- **Sistema:** Dados locais (quanto o app ocupa, o que guarda e a limpeza de cada tipo de dado, com o que não dá para desfazer em separado), Registro de atividade e Preferências (tema, notificações, início com o sistema e atualizações).
 
 Todas as listas são tabelas paginadas, com busca, filtros e ordenação.
 

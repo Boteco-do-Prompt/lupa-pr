@@ -266,6 +266,24 @@ export class GitHub {
     return pages.flat().filter((r) => !r.archived && REPO.test(r.full_name)).map((r) => r.full_name);
   }
 
+  private async names(path: string, field: 'login' | 'name'): Promise<string[]> {
+    const out = await this.api(path, ['--paginate', '--slurp']);
+    const pages = z.array(z.array(z.record(z.string(), z.unknown()))).parse(JSON.parse(out));
+    return pages.flat().map((item) => item[field]).filter((v): v is string => typeof v === 'string' && !!v);
+  }
+
+  organizations() {
+    return this.names('user/orgs?per_page=100', 'login');
+  }
+
+  labels(repo: string) {
+    return this.names(`repos/${checkRepo(repo)}/labels?per_page=100`, 'name');
+  }
+
+  people(repo: string) {
+    return this.names(`repos/${checkRepo(repo)}/assignees?per_page=100`, 'login');
+  }
+
   async authStatus(): Promise<'connected' | 'logged-out' | 'missing-gh'> {
     try {
       await this.run('gh', ['auth', 'status', '--hostname', 'github.com'], { env: this.env(), timeoutMs: 15_000 });

@@ -2,13 +2,13 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { AgentCall, AgentError } from '../src/service/agents.ts';
+import { emptyProbe, type AgentCall, type AgentError } from '../src/service/agents.ts';
 import { splitDiff } from '../src/service/diff.ts';
 import { GitHub } from '../src/service/github.ts';
 import { CommandError, type Runner } from '../src/service/process.ts';
 import { ReviewService } from '../src/service/service.ts';
 import { Store } from '../src/service/store.ts';
-import type { AgentProbe } from '../src/service/types.ts';
+import { providerIds, type ProviderId, type ProviderProbe } from '../src/service/types.ts';
 import { sampleDiff } from './fixtures.ts';
 
 export const SHA1 = 'a'.repeat(40);
@@ -126,6 +126,9 @@ export function fakeGh(hub: FakeHub, clock: () => Date): Runner {
         }));
       return JSON.stringify({ total_count: items.length, incomplete_results: false, items });
     }
+    if (path.startsWith('user/orgs')) return JSON.stringify([[{ login: 'time' }], [{ login: 'outra-org' }]]);
+    const listMatch = /^repos\/([\w.-]+\/[\w.-]+)\/(labels|assignees)\?per_page=100$/.exec(path);
+    if (listMatch) return JSON.stringify([listMatch[2] === 'labels' ? [{ name: 'backend' }, { name: `só-${listMatch[1]}` }] : [{ login: 'eu' }, { login: 'outra' }]]);
     if (path.startsWith('user/repos')) return JSON.stringify([[{ full_name: 'time/app' }, { full_name: 'time/outro' }, { full_name: 'time/velho', archived: true }]]);
     const pullMatch = /^repos\/([\w.-]+\/[\w.-]+)\/pulls\/(\d+)$/.exec(path);
     const reviewMatch = /^repos\/([\w.-]+\/[\w.-]+)\/pulls\/(\d+)\/reviews(\?per_page=100)?$/.exec(path);
@@ -185,29 +188,22 @@ export function fakeGh(hub: FakeHub, clock: () => Date): Runner {
   };
 }
 
-export const detection = () => async (): Promise<AgentProbe[]> =>
-  (['claude', 'codex', 'ollama'] as const).map((id) => ({
-    id,
-    label: id,
-    installed: id !== 'ollama',
-    authenticated: id !== 'ollama' ? true : null,
-    version: id === 'ollama' ? null : '1.0.0',
-    path: id === 'ollama' ? null : `/usr/local/bin/${id}`,
-    source: id === 'ollama' ? null : 'path',
-    detail: '',
-    error: null,
-    authDetail: null,
-    models: [],
-    checkedAt: '2026-12-16T12:00:00.000Z',
-    durationMs: 1,
-    loginCommand: null,
-    installUrl: '',
-    capabilities: [],
-  }));
+export type FakeProbes = Partial<Record<ProviderId, Partial<ProviderProbe>>>;
+
+export const detection =
+  (over: FakeProbes = {}) =>
+  async (): Promise<ProviderProbe[]> =>
+    providerIds.map((id) => ({
+      ...emptyProbe(id),
+      ...(id === 'ollama' ? {} : { installed: true, authenticated: true, version: '1.0.0', path: `/usr/local/bin/${id}`, source: 'path' as const }),
+      checkedAt: '2026-12-16T12:00:00.000Z',
+      durationMs: 1,
+      ...over[id],
+    }));
 
 export const blocker = { path: 'src/price.ts', line: 2, severity: 'blocker', title: 'Soma no lugar de multiplicação', body: 'Total errado.', suggestion: '  const value = unit * qty;', confidence: 0.95 };
 
-export type Behavior = { findings: unknown[]; fail: Partial<Record<string, AgentError>>; confirm: boolean; gate: Promise<void> | null; started: (() => void) | null };
+export type Behavior = { findings: unknown[]; fail: Partial<Record<ProviderId, AgentError>>; confirm: boolean; gate: Promise<void> | null; started: (() => void) | null };
 
 export function setup(over: Partial<FakeHub> = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'reviewer-test-'));
@@ -236,6 +232,7 @@ export function setup(over: Partial<FakeHub> = {}) {
   let clock = new Date('2026-12-16T12:00:00Z');
   const file = join(dir, 'db.sqlite');
   const calls: AgentCall[] = [];
+  const probes: FakeProbes = {};
   const behavior: Behavior = { findings: [blocker], fail: {}, confirm: true, gate: null, started: null };
   const build = () => {
     const store = new Store(file, () => clock);
@@ -243,7 +240,7 @@ export function setup(over: Partial<FakeHub> = {}) {
       store,
       github: new GitHub(fakeGh(hub, () => clock)),
       run: fakeGh(hub, () => clock),
-      detect: detection(),
+      detect: detection(probes),
       now: () => clock,
       execute: async (call) => {
         calls.push(call);
@@ -258,7 +255,7 @@ export function setup(over: Partial<FakeHub> = {}) {
             throw new CancelledError();
           }
         }
-        const failure = behavior.fail[call.agent];
+        const failure = behavior.fail[call.provider];
         if (failure) throw failure;
         if ('confirmations' in (call.schema.properties as object)) return { confirmations: [{ index: 0, confirmed: behavior.confirm, reason: 'ok' }] };
         return { summary: 'Muda o cálculo.', findings: behavior.findings };
@@ -269,6 +266,7 @@ export function setup(over: Partial<FakeHub> = {}) {
   const t = {
     hub,
     calls,
+    probes,
     behavior,
     file,
     ...build(),

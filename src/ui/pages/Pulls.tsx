@@ -1,103 +1,101 @@
 import { RefreshCw, SlidersHorizontal } from 'lucide-react';
-import { useEffect, useState } from 'react';
-import { discoverySources, eligibilityCodes, pullStates, pullViews, type PullRow, type PullView } from '../../service/types.ts';
+import { discoverySources, hiddenSituations, pullResults, type PullRow } from '../../service/types.ts';
 import { api } from '../api.ts';
-import { Badge, Button, Menu, PageHeader, Tabs } from '../components.tsx';
+import { Button, Menu, PageHeader } from '../components.tsx';
 import { useAppState } from '../context.ts';
-import { DataTable } from '../DataTable.tsx';
-import { decisionText, eligibilityText, githubReviewText, options, pullStateText, relative, sizeText, sourceText, time } from '../format.ts';
+import { DataTable, type Filter, type TableView } from '../DataTable.tsx';
+import { count, githubReviewText, relative, resultText, situationOptions, sizeText, sourceText, time } from '../format.ts';
+import { PrCell } from '../PrCell.tsx';
 import { usePullActions } from '../pullActions.tsx';
-import { go, useParams } from '../router.ts';
-import { EligibilityBadge, PriorityBadge, PullStateBadge, SourceList } from '../Status.tsx';
+import { go, href } from '../router.ts';
+import { DecisionBadge, SituationBadge } from '../Status.tsx';
 
-const viewLabels: Record<PullView, string> = {
-  active: 'Ativas',
-  queue: 'Na fila',
-  blocked: 'Não elegíveis',
-  disabled: 'Automação desligada',
-  ignored: 'Ignoradas',
-  closed: 'Fechadas',
-  all: 'Todas',
-};
+const filters: Filter[] = [
+  { key: 'situation', label: 'Situação', options: situationOptions },
+  { key: 'repo', label: 'Repositório' },
+  { key: 'author', label: 'Autor' },
+  { key: 'result', label: 'Resultado', options: pullResults.map((value) => ({ value, label: resultText[value] })), more: true },
+  { key: 'label', label: 'Label', more: true, empty: 'Nenhuma das PRs da lista tem label.' },
+  { key: 'source', label: 'Origem', options: discoverySources.map((value) => ({ value, label: sourceText[value] })), more: true },
+  {
+    key: 'priority',
+    label: 'Prioridade',
+    options: [
+      { value: '1', label: 'Alta' },
+      { value: '0', label: 'Normal' },
+      { value: '-1', label: 'Baixa' },
+    ],
+    more: true,
+  },
+];
 
-const viewHelp: Record<PullView, string> = {
-  active: 'PRs abertas que o app acompanha. As ignoradas ficam fora desta lista.',
-  queue: 'Na ordem em que vão rodar. A página Fila mostra a execução em andamento.',
-  blocked: 'Abertas, mas que não vão rodar agora. A coluna Situação diz o motivo de cada uma.',
-  disabled: 'Não rodam sozinhas. “Revisar agora” continua funcionando.',
-  ignored: 'Fora da fila e da lista principal. Nada mudou no GitHub. Restaure quando quiser.',
-  closed: 'Fechadas ou mescladas. O histórico de revisões continua guardado.',
-  all: 'Todas as PRs conhecidas pelo app.',
-};
+function situationNote(r: PullRow): string | null {
+  if (r.situation === 'queued' || r.situation === 'waiting-checks') {
+    const parts = [r.queue?.position ? `${r.queue.position}º lugar` : null, r.queue?.manual ? 'pedido manual' : null];
+    if (r.queue?.notBefore && Date.parse(r.queue.notBefore) > Date.now()) parts.push(`tenta ${relative(r.queue.notBefore)}`);
+    return parts.filter(Boolean).join(' · ') || null;
+  }
+  if (r.situation === 'pending') return r.reviewOutdated ? 'há commits mais novos' : null;
+  if (r.situation === 'filtered' || r.situation === 'failed') return r.eligibility.message;
+  if (r.situation === 'closed') return r.merged ? 'mesclada' : 'fechada sem mesclar';
+  return null;
+}
 
-export function PullCell({ row }: { row: Pick<PullRow, 'title' | 'repo' | 'number' | 'branch' | 'draft' | 'labels' | 'merged' | 'open'> }) {
+function Situation({ row }: { row: PullRow }) {
+  const note = situationNote(row);
   return (
-    <div className="max-w-[52ch] min-w-0">
-      <p className="flex items-center gap-1.5">
-        <span className="truncate font-medium">{row.title}</span>
-        {row.draft && <Badge>Rascunho</Badge>}
-        {!row.open && <Badge>{row.merged ? 'Mesclada' : 'Fechada'}</Badge>}
-      </p>
-      <p className="truncate text-xs text-muted">
-        {row.repo}#{row.number}
-        {row.branch && <> · {row.branch}</>}
-        {row.labels.length > 0 && <> · {row.labels.slice(0, 3).join(', ')}</>}
-      </p>
+    <div className="flex max-w-56 flex-col items-start gap-0.5" title={row.eligibility.message || undefined}>
+      <SituationBadge situation={row.situation} />
+      {note && <span className="line-clamp-1 text-xs text-muted">{note}</span>}
     </div>
   );
 }
 
-export function QueueNote({ row }: { row: Pick<PullRow, 'queue'> }) {
-  const q = row.queue;
-  if (!q) return null;
-  if (q.status === 'running') return <p className="text-xs text-brand">revisando agora</p>;
+export function LastReview({ row }: { row: PullRow }) {
+  if (!row.reviewedAt && !row.reviewRoundId) return <span className="text-xs text-muted">Nunca revisada</span>;
+  if (!row.reviewedAt)
+    return (
+      <div className="flex flex-col items-start gap-0.5">
+        <DecisionBadge decision={row.decision} />
+        <span className="text-xs text-muted">não publicada</span>
+      </div>
+    );
   return (
-    <p className="text-xs text-muted">
-      {q.position ? `${q.position}º na fila` : 'na fila'}
-      {q.manual && ' · manual'}
-      {q.notBefore && Date.parse(q.notBefore) > Date.now() && ` · tenta ${relative(q.notBefore)}`}
-    </p>
-  );
-}
-
-export function LastReview({ row }: { row: Pick<PullRow, 'reviewedAt' | 'reviewedBy' | 'reviewedState' | 'newCommits' | 'decision'> }) {
-  if (!row.reviewedAt) return <span className="text-xs text-muted">Nunca revisada</span>;
-  const state = row.reviewedState ? (githubReviewText[row.reviewedState] ?? row.reviewedState) : null;
-  return (
-    <div className="flex flex-col gap-0.5">
-      <span className="whitespace-nowrap">{time(row.reviewedAt)}</span>
-      <span className="text-xs text-muted">
-        {row.reviewedBy === 'github' ? 'por você no GitHub' : 'pelo app'}
-        {state && ` · ${state}`}
+    <div className="flex flex-col">
+      <span>{row.reviewedState ? (githubReviewText[row.reviewedState] ?? row.reviewedState) : 'Revisada'}</span>
+      <span className="text-xs text-muted" title={time(row.reviewedAt)}>
+        {row.reviewedBy === 'github' ? 'você' : 'app'}, {relative(row.reviewedAt)}
+        {row.newCommits && <span className="text-warn"> · commits novos</span>}
       </span>
-      {row.newCommits && (
-        <span>
-          <Badge tone="warn">Commits novos</Badge>
-        </span>
-      )}
     </div>
+  );
+}
+
+function hiddenPulls(view: TableView) {
+  if (view.values.situation?.length) return null;
+  const hidden = hiddenSituations.flatMap((value) => view.facets?.situation?.find((f) => f.value === value) ?? []);
+  if (!hidden.length) return null;
+  return (
+    <span className="flex items-center gap-1.5">
+      Fora da lista: {hidden.map((h) => count(h.count, h.value === 'closed' ? 'encerrada' : 'ignorada', h.value === 'closed' ? 'encerradas' : 'ignoradas')).join(' e ')}.
+      <button type="button" className="cursor-pointer rounded font-medium text-brand hover:underline" onClick={() => view.setFilter('situation', hidden.map((h) => h.value))}>
+        Mostrar
+      </button>
+    </span>
   );
 }
 
 export function PullsPage() {
-  const { counts, github } = useAppState();
-  const { get, set } = useParams();
-  const view = (pullViews as readonly string[]).includes(get('view')) ? (get('view') as PullView) : 'active';
-  const [repos, setRepos] = useState<string[]>([]);
+  const { github } = useAppState();
   const actions = usePullActions();
-
-  useEffect(() => {
-    api.options().then((o) => setRepos(o.repos));
-  }, []);
-
   return (
     <>
       <PageHeader
         title="Pull requests"
-        description="Todas as PRs que o app encontrou pelos critérios de descoberta, com o motivo de cada uma estar ou não na fila."
+        description="As PRs que o app acompanha. As que precisam de você vêm primeiro."
         actions={
           <>
-            <Button onClick={() => go(['discovery'])}>
+            <Button onClick={() => go(['automation'])}>
               <SlidersHorizontal className="size-4" />
               Critérios de descoberta
             </Button>
@@ -108,71 +106,44 @@ export function PullsPage() {
           </>
         }
       />
-      <Tabs<PullView> label="Visões das PRs" value={view} onChange={(v) => set({ view: v === 'active' ? undefined : v, page: undefined })} tabs={pullViews.map((v) => ({ value: v, label: viewLabels[v], count: counts[v] }))} />
-      <p className="-mt-2 text-sm text-muted">{viewHelp[view]}</p>
       {actions.note}
       <DataTable<PullRow>
-        key={view}
         source="pulls"
         rowKey={(r) => r.key}
-        fixedFilters={{ view }}
-        searchPlaceholder="Buscar por título, repositório, autor, branch ou número"
-        filters={[
-          { key: 'repo', label: 'Repositório', options: repos.map((r) => ({ value: r, label: r })) },
-          { key: 'eligibility', label: 'Situação', options: eligibilityCodes.filter((c) => c !== 'unknown').map((c) => ({ value: c, label: eligibilityText[c] })) },
-          { key: 'source', label: 'Origem', options: discoverySources.map((s) => ({ value: s, label: sourceText[s] })) },
-          { key: 'priority', label: 'Prioridade', options: [{ value: '1', label: 'Alta' }, { value: '0', label: 'Normal' }, { value: '-1', label: 'Baixa' }] },
-          { key: 'state', label: 'Última rodada', options: pullStates.map((s) => ({ value: s, label: pullStateText[s] })) },
-          { key: 'decision', label: 'Decisão', options: options(decisionText) },
-        ]}
+        rowLabel={(r) => r.key}
+        searchPlaceholder="Buscar título, repositório, autor, branch ou número"
+        filters={filters}
         selectable
-        bulkActions={(rows, clear) => actions.bulk(rows, clear, view)}
+        bulkActions={(rows, clear) => actions.bulk(rows, clear)}
         onRowClick={(r) => go(['pull', r.key])}
-        empty={view === 'ignored' ? 'Nenhuma PR ignorada.' : view === 'queue' ? 'A fila está vazia.' : 'Nenhuma PR por aqui. Ajuste os filtros ou os critérios de descoberta.'}
+        empty="Nenhuma PR por aqui ainda. Ela aparece quando pedirem a sua revisão ou quando atender aos critérios de descoberta."
+        footnote={hiddenPulls}
         columns={[
           {
-            key: 'eligibility',
-            header: 'Situação',
+            key: 'title',
+            header: 'Pull request',
             sortable: true,
-            render: (r) => (
-              <div className="flex max-w-[26ch] flex-col gap-0.5">
-                <span className="flex flex-wrap gap-1">
-                  <EligibilityBadge eligibility={r.eligibility} />
-                  {r.priority !== 0 && <PriorityBadge priority={r.priority} />}
-                </span>
-                <QueueNote row={r} />
-              </div>
-            ),
+            sortFirst: 'asc',
+            className: 'w-full max-w-0 min-w-64',
+            render: (r) => <PrCell title={r.title} repo={r.repo} number={r.number} author={r.author} labels={r.labels} priority={r.priority} to={href(['pull', r.key])} />,
           },
-          { key: 'title', header: 'Pull request', sortable: true, render: (r) => <PullCell row={r} /> },
-          { key: 'author', header: 'Autor', sortable: true, render: (r) => r.author },
-          { key: 'sources', header: 'Encontrada por', render: (r) => <SourceList sources={r.sources} /> },
-          { key: 'size', header: 'Tamanho', sortable: true, className: 'whitespace-nowrap', render: (r) => <span title={r.changedFiles ? `${r.changedFiles} arquivo(s), ${r.commits ?? '?'} commit(s)` : undefined}>{sizeText(r.additions, r.deletions)}</span> },
+          { key: 'situation', header: 'Situação', sortable: true, sortFirst: 'asc', render: (r) => <Situation row={r} /> },
+          { key: 'review', header: 'Última revisão', sortable: true, className: 'hidden whitespace-nowrap @3xl:table-cell', render: (r) => <LastReview row={r} /> },
           {
-            key: 'review',
-            header: 'Última revisão',
-            render: (r) => (
-              <div className="flex flex-col gap-1">
-                <LastReview row={r} />
-                {r.rounds > 0 && r.state !== 'approved' && r.state !== 'changes' && r.state !== 'commented' && (
-                  <span title="Estado da última rodada do app">
-                    <PullStateBadge state={r.state} />
-                  </span>
-                )}
-              </div>
-            ),
+            key: 'size',
+            header: 'Tamanho',
+            sortable: true,
+            className: 'hidden text-right whitespace-nowrap tabular-nums @5xl:table-cell',
+            render: (r) => <span title={r.changedFiles ? `${count(r.changedFiles, 'arquivo', 'arquivos')}, ${count(r.commits ?? 0, 'commit', 'commits')}` : undefined}>{sizeText(r.additions, r.deletions)}</span>,
           },
-          { key: 'remoteUpdatedAt', header: 'Atualizada', sortable: true, className: 'whitespace-nowrap', render: (r) => time(r.remoteUpdatedAt ?? r.updatedAt) },
           {
-            key: 'actions',
-            header: '',
-            className: 'w-10',
-            render: (r) => (
-              <div onClick={(e) => e.stopPropagation()}>
-                <Menu label={`Ações para ${r.repo}#${r.number}`} items={actions.items(r)} />
-              </div>
-            ),
+            key: 'remoteUpdatedAt',
+            header: 'Atualizada',
+            sortable: true,
+            className: 'hidden whitespace-nowrap text-muted @2xl:table-cell',
+            render: (r) => <span title={time(r.remoteUpdatedAt ?? r.updatedAt)}>{relative(r.remoteUpdatedAt ?? r.updatedAt)}</span>,
           },
+          { key: 'actions', header: '', className: 'w-10', render: (r) => <Menu label={`Ações para ${r.key}`} items={actions.items(r)} /> },
         ]}
       />
       {actions.dialog}

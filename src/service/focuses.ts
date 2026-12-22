@@ -30,7 +30,7 @@ export function builtinFocusSql() {
   const prompts = builtinFocuses
     .map(
       (f) =>
-        `(${quote('focus:' + f.slug)}, ${quote(f.name)}, 'focus', ${quote('Verificações padrão do foco ' + f.name + '.')}, null, (select id from focuses where slug = ${quote(f.slug)}), 1, ${NOW}, ${NOW})`,
+        `(${quote('focus:' + f.slug)}, ${quote(f.name)}, 'focus', ${quote(f.description)}, null, (select id from focuses where slug = ${quote(f.slug)}), 1, ${NOW}, ${NOW})`,
     )
     .join(',\n    ');
   const legacy = LEGACY_FOCUS_SLUGS.map(

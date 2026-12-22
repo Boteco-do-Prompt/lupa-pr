@@ -1,8 +1,7 @@
 import { hasRelevantChange, type SnapshotChange } from './diff.ts';
 import { authorAllowed, excludedBy } from './discovery.ts';
-import type { Decision, DiscoverySettings, DiscoverySource, Eligibility, EligibilityCode, GithubReview, RoundStatus } from './types.ts';
+import { MAX_FAILED_ATTEMPTS, type Decision, type DiscoverySettings, type DiscoverySource, type Eligibility, type EligibilityCode, type GithubReview, type RoundStatus } from './types.ts';
 
-export const MAX_FAILED_ATTEMPTS = 3;
 export const RETRY_BASE_MS = 5 * 60_000;
 
 export type RoundFact = {
@@ -124,7 +123,21 @@ function scopeOf(input: EligibilityInput, baseline: Baseline | null, reference: 
 
 function changeText(change: SnapshotChange) {
   const files = change.changed.length + change.added.length;
-  return `${files} arquivo(s) com mudanças`;
+  return files === 1 ? '1 arquivo mudou' : `${files} arquivos mudaram`;
+}
+
+function doneAtHead({ rounds, reviews, pull }: EligibilityInput): Pick<Eligibility, 'code' | 'message'> | null {
+  const round = rounds.find((r) => r.headSha === pull.headSha && REVIEWED_STATUSES.includes(r.status));
+  if (round) return { code: round.status === 'published' ? 'reviewed' : 'analyzed', message: roundText[round.status]!(round.seq) };
+  const review = reviews.filter((r) => isFormalReview(r) && r.commitId === pull.headSha).at(-1);
+  if (!review) return null;
+  return { code: 'reviewed', message: `Você já revisou este commit no GitHub em ${when(review.submittedAt)} (${reviewStateText[review.state] ?? review.state.toLowerCase()}).` };
+}
+
+function unmatchedText(baseline: Baseline | null) {
+  if (baseline?.state === 'APPROVED' || baseline?.state === 'APPROVE')
+    return `Aprovada em ${when(baseline.at)}. Os commits novos só voltam para revisão se pedirem a sua revisão de novo.`;
+  return 'Nenhum critério ligado em Descoberta de PRs encontra esta PR hoje.';
 }
 
 export function evaluateEligibility(input: EligibilityInput): EligibilityResult {
@@ -141,21 +154,18 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityResult 
   }
   if (prefs.ignored) return result('ignored', false, 'Ignorada por você. Restaure a PR para voltar a revisá-la.', now);
   if (prefs.disabled) return result('disabled', false, 'Revisão automática desabilitada por você nesta PR. “Revisar agora” continua disponível.', now);
-  if (!input.repoEnabled) return result('out-of-scope', false, `O repositório ${pull.repo} está fora do escopo de revisão (Repositórios).`, now);
+  const done = doneAtHead(input);
+  if (done) return result(done.code, false, done.message, now);
+  if (!input.repoEnabled) return result('out-of-scope', false, `O repositório ${pull.repo} está desligado em Repositórios.`, now);
   const excluded = excludedBy(pull, discovery);
   if (excluded) return result(pull.draft && !discovery.drafts ? 'draft' : 'filtered', false, excluded, now);
   const own = pull.author.toLowerCase() === input.viewer.toLowerCase();
-  if (!authorAllowed(pull.author, own, discovery)) return result('filtered', false, `O autor ${pull.author} não está na lista de autores de Descoberta de PRs.`, now);
-  if (!input.sources.length) return result('not-matched', false, 'Não atende (mais) aos critérios de Descoberta de PRs.', now);
-  if (own && !discovery.authored) return result('own', false, 'PR criada por você, e a autorrevisão está desligada em Descoberta de PRs.', now);
+  if (!authorAllowed(pull.author, own, discovery)) return result('filtered', false, `O autor ${pull.author} não está entre os autores escolhidos em Descoberta de PRs.`, now);
+  if (!input.sources.length) return result('not-matched', false, unmatchedText(baseline), now);
+  if (own && !discovery.authored) return result('own', false, 'O critério “Abertas por você” está desligado em Descoberta de PRs.', now);
   if (prefs.skipSha && prefs.skipSha === head) return result('cancelled', false, 'Execução cancelada por você neste commit. Volta à fila com um novo commit ou com “Revisar agora”.', now);
-  const atHead = input.rounds.find((r) => r.headSha === head && REVIEWED_STATUSES.includes(r.status));
-  if (atHead) return result(atHead.status === 'published' ? 'reviewed' : 'analyzed', false, roundText[atHead.status]!(atHead.seq), now);
   if (prefs.settledSha && prefs.settledSha === head)
     return result('analyzed', false, 'Este commit já tinha sido analisado antes da limpeza do histórico. Revisa de novo com um novo commit ou com “Revisar agora”.', now);
-  const reviewAtHead = input.reviews.filter((r) => isFormalReview(r) && r.commitId === head).at(-1);
-  if (reviewAtHead)
-    return result('reviewed', false, `Você já revisou este commit no GitHub em ${when(reviewAtHead.submittedAt)} (${reviewStateText[reviewAtHead.state] ?? reviewAtHead.state.toLowerCase()}).`, now);
   if (reference && reference.sha !== head && input.change && !hasRelevantChange(input.change)) {
     const reverted = input.change.removed.length ? ` Saíram da PR: ${input.change.removed.slice(0, 5).join(', ')}.` : '';
     return result('no-changes', false, `Há commits novos desde ${reference.label}, mas sem alteração efetiva no código (rebase, merge da base, commit vazio ou só reversões).${reverted}`, now, {
@@ -163,7 +173,7 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityResult 
     });
   }
   const failures = input.rounds.filter((r) => r.headSha === head && r.status === 'failed').sort((a, b) => byTime(a.finishedAt, b.finishedAt));
-  if (failures.length >= MAX_FAILED_ATTEMPTS) return result('failed', false, `Falhou ${MAX_FAILED_ATTEMPTS} vezes neste commit. Use “Revisar agora” para tentar de novo.`, now);
+  if (failures.length >= MAX_FAILED_ATTEMPTS) return result('failed', false, `Falhou ${MAX_FAILED_ATTEMPTS} vezes neste commit. O app só tenta de novo com um commit novo ou quando você pedir.`, now);
   const scope = scopeOf(input, baseline, reference);
   const last = failures.at(-1);
   const retryAt = last ? new Date(Date.parse(last.finishedAt ?? last.startedAt) + RETRY_BASE_MS * 2 ** (failures.length - 1)) : null;

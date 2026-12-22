@@ -18,51 +18,78 @@ flowchart LR
   - `service.ts`: o loop, a sincronização, a fila, as ações por PR, a execução das rodadas (com etapas e cancelamento), o horário, o limite por hora, a edição e a publicação das rodadas, a conta, os agentes e a limpeza;
   - `discovery.ts`: critérios de descoberta, consultas da busca do GitHub, junção dos resultados sem duplicatas, filtros locais e o resumo em texto;
   - `eligibility.ts`: decide se uma PR pode ser revisada e por quê; acha a última revisão concluída (baseline) e a referência usada para "sem mudança nova";
-  - `settings.ts`: padrões, validação com zod (inclui a migração dos antigos gatilhos para os critérios de descoberta), configuração efetiva por repositório, focos ligados por repositório, curingas de nomes de checks e janela de horário;
+  - `settings.ts`: padrões, validação com zod (inclui a conversão dos antigos gatilhos em critérios de descoberta e dos antigos agentes fixos em agentes e provedores), entrada automática dos agentes encontrados na máquina, configuração efetiva por repositório, focos ligados por repositório, curingas de nomes de checks e janela de horário;
   - `focuses.ts`: os 15 focos originais e o SQL que os cria na migração 4;
-  - `github.ts`: busca de PRs, detalhes da PR, diff, comparação entre commits, suas revisões na PR, checks do commit, instruções, repositórios do usuário, escopos do token, limites da API, estado do login e envio do review pelo `gh`;
+  - `github.ts`: busca de PRs, detalhes da PR, diff, comparação entre commits, suas revisões na PR, checks do commit, instruções, repositórios, organizações, labels e pessoas (para as listas de escolha), escopos do token, limites da API, estado do login e envio do review pelo `gh`;
   - `login.ts`: fluxo de dispositivo do `gh auth login --web`;
-  - `agents.ts`: detecção (executável, versão e login), chamada, classificação de falhas, remoção de segredos das mensagens e ranking com fallback;
+  - `agents.ts`: detecção dos provedores (executável, versão e login), chamada, classificação de falhas, remoção de segredos das mensagens e ranking com fallback;
+  - `models.ts`: os modelos que cada provedor oferece (ver Agentes › Modelos);
+  - `text.ts`: singular e plural nas mensagens;
   - `review.ts`: schemas, filtro de ruído, decisão, ajuste por checks, modo de decisão, segunda opinião e montagem do review;
   - `diff.ts`: separação por arquivo, arquivos ignorados, linhas comentáveis, assinatura do diff por arquivo, comparação entre assinaturas e recorte do diff para a revisão incremental;
   - `prompt.ts`: montagem do prompt (base, blocos por foco, bloco da revisão incremental e moldura fixa) e do prompt de confirmação. Os textos originais ficam em `prompts/review.md`, `prompts/confirm.md` e `prompts/focus/<slug>.md`;
-  - `store.ts`: SQLite, migrações, fila, listas paginadas e limpezas;
+  - `store.ts`: SQLite, migrações, fila, situação de cada PR, listas paginadas com contagem por filtro, sugestões, uso do disco e limpezas;
   - `process.ts`: execução de comandos com timeout e cancelamento, PATH do shell de login, pastas conhecidas de instalação e localização de executáveis.
 - `src/main/` — Electron: janela, IPC (só aceita a própria página), bandeja, notificações, autostart (`~/.config/autostart/lupa-pr.desktop`) e a limpeza do cache e do armazenamento da janela.
 - `src/ui/` — interface React + Tailwind:
   - `App.tsx` traz o menu lateral com três grupos e o roteamento por hash;
-  - `DataTable.tsx` é a tabela paginada usada em todas as listas, com seleção para ações em lote;
-  - `components.tsx` tem os componentes comuns: botões, diálogo de confirmação, menu de ações (teclado e leitor de tela), avisos e campos;
+  - `DataTable.tsx` é a tabela paginada usada em todas as listas, com busca, filtros com contagem e seleção para ações em lote;
+  - `Picker.tsx` é o campo de escolha com busca, em três formas: um valor (`Picker`), vários valores em etiquetas (`TokenPicker`) e filtro de tabela (`FilterPicker`). `ModelPicker.tsx` o usa para os modelos e `suggestions.ts` traz as opções do GitHub;
+  - `components.tsx` tem os componentes comuns: botões, diálogos, abas, menu de ações (teclado e leitor de tela), painel de situação, avisos, campos e barra de salvar;
+  - `drafts.ts` guarda o que ainda não foi salvo enquanto o usuário troca de tela;
+  - `Blocker.tsx` diz por que nada está sendo revisado (GitHub, pausa, horário, limite por hora, falta de agente), com o mesmo texto no Painel, na Fila e na PR;
+  - `Findings.tsx`, `PrCell.tsx`, `Status.tsx` e `OrderButtons.tsx` mostram apontamentos, a identificação da PR, os selos e a ordem do mesmo jeito em todas as telas;
   - `pullActions.tsx` concentra as ações por PR (menu da linha e lote), com confirmação nas destrutivas, usadas em Pull requests, PR e Fila;
   - `pages/` tem uma tela por contexto.
-- `tests/` — testes `node:test` offline, com `gh` e agentes falsos. `tests/hub.ts` simula o GitHub (PRs, commits, diffs, revisões e buscas) e o relógio, para os cenários de ponta a ponta em `tests/lifecycle.test.ts`; as regras puras ficam em `tests/rules.test.ts`.
+- `tests/` — testes `node:test` offline, com `gh` e agentes falsos. `tests/hub.ts` simula o GitHub (PRs, commits, diffs, revisões e buscas) e o relógio, para os cenários de ponta a ponta em `tests/lifecycle.test.ts`; as regras puras ficam em `tests/rules.test.ts`, os agentes, provedores e modelos em `tests/agents.test.ts` e as listas, filtros e sugestões em `tests/listing.test.ts`.
 - `assets/` — o mascote (uma lupa com rosto) em SVG: `logo.svg` e uma expressão por estado do serviço em `tray/` (feliz, examinando, dormindo, sonolenta, tonta e triste). `tools/icons.mjs` gera os PNG da bandeja e do pacote; a interface usa os mesmos SVG no indicador de estado e nas tabelas vazias.
 
 ## Telas
 
 | Grupo | Tela | Conteúdo |
 | --- | --- | --- |
-| Revisão | Painel | Estado do serviço (com a etapa da revisão em andamento), avisos, "Sincronizar agora", números do dia, fila, revisões na última hora, revisão por link e atividade recente |
-| Revisão | Pull requests | Abas Ativas, Na fila, Não elegíveis, Automação desligada, Ignoradas, Fechadas e Todas, com contagem; situação (elegibilidade e posição na fila, com o motivo ao passar o mouse), origem, tamanho, última revisão (do app ou sua no GitHub) e aviso de commits novos; busca, filtros, seleção, ações em lote e menu por linha |
-| Revisão | PR | Cabeçalho (autor, repositório, datas, selos de estado), "Abrir no GitHub", "Revisar agora" e "Mais ações"; branch e base, commit atual, tamanho, commits, origem e sincronização; elegibilidade com o motivo; última revisão comparada com o commit atual; rodadas e suas revisões no GitHub |
-| Revisão | Fila | Bloqueios (GitHub, pausa, horário, limite por hora), a revisão em andamento com etapa, tempo e "Cancelar", e a fila na ordem em que vai rodar |
-| Revisão | Execuções | Todas as rodadas com estado, escopo, gatilho, commit, agente, decisão, apontamentos, início, duração e observação; filtros, busca, cancelar e revisar de novo |
-| Revisão | Rodada | Escopo (incremental desde um commit ou completa), gatilho, aviso de commit mais novo, etapas com duração, arquivos do escopo, resumo, decisão, apontamentos com foco (editáveis se pendente), checks, tentativas dos agentes, texto enviado, cancelar e revisar de novo |
+| Revisão | Painel | Estado do serviço (com a etapa da revisão em andamento) ou o motivo de estar parado, avisos com a ação que resolve, "Sincronizar agora", quatro números que abrem a lista já filtrada, resumo do dia, revisão por link e atividade recente |
+| Revisão | Pull requests | Uma lista só, com a situação de cada PR e o motivo. Filtros à vista: Situação, Repositório e Autor; em "Mais filtros": Resultado, Label, Origem e Prioridade. Busca, seleção, ações em lote e menu por linha |
+| Revisão | PR | No topo, a situação, o motivo e a próxima ação. Embaixo, o resultado da última revisão com os apontamentos e o histórico de rodadas e das suas revisões no GitHub. Ao lado, "Neste app" (revisão automática, prioridade, origem, sincronização) e "No GitHub" (autor, branches, commit, tamanho, datas, labels) |
 | Revisão | Pendentes de você | Rodadas aguardando publicação, com publicar e descartar em lote |
-| Configuração | Descoberta de PRs | Critérios de busca, filtros, resumo em texto, as buscas que serão feitas e "Testar critérios" |
-| Configuração | Repositórios | Escopo, liga/desliga por repositório ou organização e configuração própria |
-| Configuração | Agentes | Um cartão por agente: situação, versão, executável e de onde veio, login, última verificação e como o app o usa; testar, diagnóstico, caminho manual, usar primeiro, ligar e desligar, ordem e como instalar; "Procurar de novo"; segunda opinião |
-| Configuração | Conta GitHub | Conectar, desconectar do app, sair do `gh`, escopos do token e limites da API |
-| Configuração | Regras de revisão | Prompt base padrão, decisão, publicação, nits, checks da PR, revisão incremental, horário e limites |
-| Configuração | Prompts | Duas abas: Prompts (por categoria e foco, com uso e resultados) e Focos (ordem, usar na revisão, prompts ativos, apontamentos), mais "Ver prompt final" para o padrão ou um repositório |
-| Configuração | Prompt | Categoria e foco, ativo (prompts de foco), editor das diretrizes, variáveis, pré-visualização, teste com agente, histórico de versões e rodadas que usaram o prompt |
-| Sistema | Dados locais | Tamanho, contagens, pasta de dados e limpezas por escopo, cada uma com o que remove, o que mantém e se dá para recuperar |
+| Revisão | Fila | O que está segurando a fila, a revisão em andamento com etapa, tempo e "Cancelar", a fila na ordem em que vai rodar com o motivo da espera, e "Esvaziar fila" |
+| Revisão | Execuções | Todas as rodadas com estado, decisão, agente, apontamentos, início e duração; filtros, busca e menu para ver a PR, cancelar ou revisar de novo |
+| Revisão | Rodada | A situação e a próxima ação (publicar, descartar, revisar de novo ou abrir a rodada mais nova), resumo, decisão e apontamentos (editáveis se pendente), checks, etapas, tentativas dos agentes, arquivos do escopo e o texto enviado |
+| Configuração | Automação | Três abas: **Descoberta de PRs** (critérios, filtros, resumo em texto, buscas e "Testar agora"), **Regras de revisão** (publicação e decisão, análise, apontamentos e checks) e **Agenda e limites** (intervalo, limite por hora e horário) |
+| Configuração | Repositórios | Escopo, liga/desliga por repositório ou organização e regras próprias |
+| Configuração | Agentes | Tabela com a ordem, o nome, o provedor, o modelo, a situação e o liga/desliga de cada agente; **Provedores**, com o estado de cada programa nesta máquina e o que falta para usá-lo; segunda opinião |
+| Configuração | Prompts | Duas abas: Prompts (por categoria e foco, com uso e resultados) e Focos (ordem, usar na revisão, prompts ativos, apontamentos), mais "Ver prompt final" para as regras gerais ou um repositório |
+| Configuração | Prompt | Editor das diretrizes, variáveis, uso, pré-visualização, teste com agente, versões anteriores e rodadas que usaram o prompt |
+| Configuração | Conta GitHub | Conectar, desconectar do app, sair do `gh`, permissões do token e cota da API |
+| Sistema | Dados locais | Total ocupado e as partes (banco, janela e atualizações), a pasta, uma tabela com o que há no banco (quantidade, tamanho e limpeza de cada tipo) e, separado, "Apagar sem volta" |
 | Sistema | Registro de atividade | Log paginado com filtro por nível |
-| Sistema | Preferências | Tema, notificações e início com o sistema |
+| Sistema | Preferências | Tema, notificações, início com o sistema e atualizações |
 
-O estado das tabelas (página, tamanho, ordenação, busca, filtros e a aba de Pull requests) fica no hash da URL. Assim, voltar de uma PR mantém a página em que o usuário estava.
+As telas seguem padrões de ferramentas conhecidas: pausar e retomar a revisão por PR e revisão incremental (CodeRabbit e Qodo), estado da revisão por commit (Gerrit), fila com cancelar e tentar de novo (GitHub Actions e Jenkins).
 
-As telas seguem padrões de ferramentas conhecidas: abas por situação com contagem (o novo painel de pull requests do GitHub e a caixa de entrada do Graphite), pausar e retomar a revisão por PR e revisão incremental (CodeRabbit e Qodo), estado da revisão por commit (Gerrit), fila com cancelar e tentar de novo (GitHub Actions e Jenkins). Ações destrutivas pedem confirmação dizendo o que muda e o que não muda.
+## Decisões da interface
+
+**Uma situação por PR.** `pullSituations` (`types.ts`) lista as situações possíveis, e `PR_STATUS` (`store.ts`) escolhe uma, na ordem em que importam para o usuário: em revisão, fechada, ignorada, esperando checks, na fila, pendente de você e, por fim, o motivo da elegibilidade. Lista, filtros, contagens, Painel e tela da PR leem o mesmo valor, então nunca se contradizem.
+
+**Filtro no lugar das abas.** Pull requests tinha abas por situação e um filtro "Situação" para a mesma coisa, e combinar os dois podia dar uma lista vazia. Ficou o filtro, que aceita várias situações de uma vez, mostra quantas PRs há em cada uma e as agrupa por "Precisa de você", "Em andamento", "Em dia", "Sem revisão automática" e "Ocultas da lista". Sem filtro de situação, as ignoradas e as fechadas ficam de fora, e o rodapé diz quantas são, com "Mostrar". Os filtros "Última rodada" e "Decisão", que se excluíam, viraram "Resultado". `faceted` conta cada filtro com os outros aplicados, para o número ao lado da opção ser o que a lista vai mostrar.
+
+**Estado na URL.** Página, tamanho, ordenação, busca, filtros e aba ficam no hash. Voltar de uma PR mantém a lista como estava, e os números do Painel são links para a lista filtrada. Os endereços antigos `#/discovery` e `#/rules` abrem a aba certa de Automação.
+
+**Descoberta e regras na mesma página.** As duas respondem à mesma pergunta ("o que o app faz sozinho?"), são configuradas poucas vezes e se cruzavam: o intervalo da busca e o horário ficavam em Regras, embora valham também para a descoberta, e "Abertas por você", em Descoberta, muda a decisão (o app só comenta). Continuam em abas separadas porque cada uma tem a sua responsabilidade: quais PRs entram e como são revisadas. O intervalo, o horário e o limite por hora formam a terceira aba, porque valem para as duas. Há um rascunho e uma barra de salvar para a página toda, e a aba com mudança não salva fica marcada.
+
+**Escolher em vez de digitar.** Organizações, repositórios, labels, autores, checks e modelos são escolhidos de uma lista com busca. As opções que o app já viu aparecem na hora, e abrir o campo de organizações, repositórios, labels ou autores busca o resto no GitHub (`loadSuggestions`: labels e pessoas vêm dos repositórios escolhidos ou, sem escolha, dos ligados, até 12; ficam 10 minutos na janela e nada é gravado no banco). Se a busca falhar, as opções conhecidas continuam lá, com o erro e "Tentar de novo". Digitar um valor fora da lista ainda é possível onde faz sentido, com validação do formato. Texto livre ficou só para o que não tem lista possível: nomes, instruções, rodapé, prompts, curingas de arquivos, o caminho manual de um executável e o link de uma PR.
+
+**Situação e próxima ação primeiro.** PR e rodada abrem com um painel (`StatusPanel`) com a situação, o motivo e no máximo uma ação principal. A ação muda com o contexto: com o GitHub desconectado, "Revisar agora" dá lugar a "Conectar o GitHub". Uma falha da última tentativa aparece no painel mesmo quando a PR já está em outra situação, desde que seja do commit atual.
+
+**De onde vem cada informação.** Na PR, o que veio da revisão fica à esquerda, com o nome do agente; as escolhas do usuário ficam em "Neste app" e os dados da PR em "No GitHub". O texto escrito pelo agente passa por `AgentText`, que só reconhece `` `código` `` e `**negrito**` e nunca vira HTML.
+
+**Rascunhos.** Automação, prompts e rodadas guardam o que não foi salvo em `drafts.ts`, na memória da janela. Trocar de tela não perde nada; fechar o app, sim. Um rascunho guarda só os campos alterados, então uma mudança salva em outro lugar não é desfeita.
+
+**Avisos.** Uma mensagem de sucesso some depois de 6 segundos; erros ficam até a próxima ação. Se uma tela quebrar, o `PageBoundary` mostra o erro no lugar dela e volta ao normal quando o usuário troca de tela. A chave de remontagem fica na página, dentro da barreira: na barreira, ela seria descartada junto com a tela que falhou, e a janela ficava em branco quando a falha acontecia na saída da tela.
+
+**Larguras.** As telas usam consultas de contêiner, não a largura da janela, porque o menu lateral recolhe. Listas vão até 1600 px; páginas de formulário (`FORM_PAGES`) param em 72rem, para o interruptor não ficar longe do texto que o explica. A variante `short:` aperta o menu em janelas de até 640 px de altura. Cada diálogo tem uma rolagem só.
+
+**Ações destrutivas** ficam no menu ou em uma área própria, em vermelho, e pedem confirmação dizendo o que muda e o que não muda.
 
 ## Dados
 
@@ -85,11 +112,11 @@ Ficam em `~/.config/lupa-pr/lupa.db`. Na primeira abertura, se existir o banco d
 - `snapshots`: a assinatura do diff de uma PR em um commit, usada para saber se houve mudança efetiva.
 - `posted`: impressões digitais dos apontamentos já publicados por PR. Sobrevive à limpeza do histórico (a menos que o usuário peça) e impede comentários repetidos.
 - `repos`: repositórios conhecidos, com a escolha explícita (`enabled` nulo segue o escopo) e a configuração própria em JSON.
-- `agent_status`: pausa e último erro de cada agente.
+- `agent_status`: pausa e último erro. A chave é o agente, quando o problema é dele (cota, modelo), ou `provider:<id>`, quando vale para todos os agentes do provedor (login, programa ausente).
 - `focuses`: focos da revisão, com `slug` fixo, nome, descrição, ligado e posição. Os 15 originais têm `builtin = 1`.
 - `prompts`: prompts base (`review`), de foco (`focus`, com `focus_id` e `enabled`) e de segunda opinião (`confirm`). Os originais (`builtin`: `review`, `confirm` ou `focus:<slug>`) têm `body` nulo enquanto não forem editados.
 - `prompt_versions`: as 50 últimas versões de cada prompt.
-- `settings`: chave e valor. Os critérios de descoberta ficam em `discovery`; a chave antiga `triggers` é convertida na primeira leitura.
+- `settings`: chave e valor. Os critérios de descoberta ficam em `discovery`; a chave antiga `triggers` é convertida na primeira leitura. `agents` é a lista de agentes na ordem de uso e `providers`, o caminho manual de cada provedor e se ele já foi apresentado ao usuário (`seen`); um `agents` antigo, com um item fixo por provedor, é convertido na leitura.
 - `log`: as últimas 5000 entradas.
 
 As rodadas também guardam:
@@ -100,12 +127,14 @@ As rodadas também guardam:
 
 Cada apontamento guarda o `focus` que o agente indicou.
 
+A migração 6 troca, nas rodadas, o identificador do agente pelo nome dele (o nome fica gravado, para o histórico continuar legível depois de excluir ou renomear um agente) e copia a descrição de cada foco original para o prompt dele.
+
 Uma rodada que estava `running` quando o app fechou vira `cancelled` ("Interrompida ao fechar o aplicativo") na próxima abertura, e o item da fila volta a esperar. Cancelamentos não contam como falha.
 
 ## Ciclo de revisão
 
 1. A cada intervalo (ou em "Sincronizar agora"), o app confirma a conta com `gh api user`, sincroniza as PRs, reavalia a elegibilidade de todas as PRs abertas, acerta a fila e a consome. Com o GitHub desconectado no app, nada é consultado. Pausado ou fora do horário, só os pedidos manuais rodam.
-2. Sincronização: uma busca por critério ligado (ver Descoberta de PRs). Os resultados são juntados por PR, com a lista de origens. Para cada PR nova ou atualizada, o app lê os detalhes e as suas revisões na PR. Se uma busca falhar, as PRs que vinham dela mantêm a origem até a próxima sincronização, e as outras buscas seguem. PRs que não atendem mais a nenhum critério ficam sem origem, saem da fila automática e são relidas uma vez para saber se foram fechadas; histórico e preferências ficam.
+2. Sincronização: uma busca por critério ligado (ver Descoberta de PRs). Os resultados são juntados por PR, com a lista de origens. Para cada PR nova ou atualizada, o app lê os detalhes e as suas revisões na PR. Se uma busca falhar, as PRs que vinham dela mantêm a origem até a próxima sincronização, e as outras buscas seguem. PRs que não atendem mais a nenhum critério ficam sem origem, saem da fila automática e são relidas uma vez para saber se foram fechadas; histórico e preferências ficam. Enquanto continuarem abertas, elas são relidas a cada 3 horas, até 10 por ciclo (`recheckUnmatched`), para a lista não mostrar como aberta uma PR já mesclada.
 3. A elegibilidade (ver abaixo) decide quem entra na fila, e o motivo aparece nas telas.
 4. A fila é consumida na ordem descrita em Fila, uma PR por vez. Antes de começar, o app relê a PR e reavalia a elegibilidade; se ela deixou de ser elegível, o item sai da fila com o motivo.
 5. Valem as configurações efetivas: as globais combinadas com as do repositório.
@@ -137,7 +166,7 @@ Os critérios ficam em `settings.discovery` e podem ser combinados:
 | Pedido à equipe | `review-requested:@me` | Inclui suas equipes; o que também veio como pedido direto conta como direto |
 | Menção | `mentions:@me` | |
 | Atribuída a você | `assignee:@me` | |
-| Criada por você | `author:@me` | A revisão só comenta |
+| Aberta por você | `author:@me` | A revisão só comenta |
 | Participação | `reviewed-by:@me` e `commenter:@me` | |
 | Acompanhamento | nenhuma | PRs em que a última revisão concluída pediu mudanças ou comentou nos últimos 14 dias, para revisar os commits novos |
 
@@ -145,7 +174,7 @@ Todas as buscas levam `is:pr is:open archived:false` e, conforme os filtros, `dr
 
 O acompanhamento é calculado a cada sincronização a partir das rodadas do app e das revisões no GitHub, sem depender da elegibilidade guardada. Assim, a PR entra já no primeiro ciclo depois de uma revisão manual no GitHub, ou de atualizar o app, mesmo que o pedido de revisão tenha sido removido. PRs relidas porque saíram dos outros critérios também são conferidas no mesmo ciclo.
 
-Uma PR encontrada por vários critérios entra uma vez só, com todas as origens. "Testar critérios" roda as buscas com o rascunho, sem salvar, e mostra o que entraria e por quê. Mudar os critérios não apaga histórico nem preferências por PR; PRs que deixam de atender saem da fila automática.
+Uma PR encontrada por vários critérios entra uma vez só, com todas as origens. "Testar agora" roda as buscas com o rascunho, sem salvar, e mostra o que entraria, o que ficaria de fora e por quê. Se parte das buscas falhar, o resultado avisa que está incompleto; se todas falharem, mostra só o erro, em vez de "nenhuma PR". Mudar os critérios não apaga histórico nem preferências por PR; PRs que deixam de atender saem da fila automática.
 
 ## Elegibilidade
 
@@ -156,17 +185,19 @@ Uma PR encontrada por vários critérios entra uma vez só, com todas as origens
 3. pedido manual → elegível, mesmo fora dos critérios automáticos (PR ignorada, fechada ou em revisão é recusada antes, em `requestManual`);
 4. ignorada → `ignored`;
 5. revisão automática desligada → `disabled`;
-6. repositório fora do escopo → `out-of-scope`;
-7. fora dos filtros (organização ou repositório, rascunho, labels, autores) → `draft` ou `filtered`;
-8. não atende a nenhum critério → `not-matched`;
-9. PR sua com a autorrevisão desligada → `own`;
-10. execução cancelada por você neste commit → `cancelled`;
-11. o app já analisou este commit → `reviewed` (publicada) ou `analyzed` (pendente, simulada ou descartada);
-12. commit já analisado antes de limpar o histórico → `analyzed`;
-13. você já revisou este commit no GitHub → `reviewed`;
+6. o app já analisou este commit → `reviewed` (publicada) ou `analyzed` (pendente, simulada ou descartada);
+7. você já revisou este commit no GitHub → `reviewed`;
+8. repositório fora do escopo → `out-of-scope`;
+9. fora dos filtros (organização ou repositório, rascunho, labels, autores) → `draft` ou `filtered`;
+10. não atende a nenhum critério → `not-matched`;
+11. PR sua com o critério "Abertas por você" desligado → `own`;
+12. execução cancelada por você neste commit → `cancelled`;
+13. commit já analisado antes de limpar o histórico → `analyzed`;
 14. há commits novos, mas sem mudança efetiva desde a referência → `no-changes`;
 15. 3 falhas neste commit → `failed`;
 16. senão, elegível (depois de uma falha, com a espera descrita em Fila).
+
+O que já foi revisado vem antes do repositório desligado e dos filtros porque responde melhor a "por que ela não está na fila?": uma PR que você já aprovou aparece como revisada, e não como "fora dos critérios". A ordem muda só o motivo mostrado, não quem entra na fila.
 
 Revisão formal no GitHub é `APPROVED`, `CHANGES_REQUESTED` ou `COMMENTED` com texto. `DISMISSED`, `PENDING` e comentários soltos na conversa não contam.
 
@@ -191,13 +222,14 @@ As assinaturas ficam em `snapshots`. Se a comparação falhar (por exemplo, o co
 - Pedidos manuais ("Revisar agora", "Revisão completa", revisão por link) vão para a frente da fila e rodam mesmo pausado, fora do horário ou com o limite por hora atingido (mas contam para esse limite). São recusados com o GitHub desconectado no app, durante uma limpeza e se a PR estiver fechada, ignorada ou já em revisão.
 - Itens automáticos respeitam a pausa, o horário e o limite por hora (a Fila mostra até quando).
 - Depois de uma falha, a nova tentativa espera 5 min × 2^(n−1). Com 3 falhas no mesmo commit, a PR só volta com um commit novo ou um pedido manual. Se a consulta da PR falhar antes de começar, o item espera 5 minutos, inclusive quando é um pedido manual. Com o serviço pausado, o app acorda quando a espera acaba. Um novo "Revisar agora" tenta na hora.
+- Sem nenhum agente disponível, a rodada começa e falha, e conta como uma das 3 tentativas: em cerca de 15 minutos, as PRs da fila ficam em "Falhou" e não voltam sozinhas quando os agentes voltam. O Painel, a Fila e a PR avisam e sugerem pausar.
 - Cancelar: em andamento, o processo do agente é interrompido e a rodada fica `cancelled`; na fila, o item sai. Nos dois casos o commit fica em `skip_sha` e só volta com um commit novo ou "Revisar agora".
 - Mudar a prioridade reordena a fila sem interromper a revisão em andamento.
 - Ignorar uma PR em revisão interrompe a execução. Ignorar, desligar e priorizar nunca mexem no GitHub.
 
 ## Revisão incremental
 
-Com **Revisão incremental** ligada (Regras de revisão) e uma baseline em outro commit:
+Com **Revisar só o que mudou** ligado (Automação › Regras de revisão) e uma baseline em outro commit:
 
 - o diff enviado ao agente fica só com os arquivos que mudaram desde a baseline;
 - o prompt ganha as faixas de linhas que mudaram em cada arquivo e a lista dos arquivos da PR sem mudança. O agente aponta problemas nos trechos novos e no que eles quebraram; no resto do diff, só um `blocker` comprovado que ainda não foi apontado;
@@ -208,24 +240,46 @@ Sem baseline, com a comparação indisponível ou em "Revisão completa", o diff
 
 ## Agentes
 
+**Provedor** é um programa que o app sabe usar: Claude Code, Codex ou Ollama. **Agente** é uma configuração criada pelo usuário: um nome, um provedor e um modelo. Pode haver vários agentes do mesmo provedor (até 20 no total), por exemplo um modelo rápido e um mais capaz.
+
 - **Claude Code:** `claude -p --tools "" --disallowedTools mcp__* --strict-mcp-config --no-session-persistence --output-format json --json-schema <schema>`. O prompt vai pela entrada padrão.
 - **Codex:** `codex exec --ephemeral --sandbox read-only`, com `--disable` para `shell_tool`, `hooks`, `plugins`, `apps`, `browser_use`, `computer_use` e `multi_agent`, mais `--output-schema` e `-o arquivo`.
 - **Ollama:** `POST http://127.0.0.1:11434/api/generate` com `format` igual ao schema.
 
-A ordem vem do ranking da tela Agentes. Todos rodam em uma pasta temporária vazia e não recebem checkout do repositório.
+A ordem vem da tabela da tela Agentes. Todos rodam em uma pasta temporária vazia e não recebem checkout do repositório.
+
+A tela separa três coisas que antes se misturavam:
+
+- **suportado:** os três provedores aparecem sempre em Provedores, com o estado nesta máquina e o que falta para usar;
+- **disponível:** só um provedor pronto pode virar agente. Na escolha do provedor, os outros aparecem desabilitados com o motivo, e o serviço recusa a criação do mesmo jeito (`validAgent`);
+- **configurado:** a tabela tem só os agentes que existem, cada um com a sua situação.
+
+Um provedor encontrado pela primeira vez entra sozinho como agente (`reconcileAgents`), para quem instala o app não precisar configurar nada. Isso acontece uma vez por provedor: excluir o agente vale, e ele não volta. Um agente automático que o usuário nunca alterou sai da lista enquanto o programa não estiver instalado. O Ollama só entra sozinho se já tiver o modelo sugerido.
+
+### Modelos
+
+`models.ts` lista os modelos do provedor escolhido, guardados por 10 minutos:
+
+| Provedor | De onde vem a lista | Fora da lista |
+| --- | --- | --- |
+| Codex | `codex debug models`, com os modelos da conta; se falhar, `--bundled`, que traz os da versão instalada | Aceita o nome exato |
+| Claude Code | Atalhos oficiais (`opus`, `sonnet`, `haiku` etc.), porque o CLI não tem comando para listar modelos | Aceita o nome exato |
+| Ollama | `/api/tags`, com os modelos baixados; os que só geram embeddings (`/api/show`) aparecem desabilitados | Não aceita: o modelo precisa estar baixado |
+
+Sem modelo escolhido, vale o padrão do CLI. Só o Ollama exige um. "Testar" faz uma chamada real com o provedor e o modelo escolhidos, antes ou depois de salvar, e é a única confirmação de que a conta tem acesso ao modelo.
 
 ### Detecção
 
-Cada agente é verificado em paralelo e isolado dos outros: um agente travado ou com erro não atrasa nem derruba a detecção dos demais. O executável é procurado nesta ordem:
+Cada provedor é verificado em paralelo e isolado dos outros: um programa travado ou com erro não atrasa nem derruba a detecção dos demais. O executável é procurado nesta ordem:
 
 1. o caminho manual, se informado (precisa existir e ter permissão de execução);
 2. o PATH do processo;
 3. o PATH do shell de login do usuário (`$SHELL -ilc`, com limite de 10 s), porque apps abertos pelo menu não herdam o PATH do terminal; no Windows, o PATH do registro;
 4. pastas conhecidas de instalação: `~/.local/bin`, `~/.claude/local`, prefixos do npm, Volta, pnpm, Bun, Yarn, asdf, mise, fnm, nvm (versão mais nova primeiro), Cargo, Homebrew, Linuxbrew, Snap e as pastas do sistema; no Windows, `%APPDATA%\npm`, Volta, pnpm, Scoop, WinGet e nvm-windows.
 
-Depois vêm `--version` (20 s) e o login: `claude auth status` (JSON) ou `codex login status`. O Ollama é consultado em `/api/tags` e `/api/version` (3 s); instalado e parado aparece como "serviço parado", não como "não encontrado". A detecção roda em voo único (pedidos simultâneos esperam a mesma) e o resultado fica guardado até "Verificar agora", "Procurar de novo" (que também relê o PATH do shell) ou a limpeza do cache.
+Depois vêm `--version` (20 s) e o login: `claude auth status` (JSON) ou `codex login status`. O Ollama é consultado em `/api/tags` e `/api/version` (3 s); instalado e parado aparece como "serviço parado", não como "não encontrado". A detecção roda em voo único (pedidos simultâneos esperam a mesma) e o resultado fica guardado até "Verificar de novo" (que também relê o PATH do shell, a lista de modelos e tira a pausa dos provedores que voltaram) ou a limpeza do cache.
 
-As situações possíveis são: disponível, sem login, em pausa, serviço parado, não encontrado, erro e desligado. "Diagnóstico" mostra cada verificação, de onde veio o executável, o PATH do shell e quantas pastas foram pesquisadas. Erros e diagnósticos passam por `redact`, que troca por marcadores os tokens do GitHub, chaves de API (`sk-`, `sk-ant-`, AWS), tokens do Slack, cabeçalhos `Bearer`/`Basic`, pares como `token=...` e e-mails.
+As situações possíveis são: disponível, verificando, sem login, em pausa, parado, sem modelo, modelo ausente, não encontrado, com erro e desligado. Um agente em pausa por cota não pausa os outros do mesmo provedor; falta de login ou de programa vale para todos. "Diagnóstico" mostra cada verificação, de onde veio o executável, o PATH do shell e quantas pastas foram pesquisadas. Erros e diagnósticos passam por `redact`, que troca por marcadores os tokens do GitHub, chaves de API (`sk-`, `sk-ant-`, AWS), tokens do Slack, cabeçalhos `Bearer`/`Basic`, pares como `token=...` e e-mails.
 
 ## Limpeza de dados
 
@@ -242,7 +296,9 @@ As situações possíveis são: disponível, sem login, em pausa, serviço parad
 | `settings` | as configurações (e, se pedido, as por repositório) | pausa, GitHub desconectado no app e início com o sistema | Não |
 | `factory` | o banco inteiro (recriado com os prompts e focos originais), cache e armazenamento da janela e atualizações baixadas que não estejam em instalação | login do `gh` e dos agentes, agentes instalados, GitHub desconectado no app e início com o sistema | Não; o serviço fica pausado |
 
-A tela pede confirmação com as listas acima e, no reset de fábrica, a frase "apagar tudo". Depois de cada limpeza, contagens e listas são recarregadas; reiniciar o app não traz nada de volta, porque o app não guarda dados fora do banco e do perfil do Electron.
+Em Dados locais, a tabela mostra a quantidade, o tamanho e a limpeza de cada tipo de dado; histórico, configurações e o reset de fábrica ficam separados em "Apagar sem volta". `queue` é o botão "Esvaziar fila", na tela Fila. O tamanho por tipo vem da tabela virtual `dbstat` do SQLite, que conta páginas inteiras; se ela não existir, a coluna fica sem valor. O tamanho da janela desconta o banco e as atualizações, que ficam na mesma pasta.
+
+Limpar o cache não pede confirmação, porque nada se perde. As outras pedem, com as listas acima, e o reset de fábrica exige a frase "apagar tudo". A limpeza de rodadas antigas mostra antes quantas serão apagadas (`oldRounds`). Depois de cada limpeza, contagens e listas são recarregadas; reiniciar o app não traz nada de volta, porque o app não guarda dados fora do banco e do perfil do Electron.
 
 ## Bandeja e janela
 
@@ -310,7 +366,7 @@ O jeito de instalar depende de como o app foi instalado (`detectUpdateKind`):
 - **deb:** o executável está em `/usr/lib/lupa-pr/lupa-pr`. Baixa o `.deb` e, quando o usuário clica em Atualizar, roda `pkexec /usr/bin/apt-get install -y <arquivo>`. O sistema pede a senha; cancelar mantém a atualização pronta. Ao terminar, o app reinicia.
 - **mac:** o `.app` fica numa pasta gravável e fora do AppTranslocation. Baixa o `.zip` da arquitetura, extrai com `ditto` e, ao fechar o app (ou no botão, que reabre), um `sh` destacado (`MAC_SWAP_SCRIPT`) espera o processo sair e troca o pacote, voltando ao antigo se a troca falhar.
 - **squirrel:** existe `Update.exe` na pasta acima do executável. Baixa `RELEASES` e o `.nupkg` e aponta o `autoUpdater` do Electron para essa pasta local. O Squirrel instala lado a lado, e o atalho abre a versão nova na próxima vez; o botão reinicia na hora.
-- **manual:** desenvolvimento, `.zip` do Linux, app sem permissão de escrita. Só avisa e abre a página da release.
+- **manual:** desenvolvimento, `.zip` do Linux, app sem permissão de escrita. Só avisa e abre a página da release; por isso, em Preferências, a opção se chama "Avisar quando sair uma versão nova", e o topo mostra "Versão X disponível".
 
 Quando a atualização fica pronta, sai uma notificação, a bandeja ganha "Instalar a versão X" e o topo mostra **Atualizar para X**.
 

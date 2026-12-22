@@ -3,41 +3,36 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { CancelledError, checkExecutable, CommandError, isCancelled, locateExecutable, pathWith, type Located, type Runner } from './process.ts';
-import { agentIds, type AgentAttempt, type AgentId, type AgentInfo, type AgentProbe, type AgentSetting } from './types.ts';
+import { count } from './text.ts';
+import { providerIds, providerLabels, type AgentAttempt, type AgentInfo, type AgentSetting, type ProviderId, type ProviderProbe, type ProviderSetting } from './types.ts';
 
 const AGENT_TIMEOUT_MS = 15 * 60_000;
-const OLLAMA_URL = 'http://127.0.0.1:11434';
+export const OLLAMA_URL = 'http://127.0.0.1:11434';
 const DEFAULT_COOLDOWN_MS = 60 * 60_000;
 const AUTH_COOLDOWN_MS = 10 * 60_000;
 
-export const agentLabels: Record<AgentId, string> = {
-  claude: 'Claude Code',
-  codex: 'Codex',
-  ollama: 'Ollama (local)',
-};
-
-export const loginCommands: Record<AgentId, string | null> = {
+export const loginCommands: Record<ProviderId, string | null> = {
   claude: 'claude',
   codex: 'codex login',
   ollama: null,
 };
 
-export const installUrls: Record<AgentId, string> = {
+export const installUrls: Record<ProviderId, string> = {
   claude: 'https://code.claude.com/docs/en/setup',
   codex: 'https://developers.openai.com/codex/cli',
   ollama: 'https://ollama.com/download',
 };
 
-export const agentCapabilities: Record<AgentId, string[]> = {
-  claude: ['Resposta em JSON validada por schema', 'Roda sem ferramentas e sem MCP', 'Não guarda sessão', 'Modelo configurável'],
-  codex: ['Resposta em JSON validada por schema', 'Sandbox somente leitura, sem shell', 'Sem busca na web, plugins e apps', 'Modelo configurável'],
+export const providerCapabilities: Record<ProviderId, string[]> = {
+  claude: ['Resposta em JSON validada por schema', 'Roda sem ferramentas e sem MCP', 'Não guarda sessão'],
+  codex: ['Resposta em JSON validada por schema', 'Sandbox somente leitura, sem shell', 'Sem busca na web, plugins e apps'],
   ollama: ['Roda na sua máquina, sem conta', 'Resposta em JSON por schema', 'Usa os modelos já baixados'],
 };
 
 export type JsonSchema = Record<string, unknown>;
-export type AgentCall = { agent: AgentId; prompt: string; model: string; schema: JsonSchema; signal?: AbortSignal };
+export type AgentCall = { provider: ProviderId; prompt: string; model: string; schema: JsonSchema; signal?: AbortSignal };
 export type AgentExecutor = (call: AgentCall) => Promise<unknown>;
-export type CommandResolver = (agent: AgentId) => string | null;
+export type CommandResolver = (provider: ProviderId) => string | null;
 
 const SECRET_PATTERNS: [RegExp, string][] = [
   [/\b(sk|rk|pk)-[A-Za-z0-9_-]{8,}/g, '[chave oculta]'],
@@ -56,7 +51,7 @@ export function redact(text: string) {
   return result;
 }
 
-export type FailureKind = 'quota' | 'auth' | 'missing' | 'timeout' | 'invalid' | 'other';
+export type FailureKind = 'quota' | 'auth' | 'missing' | 'model' | 'timeout' | 'invalid' | 'other';
 
 export class AgentError extends Error {
   constructor(
@@ -68,7 +63,7 @@ export class AgentError extends Error {
   }
 }
 
-type Fetch = typeof fetch;
+export type Fetch = typeof fetch;
 
 export function claudeArgs(model: string, schema: JsonSchema) {
   const args = ['-p', '--tools', '', '--disallowedTools', 'mcp__*', '--strict-mcp-config', '--no-session-persistence', '--output-format', 'json', '--json-schema', JSON.stringify(schema)];
@@ -115,7 +110,15 @@ export function parseRetryAt(text: string, now = new Date()): Date | null {
   return null;
 }
 
-export function classify(label: string, detail: string, code: string, now = new Date()): AgentError {
+const MODEL_PROBLEM =
+  /issue with the selected model|\bmodel\b.{0,120}?(?:is not supported|is not available|not found|does not exist)|(?:unknown|invalid|unsupported) model|model_not_found/i;
+
+export function modelError(label: string, model: string, now = new Date()) {
+  const which = model ? `o modelo “${model}” não existe` : 'o modelo escolhido não existe';
+  return new AgentError('model', `${label}: ${which} ou não está disponível para a sua conta. Escolha outro em Agentes.`, new Date(now.getTime() + DEFAULT_COOLDOWN_MS));
+}
+
+export function classify(label: string, detail: string, code: string, now = new Date(), model = ''): AgentError {
   const line = redact(relevantLine(detail, code));
   if (code === 'MISSING_TOOL') return new AgentError('missing', `${label} não está instalado.`);
   if (code === 'NOT_EXECUTABLE') return new AgentError('missing', `${label} foi encontrado, mas o arquivo não tem permissão de execução.`);
@@ -125,47 +128,49 @@ export function classify(label: string, detail: string, code: string, now = new 
     return new AgentError('quota', `${label} sem cota: ${line}`, parseRetryAt(detail, now) ?? new Date(now.getTime() + DEFAULT_COOLDOWN_MS));
   if (/not logged|log in|login|unauthori|authenticat|credential|401/i.test(detail))
     return new AgentError('auth', `${label} não está autenticado. Faça login no terminal.`, new Date(now.getTime() + AUTH_COOLDOWN_MS));
+  if (MODEL_PROBLEM.test(detail)) return modelError(label, model, now);
   return new AgentError('other', `${label} falhou: ${line}`);
 }
 
-function commandFor(agent: AgentId, resolve: CommandResolver) {
-  const path = resolve(agent);
-  return path ? { command: path, env: pathWith(dirname(path)) } : { command: agent, env: undefined };
+export function commandFor(provider: ProviderId, resolve: CommandResolver) {
+  const path = resolve(provider);
+  return path ? { command: path, env: pathWith(dirname(path)) } : { command: provider, env: undefined };
 }
 
 export function createExecutor(run: Runner, fetchImpl: Fetch = fetch, resolve: CommandResolver = () => null): AgentExecutor {
-  return async ({ agent, prompt, model, schema, signal }) => {
-    const label = agentLabels[agent];
+  return async ({ provider, prompt, model, schema, signal }) => {
+    const label = providerLabels[provider];
     if (signal?.aborted) throw new CancelledError();
     const workdir = mkdtempSync(join(tmpdir(), 'lupa-pr-'));
     const fail = (error: unknown): never => {
       if (isCancelled(error)) throw new CancelledError();
-      if (error instanceof CommandError) throw classify(label, error.detail, error.code);
+      if (error instanceof CommandError) throw classify(label, error.detail, error.code, new Date(), model);
       throw error;
     };
     try {
-      if (agent === 'claude') {
+      if (provider === 'claude') {
         const target = commandFor('claude', resolve);
         const out = await run(target.command, claudeArgs(model, schema), { input: prompt, cwd: workdir, timeoutMs: AGENT_TIMEOUT_MS, env: target.env, signal }).catch(fail);
         const data = claudeEnvelope.parse(JSON.parse(out));
-        if (data.is_error) throw classify(label, String(data.result ?? data.subtype ?? ''), 'EXIT_1');
+        if (data.is_error) throw classify(label, String(data.result ?? data.subtype ?? ''), 'EXIT_1', new Date(), model);
         return data.structured_output ?? data.result;
       }
-      if (agent === 'codex') {
+      if (provider === 'codex') {
         const schemaFile = join(workdir, 'schema.json');
         const outputFile = join(workdir, 'output.json');
         writeFileSync(schemaFile, JSON.stringify(schema));
         const target = commandFor('codex', resolve);
         const out = await run(target.command, codexArgs(model, schemaFile, outputFile), { input: prompt, cwd: workdir, timeoutMs: AGENT_TIMEOUT_MS, env: target.env, signal }).catch(fail);
-        if (!existsSync(outputFile)) throw classify(label, out, 'NO_OUTPUT');
+        if (!existsSync(outputFile)) throw classify(label, out, 'NO_OUTPUT', new Date(), model);
         return readFileSync(outputFile, 'utf8');
       }
+      if (!model) throw new AgentError('model', 'O Ollama precisa de um modelo baixado. Escolha um em Agentes.');
       let response: Response;
       try {
         response = await fetchImpl(OLLAMA_URL + '/api/generate', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ model: model || 'qwen2.5-coder:7b', prompt, stream: false, format: schema, options: { temperature: 0, num_ctx: 32768 } }),
+          body: JSON.stringify({ model, prompt, stream: false, format: schema, options: { temperature: 0, num_ctx: 32768 } }),
           signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(AGENT_TIMEOUT_MS)]) : AbortSignal.timeout(AGENT_TIMEOUT_MS),
         });
       } catch (error) {
@@ -173,7 +178,11 @@ export function createExecutor(run: Runner, fetchImpl: Fetch = fetch, resolve: C
         if (error instanceof Error && error.name === 'TimeoutError') throw new AgentError('timeout', `${label} demorou mais de 15 minutos.`);
         throw new AgentError('missing', 'Ollama não está rodando.');
       }
-      if (!response.ok) throw new AgentError('other', `Ollama respondeu ${response.status}: ${(await response.text()).slice(0, 200)}`);
+      if (!response.ok) {
+        const detail = (await response.text()).slice(0, 200);
+        if (response.status === 404 || MODEL_PROBLEM.test(detail)) throw modelError(label, model);
+        throw new AgentError('other', `Ollama respondeu ${response.status}: ${detail}`);
+      }
       return z.object({ response: z.string() }).parse(await response.json()).response;
     } finally {
       rmSync(workdir, { recursive: true, force: true });
@@ -188,7 +197,7 @@ const OLLAMA_PROBE_MS = 3_000;
 export type DetectOptions = {
   run: Runner;
   fetchImpl?: Fetch;
-  settings?: AgentSetting[];
+  providers?: Partial<Record<ProviderId, ProviderSetting>>;
   now?: () => Date;
   locate?: (name: string) => Located | null;
   check?: (file: string) => string | null;
@@ -216,9 +225,9 @@ function versionError(label: string, error: unknown) {
   return `${label} falhou ao informar a versão: ${redact(relevantLine(error.detail, error.code))}`;
 }
 
-async function probeCli(id: 'claude' | 'codex', options: DetectOptions, setting: AgentSetting | undefined): Promise<Partial<AgentProbe>> {
-  const label = agentLabels[id];
-  const custom = setting?.path.trim() ?? '';
+async function probeCli(id: 'claude' | 'codex', options: DetectOptions): Promise<Partial<ProviderProbe>> {
+  const label = providerLabels[id];
+  const custom = options.providers?.[id]?.path.trim() ?? '';
   let located: Located | null;
   if (custom) {
     const problem = (options.check ?? checkExecutable)(custom);
@@ -275,9 +284,10 @@ async function probeCli(id: 'claude' | 'codex', options: DetectOptions, setting:
   return { installed: true, path: located.path, source: located.source, version: versionText || null, authenticated, authDetail, detail: version.slice(0, 120), error: null };
 }
 
-async function probeOllama(options: DetectOptions): Promise<Partial<AgentProbe>> {
+async function probeOllama(options: DetectOptions): Promise<Partial<ProviderProbe>> {
   const fetchImpl = options.fetchImpl ?? fetch;
-  const located = (options.locate ?? locateExecutable)('ollama');
+  const custom = options.providers?.ollama?.path.trim() ?? '';
+  const located: Located | null = custom && !(options.check ?? checkExecutable)(custom) ? { path: custom, source: 'custom' } : (options.locate ?? locateExecutable)('ollama');
   try {
     const response = await fetchImpl(OLLAMA_URL + '/api/tags', { signal: AbortSignal.timeout(OLLAMA_PROBE_MS) });
     const data = z.object({ models: z.array(z.object({ name: z.string() })) }).parse(await response.json());
@@ -297,7 +307,7 @@ async function probeOllama(options: DetectOptions): Promise<Partial<AgentProbe>>
       authenticated: true,
       authDetail: 'Não precisa de login',
       models,
-      detail: models.length ? `${models.length} modelo(s) baixado(s)` : 'Nenhum modelo baixado',
+      detail: models.length ? count(models.length, 'modelo baixado', 'modelos baixados') : 'Nenhum modelo baixado',
       error: null,
     };
   } catch {
@@ -312,76 +322,59 @@ async function probeOllama(options: DetectOptions): Promise<Partial<AgentProbe>>
   }
 }
 
-export async function detectAgents(options: DetectOptions): Promise<AgentProbe[]> {
-  const now = options.now ?? (() => new Date());
-  const probe = async (id: AgentId): Promise<AgentProbe> => {
-    const started = Date.now();
-    const base: AgentProbe = {
-      id,
-      label: agentLabels[id],
-      installed: false,
-      authenticated: null,
-      version: null,
-      path: null,
-      source: null,
-      detail: '',
-      error: null,
-      authDetail: null,
-      models: [],
-      checkedAt: null,
-      durationMs: null,
-      loginCommand: loginCommands[id],
-      installUrl: installUrls[id],
-      capabilities: agentCapabilities[id],
-    };
-    let found: Partial<AgentProbe>;
-    try {
-      found = id === 'ollama' ? await probeOllama(options) : await probeCli(id, options, options.settings?.find((s) => s.id === id));
-    } catch (error) {
-      found = { error: redact(`Falha inesperada ao verificar ${agentLabels[id]}: ${error instanceof Error ? error.message : String(error)}`) };
-    }
-    return { ...base, ...found, checkedAt: now().toISOString(), durationMs: Date.now() - started };
+export function emptyProbe(id: ProviderId): ProviderProbe {
+  return {
+    id,
+    installed: false,
+    authenticated: null,
+    version: null,
+    path: null,
+    source: null,
+    detail: '',
+    error: null,
+    authDetail: null,
+    models: [],
+    checkedAt: null,
+    durationMs: null,
   };
-  const settled = await Promise.allSettled(agentIds.map(probe));
-  return settled.map((result, i) =>
-    result.status === 'fulfilled'
-      ? result.value
-      : {
-          id: agentIds[i]!,
-          label: agentLabels[agentIds[i]!],
-          installed: false,
-          authenticated: null,
-          version: null,
-          path: null,
-          source: null,
-          detail: '',
-          error: 'Falha inesperada na verificação.',
-          authDetail: null,
-          models: [],
-          checkedAt: now().toISOString(),
-          durationMs: null,
-          loginCommand: loginCommands[agentIds[i]!],
-          installUrl: installUrls[agentIds[i]!],
-          capabilities: agentCapabilities[agentIds[i]!],
-        },
-  );
 }
 
-export type RankedResult = { value: unknown; agent: AgentId; attempts: AgentAttempt[] };
+export async function detectProviders(options: DetectOptions): Promise<ProviderProbe[]> {
+  const now = options.now ?? (() => new Date());
+  const probe = async (id: ProviderId): Promise<ProviderProbe> => {
+    const started = Date.now();
+    let found: Partial<ProviderProbe>;
+    try {
+      found = id === 'ollama' ? await probeOllama(options) : await probeCli(id, options);
+    } catch (error) {
+      found = { error: redact(`Falha inesperada ao verificar ${providerLabels[id]}: ${error instanceof Error ? error.message : String(error)}`) };
+    }
+    return { ...emptyProbe(id), ...found, checkedAt: now().toISOString(), durationMs: Date.now() - started };
+  };
+  return Promise.all(providerIds.map(probe));
+}
+
+export type RankedResult = { value: unknown; agent: AgentSetting; attempts: AgentAttempt[] };
+
+const PROVIDER_WIDE: readonly FailureKind[] = ['auth', 'missing'];
+
+export function isProviderWide(kind: FailureKind) {
+  return PROVIDER_WIDE.includes(kind);
+}
 
 export async function runRanked(input: {
   order: AgentSetting[];
   agents: AgentInfo[];
-  exclude?: AgentId[];
+  exclude?: string[];
   role: AgentAttempt['role'];
   prompt: string;
   schema: JsonSchema;
   execute: AgentExecutor;
   parse: (value: unknown) => unknown;
-  onFailure: (agent: AgentId, error: AgentError) => void;
+  onFailure: (agent: AgentSetting, error: AgentError) => void;
   now: Date;
   signal?: AbortSignal;
-  onAttempt?: (agent: AgentId) => void;
+  onAttempt?: (agent: AgentSetting) => void;
 }): Promise<RankedResult & { parsed: unknown }> {
   const attempts: AgentAttempt[] = [];
   const candidates = input.order.filter((a) => {
@@ -389,26 +382,30 @@ export async function runRanked(input: {
     const info = input.agents.find((i) => i.id === a.id);
     return !!info?.available;
   });
-  if (!candidates.length) throw new AgentError('missing', 'Nenhum agente de IA disponível. Confira a ordem e o login em Agentes.');
+  if (!candidates.length) throw new AgentError('missing', 'Nenhum agente de IA disponível. Confira a ordem e os provedores em Agentes.');
+  const blocked = new Set<ProviderId>();
   let last: Error | undefined;
   for (const candidate of candidates) {
     if (input.signal?.aborted) throw Object.assign(new CancelledError(), { attempts });
+    if (blocked.has(candidate.provider)) continue;
+    const attempt = { agent: candidate.name, model: candidate.model, role: input.role };
     try {
-      input.onAttempt?.(candidate.id);
-      const value = await input.execute({ agent: candidate.id, prompt: input.prompt, model: candidate.model, schema: input.schema, signal: input.signal });
+      input.onAttempt?.(candidate);
+      const value = await input.execute({ provider: candidate.provider, prompt: input.prompt, model: candidate.model, schema: input.schema, signal: input.signal });
       let parsed: unknown;
       try {
         parsed = input.parse(value);
       } catch {
-        throw new AgentError('invalid', `${agentLabels[candidate.id]} devolveu uma resposta fora do formato.`);
+        throw new AgentError('invalid', `${candidate.name} devolveu uma resposta fora do formato.`);
       }
-      attempts.push({ agent: candidate.id, ok: true, role: input.role });
-      return { value, parsed, agent: candidate.id, attempts };
+      attempts.push({ ...attempt, ok: true });
+      return { value, parsed, agent: candidate, attempts };
     } catch (error) {
       if (isCancelled(error) || input.signal?.aborted) throw Object.assign(new CancelledError(), { attempts });
       const agentError = error instanceof AgentError ? error : new AgentError('other', redact(error instanceof Error ? error.message : String(error)));
-      attempts.push({ agent: candidate.id, ok: false, error: agentError.message, role: input.role });
-      input.onFailure(candidate.id, agentError);
+      attempts.push({ ...attempt, ok: false, error: agentError.message });
+      if (isProviderWide(agentError.kind)) blocked.add(candidate.provider);
+      input.onFailure(candidate, agentError);
       last = agentError;
     }
   }

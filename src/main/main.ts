@@ -11,16 +11,19 @@ import { ReviewService } from '../service/service.ts';
 import { copyLegacyDatabase, Store } from '../service/store.ts';
 import { detectUpdateKind } from '../service/update.ts';
 import {
-  agentIds,
   dataScopes,
+  providerIds,
   pullActions,
-  type AgentId,
+  suggestionKinds,
+  type AgentDraft,
+  type AgentTarget,
   type ClearOptions,
   type DataScope,
   type DiscoverySettings,
   type ListName,
   type ListQuery,
   type NotificationMode,
+  type ProviderId,
   type PullAction,
   type RepoOverrides,
   type RoundDetail,
@@ -28,6 +31,7 @@ import {
   type ServiceState,
   type Settings,
   type StorageInfo,
+  type SuggestionKind,
   type UpdateStatus,
 } from '../service/types.ts';
 import { AUTOSTART_FLAG, replaceLegacyAutostart, setAutostart } from './autostart.ts';
@@ -152,13 +156,15 @@ const OPEN_URL = /^https:\/\/github\.com\/(?:login\/device|[\w.-]+\/[\w.-]+(?:\/
 const DOC_URLS = new Set(['https://code.claude.com/docs/en/setup', 'https://developers.openai.com/codex/cli', 'https://ollama.com/download', 'https://cli.github.com/']);
 const MAX_SCAN_ENTRIES = 20_000;
 
-function dirSize(dir: string) {
+function dirSize(dir: string, skip: readonly string[] = []) {
+  if (!existsSync(dir)) return 0;
   let total = 0;
   let seen = 0;
   const walk = (path: string) => {
     for (const entry of readdirSync(path, { withFileTypes: true })) {
       if (++seen > MAX_SCAN_ENTRIES) return;
       const full = join(path, entry.name);
+      if (skip.includes(full)) continue;
       if (entry.isDirectory()) walk(full);
       else if (entry.isFile()) total += statSync(full).size;
     }
@@ -181,10 +187,27 @@ const promptTarget = (v: { promptId?: unknown; focusId?: unknown } | undefined) 
 const strings = (v: unknown) => (Array.isArray(v) ? v.map(String) : []);
 const MAX_CLIPBOARD_CHARS = 100_000;
 const MAX_UI_ERROR_CHARS = 500;
-const agentId = (v: unknown): AgentId => {
-  if (!agentIds.includes(v as AgentId)) throw Error('Agente desconhecido.');
-  return v as AgentId;
+const providerId = (v: unknown): ProviderId => {
+  if (!providerIds.includes(v as ProviderId)) throw Error('Provedor desconhecido.');
+  return v as ProviderId;
 };
+const suggestionKind = (v: unknown): SuggestionKind => {
+  if (!suggestionKinds.includes(v as SuggestionKind)) throw Error('Lista desconhecida.');
+  return v as SuggestionKind;
+};
+const optionalText = (v: unknown) => (v === undefined ? undefined : text(v));
+const agentDraft = (v: Partial<AgentDraft> | undefined): AgentDraft => ({ name: text(v?.name), provider: providerId(v?.provider), model: text(v?.model) });
+const agentPatch = (v: (Partial<AgentDraft> & { enabled?: unknown }) | undefined) => ({
+  name: optionalText(v?.name),
+  provider: v?.provider === undefined ? undefined : providerId(v.provider),
+  model: optionalText(v?.model),
+  enabled: typeof v?.enabled === 'boolean' ? v.enabled : undefined,
+});
+const agentTarget = (v: AgentTarget | undefined): AgentTarget => ({
+  id: optionalText(v?.id),
+  provider: v?.provider === undefined ? undefined : providerId(v.provider),
+  model: optionalText(v?.model),
+});
 const dataScope = (v: unknown): DataScope => {
   if (!dataScopes.includes(v as DataScope)) throw Error('Escopo de limpeza desconhecido.');
   return v as DataScope;
@@ -214,7 +237,9 @@ function registerIpc(service: ReviewService, paths: Paths) {
     installUpdate: () => updater?.install(),
     list: (name: ListName, query: ListQuery) => service.list(name, query),
     options: () => service.options(),
-    pull: (key: string) => service.pull(text(key)),
+    suggestions: () => service.suggestions(),
+    loadSuggestions: (kind: string, repos?: string[]) => service.loadSuggestions(suggestionKind(kind), strings(repos)),
+    pull: (key: string) => service.pullDetail(text(key)),
     round: (id: number) => service.round(num(id)),
     repoOverrides: (name: string) => service.repoOverrides(text(name)),
     saveSettings: (patch: Partial<Settings>) => {
@@ -223,12 +248,16 @@ function registerIpc(service: ReviewService, paths: Paths) {
       if (patch.autoUpdate === true) void updater?.check();
       return settings;
     },
-    refreshAgents: () => service.refreshAgents(true),
     rediscoverAgents: () => service.rediscoverAgents(),
-    testAgent: (id: AgentId) => service.testAgent(agentId(id)),
-    setAgentPath: (id: AgentId, path: string) => service.setAgentPath(agentId(id), text(path)),
-    setDefaultAgent: (id: AgentId) => service.setDefaultAgent(agentId(id)),
-    agentDiagnostics: (id: AgentId) => service.agentDiagnostics(agentId(id)),
+    createAgent: (value: AgentDraft) => service.createAgent(agentDraft(value)),
+    updateAgent: (id: string, patch: Partial<AgentDraft> & { enabled?: boolean }) => service.updateAgent(text(id), agentPatch(patch)),
+    deleteAgent: (id: string) => service.deleteAgent(text(id)),
+    moveAgent: (id: string, delta: number) => service.moveAgent(text(id), num(delta)),
+    setDefaultAgent: (id: string) => service.setDefaultAgent(text(id)),
+    testAgent: (target: AgentTarget) => service.testAgent(agentTarget(target)),
+    setProviderPath: (id: string, path: string) => service.setProviderPath(providerId(id), text(path)),
+    providerDiagnostics: (id: string) => service.providerDiagnostics(providerId(id)),
+    providerModels: (id: string, refresh?: boolean) => service.providerModels(providerId(id), refresh === true),
     checkNow: () => service.checkNow(),
     reviewUrl: (url: string) => service.reviewUrl(text(url)),
     rerun: (repo: string, number: number, full?: boolean) => service.rerun({ repo: text(repo), number: num(number) }, full === true),
@@ -285,12 +314,12 @@ function registerIpc(service: ReviewService, paths: Paths) {
     moveFocus: (id: number, delta: number) => service.moveFocus(num(id), num(delta)),
     deleteFocus: (id: number) => service.deleteFocus(num(id)),
     stats: () => service.stats(),
+    oldRounds: (days: number) => service.oldRounds(num(days)),
     storageInfo: (): StorageInfo => ({
       dataDir: paths.dataDir,
       dbFile: paths.dbFile,
-      profileDir: app.getPath('userData'),
-      profileBytes: dirSize(app.getPath('userData')),
-      updatesDir: paths.updatesDir,
+      windowBytes: dirSize(app.getPath('userData'), [paths.dbFile, paths.dbFile + '-wal', paths.dbFile + '-shm', paths.updatesDir]),
+      updatesBytes: dirSize(paths.updatesDir),
     }),
     openDataDir: async () => {
       const error = await shell.openPath(paths.dataDir);

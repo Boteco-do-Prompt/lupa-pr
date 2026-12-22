@@ -1,28 +1,41 @@
 import type { LogRow } from '../../service/types.ts';
 import { Badge, PageHeader } from '../components.tsx';
-import { DataTable } from '../DataTable.tsx';
+import { DataTable, type Filter } from '../DataTable.tsx';
 import { time } from '../format.ts';
+
+const filters: Filter[] = [
+  {
+    key: 'level',
+    label: 'Nível',
+    options: [
+      { value: 'error', label: 'Erro' },
+      { value: 'warn', label: 'Aviso' },
+      { value: 'info', label: 'Informação' },
+    ],
+  },
+];
+
+function Level({ level }: { level: string }) {
+  if (level === 'error') return <Badge tone="bad">Erro</Badge>;
+  if (level === 'warn') return <Badge tone="warn">Aviso</Badge>;
+  return <span className="text-xs text-muted">Informação</span>;
+}
 
 export function LogsPage() {
   return (
     <>
-      <PageHeader title="Registro de atividade" description="O que o serviço fez e os erros que encontrou. Guarda as últimas 5000 entradas." />
+      <PageHeader title="Registro de atividade" description="O que o app fez e os erros que encontrou. Guarda as últimas 5 mil linhas." />
       <DataTable<LogRow>
         source="logs"
         rowKey={(r) => r.id}
         defaultPageSize={50}
         searchPlaceholder="Buscar no registro"
-        filters={[{ key: 'level', label: 'Nível', options: [{ value: 'info', label: 'Informação' }, { value: 'warn', label: 'Aviso' }, { value: 'error', label: 'Erro' }] }]}
+        filters={filters}
         empty="Nada registrado."
         columns={[
-          { key: 'at', header: 'Quando', sortable: true, className: 'whitespace-nowrap', render: (r) => time(r.at) },
-          {
-            key: 'level',
-            header: 'Nível',
-            sortable: true,
-            render: (r) => <Badge tone={r.level === 'error' ? 'bad' : r.level === 'warn' ? 'warn' : 'neutral'}>{r.level === 'error' ? 'Erro' : r.level === 'warn' ? 'Aviso' : 'Info'}</Badge>,
-          },
-          { key: 'message', header: 'Mensagem', render: (r) => <span className="break-words">{r.message}</span> },
+          { key: 'at', header: 'Quando', sortable: true, className: 'align-top! whitespace-nowrap text-muted tabular-nums', render: (r) => time(r.at) },
+          { key: 'level', header: 'Nível', sortable: true, className: 'align-top!', render: (r) => <Level level={r.level} /> },
+          { key: 'message', header: 'Mensagem', className: 'w-full', render: (r) => <span className="wrap-anywhere">{r.message}</span> },
         ]}
       />
     </>

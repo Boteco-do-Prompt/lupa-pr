@@ -1,16 +1,18 @@
 import { Ban, CheckCircle2, CircleX, ExternalLink, Pencil, RefreshCw, ScanSearch, Send, Trash2, XCircle } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { severities, type CheckBucket, type CheckRun, type Decision, type FindingRow, type RoundDetail, type Severity } from '../../service/types.ts';
 import { api } from '../api.ts';
-import { Badge, Button, Card, ConfirmDialog, Field, inputClass, Modal, Section, Select, textareaClass, useBusy } from '../components.tsx';
+import { Badge, Button, Card, ConfirmDialog, Disclosure, Facts, Field, inputClass, Loading, LoadError, Menu, Modal, Section, Select, StatusPanel, textareaClass, codeAreaClass, useBusy, useLoad, type Tone } from '../components.tsx';
 import { useAppState, useCrumbs } from '../context.ts';
 import { DataTable } from '../DataTable.tsx';
-import { checkBucketText, decisionText, duration, options, severityText, sha, time, triggerText } from '../format.ts';
-import { href } from '../router.ts';
+import { useDraft } from '../drafts.ts';
+import { AgentText, FindingBody, place } from '../Findings.tsx';
+import { checkBucketText, count, decisionText, duration, options, percent, relative, scopeText, severityText, sha, time, triggerText } from '../format.ts';
+import { go, href } from '../router.ts';
 import { DecisionBadge, RoundStatusBadge, SeverityBadge } from '../Status.tsx';
 
 const checkOrder: Record<CheckBucket, number> = { fail: 0, cancel: 1, pending: 2, pass: 3, skip: 4 };
-const checkTone: Record<CheckBucket, 'bad' | 'warn' | 'ok' | 'neutral'> = { fail: 'bad', cancel: 'warn', pending: 'warn', pass: 'ok', skip: 'neutral' };
+const checkTone: Record<CheckBucket, Tone> = { fail: 'bad', cancel: 'warn', pending: 'warn', pass: 'ok', skip: 'neutral' };
 
 function FindingEditor({ finding, onClose, onSave }: { finding: FindingRow | null; onClose: () => void; onSave: (f: FindingRow) => void }) {
   const [draft, setDraft] = useState<FindingRow | null>(finding);
@@ -24,7 +26,7 @@ function FindingEditor({ finding, onClose, onSave }: { finding: FindingRow | nul
       footer={
         <>
           <Button onClick={onClose}>Cancelar</Button>
-          <Button variant="primary" onClick={() => draft && onSave(draft)}>
+          <Button variant="primary" disabled={!draft?.title.trim()} onClick={() => draft && onSave(draft)}>
             Salvar
           </Button>
         </>
@@ -32,11 +34,8 @@ function FindingEditor({ finding, onClose, onSave }: { finding: FindingRow | nul
     >
       {draft && (
         <div className="flex flex-col gap-4">
-          <p className="font-mono text-xs text-muted">
-            {draft.path}
-            {draft.line ? ':' + draft.line : ''}
-          </p>
-          <div className="grid grid-cols-[180px_1fr] gap-4">
+          <code className="text-xs text-muted">{place(draft)}</code>
+          <div className="grid gap-4 sm:grid-cols-[180px_1fr]">
             <Field label="Severidade" htmlFor="sev">
               <Select<Severity> id="sev" value={draft.severity} onChange={(severity) => setDraft({ ...draft, severity })} options={severities.map((s) => ({ value: s, label: severityText[s] }))} />
             </Field>
@@ -48,7 +47,7 @@ function FindingEditor({ finding, onClose, onSave }: { finding: FindingRow | nul
             <textarea id="body" className={textareaClass} rows={5} value={draft.body} onChange={(e) => setDraft({ ...draft, body: e.target.value })} />
           </Field>
           <Field label="Sugestão de código" htmlFor="suggestion" hint="Substitui a linha comentada. Deixe vazio para não sugerir.">
-            <textarea id="suggestion" className={textareaClass} rows={3} value={draft.suggestion ?? ''} onChange={(e) => setDraft({ ...draft, suggestion: e.target.value || null })} />
+            <textarea id="suggestion" className={codeAreaClass} rows={3} value={draft.suggestion ?? ''} onChange={(e) => setDraft({ ...draft, suggestion: e.target.value || null })} />
           </Field>
         </div>
       )}
@@ -56,189 +55,395 @@ function FindingEditor({ finding, onClose, onSave }: { finding: FindingRow | nul
   );
 }
 
+type Confirmation = 'publish' | 'discard' | 'cancel';
+
+function Situation({ round, busy, note, dirty, ask, rerun }: { round: RoundDetail; busy: boolean; note: ReactNode; dirty: boolean; ask: (c: Confirmation) => void; rerun: (full?: boolean) => void }) {
+  const publish = (variant: 'primary' | 'secondary') => (
+    <Button key="publish" variant={variant} disabled={busy} onClick={() => ask('publish')}>
+      <Send className="size-4" />
+      {dirty ? 'Salvar e publicar' : 'Publicar'}
+    </Button>
+  );
+  const discard = (
+    <Button key="discard" disabled={busy} onClick={() => ask('discard')}>
+      <XCircle className="size-4" />
+      Descartar
+    </Button>
+  );
+  const again = (label: string, variant: 'primary' | 'secondary') => (
+    <Button key="again" variant={variant} disabled={busy || round.closed} title={round.closed ? 'A PR está encerrada.' : 'Entra na fila como pedido manual.'} onClick={() => rerun()}>
+      <RefreshCw className="size-4" />
+      {label}
+    </Button>
+  );
+  const full = !round.closed && round.status !== 'running' && (
+    <Menu key="more" label="Mais ações" className="border border-line bg-card" items={[{ label: 'Revisão completa', icon: ScanSearch, hint: 'Analisa o diff inteiro, sem limitar ao que mudou desde a última revisão.', onSelect: () => rerun(true) }]} />
+  );
+  const editable = round.status === 'pending' || round.status === 'simulated';
+  const view = (): { tone: Tone; title: string; text: ReactNode; actions: ReactNode } => {
+    if (editable && round.outdated)
+      return {
+        tone: 'warn',
+        title: 'A PR mudou depois desta rodada',
+        text: 'Chegaram commits novos, então ela não pode mais ser publicada. Revise de novo para analisar o código atual.',
+        actions: [again('Revisar de novo', 'primary'), discard, full],
+      };
+    if (editable && round.closed)
+      return { tone: 'neutral', title: 'A PR foi encerrada', text: 'Ela foi mesclada ou fechada no GitHub depois desta revisão. Normalmente basta descartar.', actions: [discard, publish('secondary')] };
+    switch (round.status) {
+      case 'pending':
+        return { tone: 'brand', title: 'Pronta para publicar', text: 'Confira a decisão, o resumo e os apontamentos. Ao publicar, a revisão vai para o GitHub em seu nome.', actions: [publish('primary'), discard, full] };
+      case 'simulated':
+        return { tone: 'neutral', title: 'Simulação: nada foi publicado', text: 'Se o resultado estiver bom, você ainda pode publicar esta rodada.', actions: [publish('secondary'), discard, full] };
+      case 'published':
+        return {
+          tone: 'ok',
+          title: `Publicada no GitHub ${relative(round.publishedAt)}`,
+          text: null,
+          actions: [
+            round.githubUrl && (
+              <Button key="github" onClick={() => api.openUrl(round.githubUrl!)}>
+                <ExternalLink className="size-4" />
+                Ver no GitHub
+              </Button>
+            ),
+            again('Revisar de novo', 'secondary'),
+            full,
+          ],
+        };
+      case 'failed':
+        return {
+          tone: 'bad',
+          title: 'A rodada falhou',
+          text: (
+            <>
+              {round.error}
+              {!round.newer && round.pullReason && <span className="block">{round.pullReason}</span>}
+            </>
+          ),
+          actions: [
+            again('Tentar de novo', round.newer ? 'secondary' : 'primary'),
+            <Button key="agents" onClick={() => go(['agents'])}>
+              Ver agentes
+            </Button>,
+          ],
+        };
+      case 'cancelled':
+        return { tone: 'neutral', title: 'A rodada foi cancelada', text: `${round.error ?? 'Interrompida antes de terminar.'} Nada foi publicado.`, actions: [again('Revisar de novo', 'primary'), full] };
+      case 'discarded':
+        return { tone: 'neutral', title: 'Descartada por você', text: 'Nada foi publicado. A PR volta à fila sozinha quando o código mudar.', actions: [again('Revisar de novo', 'secondary'), full] };
+      default:
+        return {
+          tone: 'brand',
+          title: 'Revisando agora',
+          text: `${round.steps.at(-1)?.label ?? 'Preparando'} · começou ${relative(round.startedAt)}`,
+          actions: (
+            <Button disabled={busy} onClick={() => ask('cancel')}>
+              <Ban className="size-4" />
+              Cancelar
+            </Button>
+          ),
+        };
+    }
+  };
+  const { tone, title, text, actions } = view();
+  return (
+    <StatusPanel tone={tone} title={title} badge={<RoundStatusBadge status={round.status} />} note={note} actions={actions}>
+      {text}
+    </StatusPanel>
+  );
+}
+
+function Checks({ checks }: { checks: CheckRun[] }) {
+  const counted = checks.filter((c) => !c.ignored);
+  const passing = counted.filter((c) => c.bucket === 'pass' || c.bucket === 'skip').length;
+  const sorted = [...checks].sort((a, b) => Number(a.ignored) - Number(b.ignored) || checkOrder[a.bucket] - checkOrder[b.bucket] || a.name.localeCompare(b.name));
+  return (
+    <Disclosure title="Checks do commit" summary={counted.length ? `${passing} de ${counted.length} passando` : 'todos ignorados pela configuração'} open={passing < counted.length}>
+      <ul className="max-h-96 overflow-y-auto text-sm">
+        {sorted.map((c) => (
+          <li key={c.name} className="flex items-center gap-3 border-t border-line py-1.5 first:border-0">
+            <span className="w-28 shrink-0">
+              <Badge tone={c.ignored ? 'neutral' : checkTone[c.bucket]}>{checkBucketText[c.bucket]}</Badge>
+            </span>
+            <span className={`min-w-0 flex-1 truncate ${c.ignored ? 'text-muted' : ''}`} title={c.name}>
+              {c.name}
+              {c.ignored && ' · ignorado pela configuração'}
+            </span>
+            {c.url?.startsWith('https://github.com/') && (
+              <Button size="sm" variant="ghost" onClick={() => api.openUrl(c.url!)}>
+                <ExternalLink className="size-4" />
+                Detalhes
+              </Button>
+            )}
+          </li>
+        ))}
+      </ul>
+    </Disclosure>
+  );
+}
+
+function Steps({ round }: { round: RoundDetail }) {
+  return (
+    <ol className="relative flex flex-col gap-2 border-l border-line pl-4 text-sm">
+      {round.steps.map((step, i) => {
+        const next = round.steps[i + 1];
+        return (
+          <li key={i}>
+            <span className="absolute -left-1.5 mt-1.5 size-3 rounded-full border-2 border-card bg-brand" aria-hidden />
+            <span className="font-medium">{step.label}</span>
+            <span className="text-xs text-muted">
+              {' '}
+              · {time(step.at)}
+              {next && ` · ${duration(Math.max(0, Date.parse(next.at) - Date.parse(step.at)))}`}
+            </span>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+function Execution({ round }: { round: RoundDetail }) {
+  const summary = [round.agent, duration(round.durationMs), scopeText[round.scope].toLowerCase()].filter((v) => v && v !== '—').join(' · ');
+  return (
+    <Disclosure title="Execução" summary={summary} open={round.status === 'running'}>
+      <div className="flex flex-col gap-4">
+        <Facts
+          items={[
+            { label: 'Pedido', value: triggerText[round.trigger] },
+            { label: 'Commit', value: <code className="text-xs">{sha(round.headSha)}</code> },
+            {
+              label: 'Escopo',
+              value: round.scope === 'incremental' ? `Incremental: ${count(round.scopeFiles.length, 'arquivo mudou', 'arquivos mudaram')} desde ${sha(round.baseSha)}` : 'Completa: o diff inteiro da PR',
+            },
+            !!round.promptName && {
+              label: 'Prompt',
+              value: round.promptId ? (
+                <a className="text-brand hover:underline" href={href(['prompt', round.promptId])}>
+                  {round.promptName}
+                </a>
+              ) : (
+                round.promptName
+              ),
+            },
+            round.focuses.length > 0 && { label: 'Focos', value: round.focuses.map((f) => f.name).join(', ') },
+            { label: 'Início', value: time(round.startedAt) },
+            round.durationMs !== null && { label: 'Duração', value: duration(round.durationMs) },
+          ]}
+        />
+        {round.attempts.length > 0 && (
+          <div>
+            <h3 className="mb-1 text-sm font-medium">Agentes usados</h3>
+            <ul className="flex flex-col gap-1 text-sm">
+              {round.attempts.map((a, i) => (
+                <li key={i} className="flex items-start gap-2">
+                  {a.ok ? <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-ok" /> : <CircleX className="mt-0.5 size-4 shrink-0 text-bad" />}
+                  <span className="min-w-0">
+                    {a.agent}
+                    <span className="text-muted">
+                      {a.model && ` (${a.model})`} · {a.role === 'review' ? 'revisão' : 'segunda opinião'}
+                      {a.error && ` · ${a.error}`}
+                    </span>
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {round.steps.length > 0 && (
+          <div>
+            <h3 className="mb-2 text-sm font-medium">Etapas</h3>
+            <Steps round={round} />
+          </div>
+        )}
+        {round.scopeFiles.length > 0 && (
+          <div>
+            <h3 className="mb-1 text-sm font-medium">Arquivos analisados</h3>
+            <ul className="max-h-48 overflow-y-auto font-mono text-xs text-muted">
+              {round.scopeFiles.map((f) => (
+                <li key={f} className="truncate" title={f}>
+                  {f}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+    </Disclosure>
+  );
+}
+
+function Findings({ round, editable, onEdit, onRemove }: { round: RoundDetail; editable: boolean; onEdit: (f: FindingRow) => void; onRemove: (f: FindingRow) => void }) {
+  const focusNames = Object.fromEntries(round.focuses.map((f) => [f.slug, f.name])) as Record<string, string>;
+  return (
+    <DataTable<FindingRow>
+      title="Apontamentos"
+      source="findings"
+      prefix="f_"
+      fixedFilters={{ round: String(round.id) }}
+      defaultPageSize={25}
+      rowKey={(f) => f.id}
+      searchPlaceholder={round.findings > 10 ? 'Buscar no texto ou no arquivo' : undefined}
+      filters={
+        round.findings > 1
+          ? [
+              { key: 'severity', label: 'Severidade', options: severities.map((s) => ({ value: s, label: severityText[s] })) },
+              ...(round.focuses.length ? [{ key: 'focus', label: 'Foco', text: (v: string) => focusNames[v] ?? v }] : []),
+            ]
+          : []
+      }
+      empty="O agente não encontrou problemas."
+      columns={[
+        { key: 'severity', header: 'Severidade', sortable: true, className: 'align-top!', render: (f) => <SeverityBadge severity={f.severity} /> },
+        {
+          key: 'title',
+          header: 'Apontamento',
+          sortable: true,
+          sortFirst: 'asc',
+          className: 'w-full max-w-0 min-w-64',
+          render: (f) => (
+            <div className="max-w-[90ch]">
+              <p className="font-medium">
+                <AgentText text={f.title} />
+              </p>
+              <p className="mb-1 text-xs text-muted">
+                <code className="break-all">{place(f)}</code>
+                {f.focus && ` · ${focusNames[f.focus] ?? f.focus}`} · {f.repeated ? 'já apontado antes, não repete o comentário' : f.inline ? 'comentário na linha' : 'no corpo da revisão'}
+              </p>
+              <FindingBody finding={f} />
+            </div>
+          ),
+        },
+        { key: 'confidence', header: 'Confiança', sortable: true, className: 'hidden text-right align-top! tabular-nums @2xl:table-cell', render: (f) => percent(f.confidence, 1) },
+        ...(editable
+          ? [
+              {
+                key: 'actions',
+                header: '',
+                className: 'w-10 align-top!',
+                render: (f: FindingRow) => (
+                  <Menu
+                    label={`Ações do apontamento ${f.title}`}
+                    items={[
+                      { label: 'Editar', icon: Pencil, onSelect: () => onEdit(f) },
+                      { label: 'Remover', icon: Trash2, danger: true, onSelect: () => onRemove(f) },
+                    ]}
+                  />
+                ),
+              },
+            ]
+          : []),
+      ]}
+    />
+  );
+}
+
 export function RoundPage({ id }: { id: number }) {
   const { version } = useAppState();
-  const [round, setRound] = useState<RoundDetail | null | undefined>(undefined);
-  const [summary, setSummary] = useState('');
-  const [decision, setDecision] = useState<Decision>('COMMENT');
+  const { data: round, error, loading, reload } = useLoad(() => api.round(id), [id, version]);
+  useCrumbs(round ? [{ label: 'Pull requests', href: href(['pulls']) }, { label: round.prKey, href: href(['pull', round.prKey]) }, { label: `Rodada #${round.seq}` }] : [{ label: 'Rodada' }]);
+  if (error && !round)
+    return (
+      <Card>
+        <LoadError message={error} onRetry={reload} />
+      </Card>
+    );
+  if (!round) {
+    if (loading) return <Loading label="Carregando a rodada…" />;
+    return (
+      <Card className="flex flex-col items-start gap-3 p-5">
+        <div>
+          <p className="font-medium">Rodada não encontrada</p>
+          <p className="text-sm text-muted">Ela pode ter saído numa limpeza do histórico.</p>
+        </div>
+        <Button onClick={() => go(['runs'])}>Ver execuções</Button>
+      </Card>
+    );
+  }
+  return <RoundView round={round} />;
+}
+
+function RoundView({ round }: { round: RoundDetail }) {
+  const draft = useDraft('round-' + round.id, { summary: round.summary, decision: round.decision ?? ('COMMENT' as Decision) });
   const [editing, setEditing] = useState<FindingRow | null>(null);
   const [removing, setRemoving] = useState<FindingRow | null>(null);
-  const [confirm, setConfirm] = useState<'publish' | 'discard' | 'cancel' | null>(null);
+  const [confirm, setConfirm] = useState<Confirmation | null>(null);
   const { busy, run, note } = useBusy();
-
-  useCrumbs(round ? [{ label: 'Revisão' }, { label: 'Pull requests', href: href(['pulls']) }, { label: round.prKey, href: href(['pull', round.prKey]) }, { label: `Rodada #${round.seq}` }] : [{ label: 'Rodada' }]);
-
-  useEffect(() => {
-    api.round(id).then((r) => {
-      setRound(r);
-      if (r) {
-        setSummary(r.summary);
-        setDecision(r.decision ?? 'COMMENT');
-      }
-    });
-  }, [id, version]);
-
-  if (round === undefined) return <p className="text-muted">Carregando…</p>;
-  if (round === null) return <p>Rodada não encontrada.</p>;
-
   const editable = round.status === 'pending' || round.status === 'simulated';
-  const focusNames = Object.fromEntries(round.focuses.map((f) => [f.slug, f.name])) as Record<string, string>;
-  const dirty = editable && (summary !== round.summary || decision !== (round.decision ?? 'COMMENT'));
+  const finished = editable || round.status === 'published' || round.status === 'discarded';
+  const dirty = editable && draft.dirty;
+  const save = () => api.editRound(round.id, draft.patch).then(draft.settle);
+  const act = (action: () => Promise<unknown>, success: string) => {
+    setConfirm(null);
+    void run(action, success);
+  };
 
   return (
     <>
-      <Card className="p-5">
-        <div className="flex flex-wrap items-start gap-4">
-          <div className="min-w-0 flex-1">
-            <p className="text-xs text-muted">
-              <a className="hover:underline" href={href(['pull', round.prKey])}>
-                {round.repo}#{round.number}
-              </a>{' '}
-              · rodada #{round.seq} · commit <code>{sha(round.headSha)}</code> · {time(round.startedAt)} · {duration(round.durationMs)}
-            </p>
-            <h1 className="mt-1 text-xl font-semibold">{round.title}</h1>
-            <div className="mt-2 flex flex-wrap items-center gap-2">
-              <RoundStatusBadge status={round.status} />
-              <DecisionBadge decision={round.decision} />
-              <Badge tone={round.scope === 'incremental' ? 'brand' : 'neutral'}>
-                {round.scope === 'incremental' ? `Incremental desde ${sha(round.baseSha)}` : 'Revisão completa'}
-              </Badge>
-              <Badge>{triggerText[round.trigger]}</Badge>
-              {round.outdated && <Badge tone="warn">A PR já tem commits mais novos</Badge>}
-              {round.edited && <Badge>Editada</Badge>}
-              {round.agent && <span className="text-xs text-muted">por {round.agent}</span>}
-              {round.promptName && (
-                <span className="text-xs text-muted">
-                  · prompt{' '}
-                  {round.promptId ? (
-                    <a className="text-brand hover:underline" href={href(['prompt', round.promptId])}>
-                      {round.promptName}
-                    </a>
-                  ) : (
-                    round.promptName
-                  )}
-                </span>
-              )}
-            </div>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Button onClick={() => api.openUrl(round.githubUrl ?? round.url)}>
-              <ExternalLink className="size-4" />
-              {round.githubUrl ? 'Ver no GitHub' : 'Abrir PR'}
-            </Button>
-            {editable && (
-              <Button variant="primary" disabled={busy || dirty} onClick={() => setConfirm('publish')} title={dirty ? 'Salve as alterações antes' : undefined}>
-                <Send className="size-4" />
-                Publicar
-              </Button>
-            )}
-            {editable && (
-              <Button variant="danger" disabled={busy} onClick={() => setConfirm('discard')}>
-                <XCircle className="size-4" />
-                Descartar
-              </Button>
-            )}
-            {round.status === 'running' && (
-              <Button variant="danger" disabled={busy} onClick={() => setConfirm('cancel')}>
-                <Ban className="size-4" />
-                Cancelar
-              </Button>
-            )}
-            {round.status !== 'running' && round.status !== 'pending' && (
+      <header className="flex flex-wrap items-start gap-x-4 gap-y-3">
+        <div className="min-w-64 flex-1">
+          <p className="text-sm text-muted">
+            {round.repo}#{round.number} · rodada #{round.seq}
+            {round.agent && ` · ${round.agent}`} · <span title={time(round.startedAt)}>{relative(round.startedAt)}</span>
+            {round.edited && ' · editada por você'}
+            {round.newer && (
               <>
-                <Button disabled={busy} onClick={() => run(() => api.rerun(round.repo, round.number), 'Nova rodada adicionada à fila.')} title="Incremental quando houver uma revisão anterior.">
-                  <RefreshCw className="size-4" />
-                  Revisar de novo
-                </Button>
-                <Button variant="ghost" disabled={busy} onClick={() => run(() => api.rerun(round.repo, round.number, true), 'Revisão completa adicionada à fila.')} title="Analisa o diff inteiro.">
-                  <ScanSearch className="size-4" />
-                  Completa
-                </Button>
+                {' · '}
+                <a className="rounded text-brand hover:underline" href={href(['round', round.newer.id])}>
+                  ver a mais recente, #{round.newer.seq}
+                </a>
               </>
             )}
-          </div>
+          </p>
+          <h1 className="mt-0.5 text-xl font-semibold wrap-break-word">{round.title}</h1>
         </div>
-        {note && <div className="mt-3">{note}</div>}
-      </Card>
+        <Button onClick={() => go(['pull', round.prKey])}>Ver a PR</Button>
+      </header>
 
-      {round.status === 'failed' && (
-        <Card className="border-bad/40 p-5">
-          <p className="text-sm font-medium text-bad">A rodada falhou</p>
-          <p className="mt-1 text-sm">{round.error}</p>
-          <p className="mt-1 text-xs text-muted">O app tenta de novo sozinho com espera crescente (até 3 vezes por commit). “Revisar de novo” tenta agora.</p>
-        </Card>
-      )}
+      <Situation
+        round={round}
+        busy={busy}
+        note={note}
+        dirty={dirty}
+        ask={setConfirm}
+        rerun={(full) => void run(() => api.rerun(round.repo, round.number, full), full ? 'Revisão completa adicionada à fila.' : 'Nova rodada adicionada à fila.')}
+      />
 
-      {round.status === 'cancelled' && (
-        <Card className="p-5">
-          <p className="text-sm font-medium">A rodada foi cancelada</p>
-          <p className="mt-1 text-sm">{round.error ?? 'Interrompida antes de terminar.'}</p>
-          <p className="mt-1 text-xs text-muted">Nada foi publicado. Cancelamentos não contam como falha.</p>
-        </Card>
-      )}
-
-      {(round.scope === 'incremental' || round.steps.length > 0) && (
-        <Section title="Execução" description={round.scope === 'incremental' ? `Só o que mudou desde ${sha(round.baseSha)}: ${round.scopeFiles.length} arquivo(s).` : undefined}>
-          {round.scope === 'incremental' && round.scopeFiles.length > 0 && (
-            <p className="flex flex-wrap gap-1">
-              {round.scopeFiles.slice(0, 30).map((f) => (
-                <code key={f} className="rounded bg-soft px-1.5 py-0.5 text-xs">
-                  {f}
-                </code>
-              ))}
-              {round.scopeFiles.length > 30 && <span className="text-xs text-muted">+{round.scopeFiles.length - 30}</span>}
-            </p>
-          )}
-          {round.steps.length > 0 && (
-            <ol className="relative flex flex-col gap-2 border-l border-line pl-4">
-              {round.steps.map((step, i) => {
-                const next = round.steps[i + 1];
-                const spent = next ? Date.parse(next.at) - Date.parse(step.at) : round.status === 'running' ? null : round.finishedAt ? Date.parse(round.finishedAt) - Date.parse(step.at) : null;
-                return (
-                  <li key={i} className="text-sm">
-                    <span className="absolute -left-1.5 mt-1.5 size-3 rounded-full border-2 border-card bg-brand" aria-hidden />
-                    <span className="font-medium">{step.label}</span>
-                    <span className="text-xs text-muted">
-                      {' '}
-                      · {time(step.at)}
-                      {spent !== null && spent >= 0 && i < round.steps.length - 1 && ` · ${duration(spent)}`}
-                    </span>
-                  </li>
-                );
-              })}
-            </ol>
-          )}
-        </Section>
-      )}
-
-      {round.status !== 'failed' && round.status !== 'running' && round.status !== 'cancelled' && (
+      {finished && (
         <Section
-          title="Resumo e decisão"
-          description={editable ? 'Você pode ajustar o texto e a decisão antes de publicar.' : undefined}
+          title={editable ? 'Decisão e resumo' : 'Resumo'}
+          description={editable ? 'Você pode ajustar os dois antes de publicar.' : undefined}
           actions={
             dirty ? (
               <div className="flex gap-2">
-                <Button size="sm" onClick={() => (setSummary(round.summary), setDecision(round.decision ?? 'COMMENT'))}>
+                <Button size="sm" onClick={draft.reset}>
                   Descartar alterações
                 </Button>
-                <Button size="sm" variant="primary" disabled={busy} onClick={() => run(() => api.editRound(round.id, { summary, decision }), 'Alterações salvas.')}>
+                <Button size="sm" disabled={busy} onClick={() => run(save, 'Alterações salvas.')}>
                   Salvar
                 </Button>
               </div>
-            ) : undefined
+            ) : (
+              !editable && <DecisionBadge decision={round.decision} />
+            )
           }
         >
           {editable ? (
             <>
-              <Field label="Decisão" htmlFor="decision">
-                <Select<Decision> id="decision" value={decision} onChange={setDecision} options={options(decisionText)} />
-              </Field>
+              <div className="max-w-60">
+                <Field label="Decisão" htmlFor="decision">
+                  <Select<Decision> id="decision" value={draft.value.decision} onChange={(decision) => draft.update({ decision })} options={options(decisionText)} />
+                </Field>
+              </div>
               <Field label="Resumo" htmlFor="summary">
-                <textarea id="summary" className={textareaClass + ' font-sans text-sm'} rows={4} value={summary} onChange={(e) => setSummary(e.target.value)} />
+                <textarea id="summary" className={textareaClass} rows={4} value={draft.value.summary} onChange={(e) => draft.update({ summary: e.target.value })} />
               </Field>
             </>
           ) : (
-            <p className="text-sm whitespace-pre-wrap">{round.summary || '—'}</p>
+            <p className="max-w-[90ch] text-sm whitespace-pre-wrap">
+              {round.summary ? <AgentText text={round.summary} /> : 'O agente não escreveu resumo.'}
+            </p>
           )}
           {round.notes.length > 0 && (
             <ul className="list-disc pl-5 text-xs text-muted">
@@ -250,123 +455,17 @@ export function RoundPage({ id }: { id: number }) {
         </Section>
       )}
 
-      {round.status !== 'running' && round.status !== 'failed' && round.status !== 'cancelled' && (
-        <DataTable<FindingRow>
-          title="Apontamentos"
-          source="findings"
-          prefix="f_"
-          fixedFilters={{ round: String(round.id) }}
-          defaultPageSize={10}
-          rowKey={(f) => f.id}
-          filters={[
-            { key: 'severity', label: 'Severidade', options: severities.map((s) => ({ value: s, label: severityText[s] })) },
-            ...(round.focuses.length ? [{ key: 'focus', label: 'Foco', options: round.focuses.map((f) => ({ value: f.slug, label: f.name })) }] : []),
-          ]}
-          empty="Nenhum problema encontrado."
-          columns={[
-            { key: 'severity', header: 'Severidade', sortable: true, render: (f) => <SeverityBadge severity={f.severity} /> },
-            {
-              key: 'focus',
-              header: 'Foco',
-              sortable: true,
-              className: 'whitespace-nowrap',
-              render: (f) => (f.focus ? <Badge>{focusNames[f.focus] ?? f.focus}</Badge> : <span className="text-xs text-muted">—</span>),
-            },
-            {
-              key: 'title',
-              header: 'Apontamento',
-              sortable: true,
-              render: (f) => (
-                <div className="max-w-[70ch]">
-                  <p className="font-medium">{f.title}</p>
-                  {f.body && <p className="mt-0.5 text-xs whitespace-pre-wrap text-muted">{f.body}</p>}
-                  {f.suggestion && <pre className="mt-1 overflow-x-auto rounded bg-soft p-2 font-mono text-xs">{f.suggestion}</pre>}
-                </div>
-              ),
-            },
-            {
-              key: 'path',
-              header: 'Local',
-              sortable: true,
-              render: (f) => (
-                <div className="text-xs">
-                  <code>
-                    {f.path}
-                    {f.line ? ':' + f.line : ''}
-                  </code>
-                  <p className="text-muted">{f.repeated ? 'já apontado antes' : f.inline ? 'na linha' : 'no corpo'}</p>
-                </div>
-              ),
-            },
-            { key: 'confidence', header: 'Confiança', sortable: true, className: 'text-right', render: (f) => Math.round(f.confidence * 100) + '%' },
-            {
-              key: 'actions',
-              header: '',
-              render: (f) =>
-                editable ? (
-                  <div className="flex justify-end gap-1" onClick={(e) => e.stopPropagation()}>
-                    <Button size="sm" variant="ghost" aria-label="Editar apontamento" onClick={() => setEditing(f)}>
-                      <Pencil className="size-4" />
-                    </Button>
-                    <Button size="sm" variant="ghost" aria-label="Remover apontamento" onClick={() => setRemoving(f)}>
-                      <Trash2 className="size-4" />
-                    </Button>
-                  </div>
-                ) : null,
-            },
-          ]}
-        />
-      )}
+      {finished && <Findings round={round} editable={editable} onEdit={setEditing} onRemove={setRemoving} />}
 
-      {round.checks.length > 0 && (
-        <DataTable<CheckRun>
-          title={`Checks do commit (${round.checks.filter((c) => !c.ignored && (c.bucket === 'pass' || c.bucket === 'skip')).length} de ${round.checks.filter((c) => !c.ignored).length} passando)`}
-          source={{ rows: [...round.checks].sort((a, b) => checkOrder[a.bucket] - checkOrder[b.bucket] || a.name.localeCompare(b.name)) }}
-          prefix="c_"
-          defaultPageSize={10}
-          rowKey={(c) => c.name}
-          columns={[
-            { key: 'bucket', header: 'Resultado', render: (c) => <Badge tone={checkTone[c.bucket]}>{checkBucketText[c.bucket]}</Badge> },
-            { key: 'name', header: 'Check', render: (c) => <span className={c.ignored ? 'text-muted line-through' : ''}>{c.name}</span> },
-            { key: 'ignored', header: '', render: (c) => (c.ignored ? <span className="text-xs text-muted">ignorado pela configuração</span> : null) },
-            {
-              key: 'url',
-              header: '',
-              render: (c) =>
-                c.url && c.url.startsWith('https://github.com/') ? (
-                  <Button size="sm" variant="ghost" onClick={() => api.openUrl(c.url!)}>
-                    <ExternalLink className="size-4" />
-                    Detalhes
-                  </Button>
-                ) : null,
-            },
-          ]}
-        />
-      )}
-
-      {round.attempts.length > 0 && (
-        <Section title="Tentativas dos agentes">
-          <ul className="flex flex-col gap-1 text-sm">
-            {round.attempts.map((a, i) => (
-              <li key={i} className="flex items-start gap-2">
-                {a.ok ? <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-ok" /> : <CircleX className="mt-0.5 size-4 shrink-0 text-bad" />}
-                <span>
-                  <span className="font-medium">{a.agent}</span>
-                  <span className="text-muted"> · {a.role === 'review' ? 'revisão' : 'segunda opinião'}</span>
-                  {a.error && <span className="text-muted"> · {a.error}</span>}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </Section>
-      )}
-
-      {round.body && (
-        <details className="rounded-xl border border-line bg-card">
-          <summary className="cursor-pointer px-5 py-3 text-sm font-medium">Texto {round.status === 'published' ? 'publicado' : 'que será publicado'} no GitHub</summary>
-          <pre className="overflow-x-auto border-t border-line px-5 py-4 font-mono text-xs whitespace-pre-wrap">{round.body}</pre>
-        </details>
-      )}
+      <Card className="flex flex-col gap-3 p-5">
+        {round.checks.length > 0 && <Checks checks={round.checks} />}
+        <Execution round={round} />
+        {round.body && (
+          <Disclosure title={round.status === 'published' ? 'Texto publicado no GitHub' : 'Texto que vai para o GitHub'}>
+            <pre className="overflow-x-auto rounded-lg bg-soft p-3 font-mono text-xs whitespace-pre-wrap">{round.body}</pre>
+          </Disclosure>
+        )}
+      </Card>
 
       <FindingEditor
         finding={editing}
@@ -391,40 +490,23 @@ export function RoundPage({ id }: { id: number }) {
       </ConfirmDialog>
       <ConfirmDialog
         open={confirm === 'publish'}
-        title="Publicar esta rodada no GitHub?"
+        title="Publicar esta revisão no GitHub?"
         confirmLabel="Publicar"
         onCancel={() => setConfirm(null)}
-        onConfirm={() => {
-          setConfirm(null);
-          void run(() => api.publish(round.id), 'Rodada publicada no GitHub.');
-        }}
+        onConfirm={() =>
+          act(async () => {
+            if (dirty) await save();
+            await api.publish(round.id);
+          }, 'Publicada no GitHub.')
+        }
       >
-        A revisão será enviada em seu nome para {round.repo}#{round.number} com a decisão “{round.decision ? decisionText[round.decision] : '—'}”.
+        Ela vai em seu nome para {round.repo}#{round.number}, com a decisão “{decisionText[draft.value.decision]}” e {count(round.findings, 'apontamento', 'apontamentos')}.
       </ConfirmDialog>
-      <ConfirmDialog
-        open={confirm === 'cancel'}
-        danger
-        title="Cancelar esta revisão?"
-        confirmLabel="Cancelar revisão"
-        onCancel={() => setConfirm(null)}
-        onConfirm={() => {
-          setConfirm(null);
-          void run(() => api.cancel(round.prKey), 'Cancelamento pedido.');
-        }}
-      >
+      <ConfirmDialog open={confirm === 'cancel'} danger title="Cancelar esta revisão?" confirmLabel="Cancelar a revisão" onCancel={() => setConfirm(null)} onConfirm={() => act(() => api.cancel(round.prKey), 'Cancelamento pedido.')}>
         O agente é interrompido e nada é publicado. O commit atual só volta à fila com um novo commit ou com “Revisar agora”.
       </ConfirmDialog>
-      <ConfirmDialog
-        open={confirm === 'discard'}
-        title="Descartar esta rodada?"
-        confirmLabel="Descartar"
-        onCancel={() => setConfirm(null)}
-        onConfirm={() => {
-          setConfirm(null);
-          void run(() => api.discard(round.id), 'Rodada descartada.');
-        }}
-      >
-        Nada será publicado. A PR só volta a ser revisada sozinha quando houver mudança nova, ou com “Revisar de novo”.
+      <ConfirmDialog open={confirm === 'discard'} danger title="Descartar esta rodada?" confirmLabel="Descartar" onCancel={() => setConfirm(null)} onConfirm={() => act(() => api.discard(round.id), 'Rodada descartada.')}>
+        Nada será publicado. A PR só volta a ser revisada sozinha quando o código mudar, ou se você pedir.
       </ConfirmDialog>
     </>
   );

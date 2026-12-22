@@ -1,94 +1,96 @@
-import { CheckCircle2, CircleAlert, ExternalLink, LogIn, LogOut, RefreshCw, Unplug } from 'lucide-react';
+import { CheckCircle2, CircleAlert, ExternalLink, LogIn, LogOut, RefreshCw, TriangleAlert, Unplug } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import type { GithubDetails } from '../../service/types.ts';
+import type { GithubStatus } from '../../service/types.ts';
 import { api } from '../api.ts';
-import { Badge, Button, ConfirmDialog, CopyButton, PageHeader, Row, Section, useBusy } from '../components.tsx';
+import { Badge, Button, ConfirmDialog, CopyButton, Loading, LoadError, Notice, PageHeader, Row, Section, useBusy, useLoad } from '../components.tsx';
 import { useAppState } from '../context.ts';
 import { relative, time } from '../format.ts';
 
-const resourceText: Record<string, string> = { core: 'API REST', search: 'Busca', graphql: 'GraphQL' };
+const NEEDED_SCOPES: Record<string, string> = { repo: 'o app não lê repositórios privados', 'read:org': 'o app não acha pedidos de revisão feitos a equipes' };
+const LOW_QUOTA = 0.1;
 
-function TokenDetails() {
-  const [details, setDetails] = useState<GithubDetails | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-  const load = () => {
-    setLoading(true);
-    api
-      .githubDetails()
-      .then((d) => {
-        setDetails(d);
-        setError(null);
-      })
-      .catch((e: Error) => setError(e.message))
-      .finally(() => setLoading(false));
-  };
-  useEffect(load, []);
-  const scopes = details?.scopes;
-  const missing = scopes ? ['repo', 'read:org'].filter((s) => !scopes.includes(s)) : [];
+const resourceText: Record<string, string> = { core: 'Leitura e publicação', search: 'Busca de PRs', graphql: 'Consultas em lote' };
+
+const stateText: Record<GithubStatus['state'], { label: string; help: string }> = {
+  connected: { label: 'Conectada', help: 'O app lê PRs e publica revisões com esta conta.' },
+  'app-disconnected': { label: 'Desconectada do app', help: 'O gh continua logado para o terminal, mas o app não usa a conta.' },
+  'logged-out': { label: 'Sem login', help: 'Faça login pelo navegador, com um código de uso único.' },
+  'missing-gh': { label: 'gh não instalado', help: 'Instale o GitHub CLI (pacote gh) e verifique de novo.' },
+  unknown: { label: 'Verificando…', help: 'Consultando o gh desta máquina.' },
+};
+
+function Access() {
+  const { data, error, loading, reload } = useLoad(() => api.githubDetails(), []);
+  const missing = data?.scopes ? Object.keys(NEEDED_SCOPES).filter((s) => !data.scopes!.includes(s)) : [];
   return (
     <Section
-      title="Permissões e limites da API"
-      description="O token fica com o gh; o app só lê os escopos e quanto ainda resta da cota. O token nunca aparece aqui."
+      title="Permissões e cota"
+      description="O token fica com o gh e nunca aparece aqui. O app só lê as permissões e quanto resta da cota."
       actions={
-        <Button size="sm" disabled={loading} onClick={load}>
-          <RefreshCw className="size-4" />
+        <Button size="sm" disabled={loading} onClick={reload}>
+          <RefreshCw className={loading ? 'size-4 animate-spin' : 'size-4'} />
           Atualizar
         </Button>
       }
     >
-      {error && <p className="text-sm text-bad">{error}</p>}
-      {details && (
+      {error ? (
+        <LoadError message={error} onRetry={reload} />
+      ) : !data ? (
+        <Loading />
+      ) : (
         <>
-          <Row title="Escopos do token" description={scopes === null ? 'O gh não informou os escopos (tokens de granularidade fina não listam escopos).' : undefined}>
-            <div className="flex flex-wrap justify-end gap-1">
-              {scopes?.map((s) => (
-                <Badge key={s}>{s}</Badge>
-              ))}
-            </div>
-          </Row>
           {missing.length > 0 && (
-            <p className="text-sm text-warn">
-              Faltam escopos: {missing.join(', ')}. Sem <code>repo</code> o app não lê repositórios privados; sem <code>read:org</code> não acha pedidos de revisão para equipes. Rode{' '}
-              <code>gh auth refresh -s {missing.join(',')}</code> no terminal.
-            </p>
+            <Notice
+              tone="warn"
+              icon={<TriangleAlert className="size-4" />}
+              title={missing.length > 1 ? 'Faltam permissões no token' : 'Falta uma permissão no token'}
+              action={
+                <CopyButton size="sm" text={`gh auth refresh -s ${missing.join(',')}`} copied="Comando copiado" title="Cole no terminal para completar as permissões">
+                  Copiar comando
+                </CopyButton>
+              }
+            >
+              {missing.map((s) => `Sem ${s}, ${NEEDED_SCOPES[s]}.`).join(' ')} Rode <code>gh auth refresh -s {missing.join(',')}</code> no terminal.
+            </Notice>
           )}
+          <p className="text-sm">
+            <span className="text-muted">Permissões do token: </span>
+            {data.scopes === null ? 'o gh não informou. Tokens de granularidade fina não listam as permissões.' : data.scopes.join(', ') || 'nenhuma'}
+          </p>
           <table className="w-full text-sm">
             <thead>
-              <tr className="text-left text-xs text-muted">
-                <th className="py-1 font-medium">Recurso</th>
-                <th className="py-1 font-medium">Restante</th>
-                <th className="py-1 font-medium">Renova</th>
+              <tr className="border-b border-line text-left text-xs text-muted">
+                <th scope="col" className="py-1.5 font-medium">
+                  Cota do GitHub
+                </th>
+                <th scope="col" className="py-1.5 text-right font-medium">
+                  Restam
+                </th>
+                <th scope="col" className="py-1.5 pl-6 font-medium">
+                  Renova
+                </th>
               </tr>
             </thead>
             <tbody>
-              {details.rate.map((r) => (
-                <tr key={r.resource} className="border-t border-line">
-                  <td className="py-1.5">{resourceText[r.resource] ?? r.resource}</td>
-                  <td className={'py-1.5 ' + (r.remaining < r.limit * 0.1 ? 'text-warn' : '')}>
-                    {r.remaining} de {r.limit}
+              {data.rate.map((r) => (
+                <tr key={r.resource} className="border-b border-line last:border-0">
+                  <td className="py-2">{resourceText[r.resource] ?? r.resource}</td>
+                  <td className={'py-2 text-right tabular-nums ' + (r.remaining < r.limit * LOW_QUOTA ? 'font-medium text-warn' : '')}>
+                    {r.remaining.toLocaleString('pt-BR')} de {r.limit.toLocaleString('pt-BR')}
                   </td>
-                  <td className="py-1.5 text-muted" title={time(r.reset)}>
+                  <td className="py-2 pl-6 whitespace-nowrap text-muted" title={time(r.reset)}>
                     {relative(r.reset)}
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
-          <p className="text-xs text-muted">A busca de PRs gasta da cota “Busca” (30 por minuto). Se ela acabar, o app espera a renovação sozinho e avisa no Painel.</p>
+          <p className="text-xs text-muted">Se a cota acabar, o app espera a renovação sozinho e avisa no Painel.</p>
         </>
       )}
     </Section>
   );
 }
-
-const stateText = {
-  connected: 'Conectada',
-  'app-disconnected': 'Desconectada do app',
-  'logged-out': 'Sem login no gh',
-  'missing-gh': 'gh não instalado',
-  unknown: 'Verificando…',
-} as const;
 
 export function AccountPage() {
   const { github } = useAppState();
@@ -101,76 +103,71 @@ export function AccountPage() {
 
   const flow = github.loginFlow;
   const connected = github.state === 'connected';
+  const canConnect = github.state === 'app-disconnected' || github.state === 'logged-out';
+  const { label, help } = stateText[github.state];
 
   return (
     <>
-      <PageHeader title="Conta GitHub" description="O app usa a conta autenticada no GitHub CLI (gh) desta máquina para ler PRs e publicar revisões." />
-      <Section
-        title="Situação"
+      <PageHeader
+        title="Conta GitHub"
+        description="O app usa a conta logada no GitHub CLI (gh) desta máquina."
         actions={
-          <Button size="sm" disabled={busy} onClick={() => run(() => api.refreshAccount())}>
+          <Button disabled={busy} onClick={() => run(() => api.refreshAccount(), 'Conta verificada.')}>
             <RefreshCw className="size-4" />
-            Verificar
+            Verificar de novo
           </Button>
         }
-      >
-        <Row title="Conta" description={github.login ? '@' + github.login : 'Nenhuma conta em uso'}>
-          <Badge tone={connected ? 'ok' : 'warn'}>
-            {connected ? <CheckCircle2 className="size-3.5" /> : <CircleAlert className="size-3.5" />}
-            {stateText[github.state]}
-          </Badge>
-        </Row>
-        {github.state === 'missing-gh' && <p className="text-sm text-muted">Instale o GitHub CLI (pacote <code>gh</code>) e volte aqui.</p>}
-      </Section>
-
-      {connected && <TokenDetails />}
-
-      {flow && (
-        <Section title="Conclua o login no navegador" description="Abra a página do GitHub e digite o código abaixo. Esta tela atualiza sozinha quando você autorizar.">
-          <div className="flex flex-wrap items-center gap-3">
-            <code className="rounded-lg bg-soft px-4 py-2 text-2xl font-semibold tracking-widest">{flow.code}</code>
-            <CopyButton size="sm" text={flow.code} copied="Código copiado">
-              Copiar código
-            </CopyButton>
-            <Button size="sm" variant="primary" onClick={() => api.openUrl(flow.url)}>
-              <ExternalLink className="size-4" />
-              Abrir github.com/login/device
-            </Button>
-            <Button size="sm" variant="ghost" onClick={() => api.cancelLogin()}>
-              Cancelar
-            </Button>
+      />
+      <Section title={github.login ? `@${github.login}` : 'Nenhuma conta em uso'} description={help} actions={<Badge tone={connected ? 'ok' : github.state === 'unknown' ? 'neutral' : 'warn'}>{connected ? <CheckCircle2 className="size-3.5" /> : <CircleAlert className="size-3.5" />}{label}</Badge>}>
+        {flow && (
+          <div className="flex flex-col gap-3 rounded-lg border border-brand/40 p-4">
+            <p className="text-sm">
+              <span className="font-medium">Digite este código no GitHub.</span> Esta tela atualiza sozinha quando você autorizar.
+            </p>
+            <div className="flex flex-wrap items-center gap-3">
+              <code className="rounded-lg bg-soft px-4 py-2 text-2xl font-semibold tracking-widest">{flow.code}</code>
+              <CopyButton text={flow.code} copied="Código copiado">
+                Copiar código
+              </CopyButton>
+              <Button variant="primary" onClick={() => api.openUrl(flow.url)}>
+                <ExternalLink className="size-4" />
+                Abrir o GitHub
+              </Button>
+              <Button variant="ghost" onClick={() => api.cancelLogin()}>
+                Cancelar
+              </Button>
+            </div>
           </div>
-        </Section>
-      )}
-
-      <Section title="Ações">
-        {!connected && github.state !== 'missing-gh' && (
-          <Row title="Conectar" description={github.state === 'app-disconnected' ? 'Volta a usar a conta do gh já logada nesta máquina.' : 'Faz login no gh pelo navegador, com um código de uso único.'}>
-            <Button variant="primary" disabled={busy || !!flow} onClick={() => run(() => api.connectGithub())}>
-              <LogIn className="size-4" />
-              Conectar
-            </Button>
-          </Row>
         )}
-        {connected && (
-          <Row title="Desconectar do app" description="O app para de ler e publicar, mas o gh continua logado para o terminal e outros programas.">
-            <Button disabled={busy} onClick={() => setConfirm('app')}>
-              <Unplug className="size-4" />
-              Desconectar
-            </Button>
-          </Row>
-        )}
-        {(connected || github.state === 'app-disconnected') && (
-          <Row title="Sair do gh nesta máquina" description="Executa gh auth logout. Afeta o terminal e qualquer outro programa que use o gh.">
-            <Button variant="danger" disabled={busy} onClick={() => setConfirm('logout')}>
-              <LogOut className="size-4" />
-              Sair do gh
-            </Button>
-          </Row>
-        )}
+        <div className="divide-y divide-line">
+          {canConnect && !flow && (
+            <Row title="Conectar ao app" description={github.state === 'app-disconnected' ? 'Volta a usar a conta que já está logada no gh.' : 'Faz login no gh pelo navegador.'}>
+              <Button variant="primary" disabled={busy} onClick={() => run(() => api.connectGithub())}>
+                <LogIn className="size-4" />
+                Conectar
+              </Button>
+            </Row>
+          )}
+          {connected && (
+            <Row title="Desconectar do app" description="O app para de ler e publicar. O gh continua logado no terminal.">
+              <Button disabled={busy} onClick={() => setConfirm('app')}>
+                <Unplug className="size-4" />
+                Desconectar
+              </Button>
+            </Row>
+          )}
+          {(connected || github.state === 'app-disconnected') && (
+            <Row title="Sair do gh nesta máquina" description="Afeta também o terminal e qualquer outro programa que use o gh.">
+              <Button variant="danger" className="shrink-0" disabled={busy} onClick={() => setConfirm('logout')}>
+                <LogOut className="size-4" />
+                Sair do gh
+              </Button>
+            </Row>
+          )}
+        </div>
         {note}
       </Section>
-
+      {connected && <Access />}
       <ConfirmDialog
         open={confirm === 'app'}
         title="Desconectar o GitHub do app?"
@@ -185,6 +182,7 @@ export function AccountPage() {
       </ConfirmDialog>
       <ConfirmDialog
         open={confirm === 'logout'}
+        danger
         title="Sair do gh nesta máquina?"
         confirmLabel="Sair do gh"
         onCancel={() => setConfirm(null)}
@@ -193,7 +191,7 @@ export function AccountPage() {
           void run(() => api.disconnectGithub(true), 'Sessão do gh encerrada.');
         }}
       >
-        Isso executa <code>gh auth logout</code> para @{github.login}. Comandos gh no terminal e outros programas também perdem o acesso até um novo login.
+        Roda <code>gh auth logout</code> para @{github.login}. O terminal e os outros programas que usam o gh também perdem o acesso até um novo login.
       </ConfirmDialog>
     </>
   );

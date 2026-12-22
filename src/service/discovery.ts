@@ -72,7 +72,7 @@ export function excludedBy(hit: Pick<SearchHit, 'repo' | 'author' | 'labels' | '
     const inRepo = d.repos.some((r) => lower(r) === lower(hit.repo));
     if (!inOrg && !inRepo) return 'Fora das organizações e repositórios escolhidos em Descoberta de PRs.';
   }
-  if (hit.draft && !d.drafts) return 'Rascunho: os critérios de descoberta deixam rascunhos de fora.';
+  if (hit.draft && !d.drafts) return 'Os critérios de descoberta deixam rascunhos de fora.';
   const labels = hit.labels.map(lower);
   const blocked = d.excludeLabels.find((l) => labels.includes(lower(l)));
   if (blocked) return `Tem a label excluída “${blocked}”.`;
@@ -107,7 +107,7 @@ export function discoverySummary(d: DiscoverySettings, scope: 'all' | 'selected'
   if (d.authors.length) lines.push(`Só PRs destes autores: ${d.authors.join(', ')}.`);
   if (d.excludeAuthors.length) lines.push(`Ignora PRs destes autores: ${d.excludeAuthors.join(', ')}.`);
   lines.push(d.drafts ? 'Rascunhos entram.' : 'Rascunhos ficam de fora.');
-  if (d.updatedWithinDays > 0) lines.push(`Só PRs atualizadas nos últimos ${d.updatedWithinDays} dia(s).`);
+  if (d.updatedWithinDays > 0) lines.push(d.updatedWithinDays === 1 ? 'Só PRs atualizadas no último dia.' : `Só PRs atualizadas nos últimos ${d.updatedWithinDays} dias.`);
   lines.push(scope === 'all' ? 'Escopo de repositórios: todos, exceto os desligados em Repositórios.' : 'Escopo de repositórios: só os ligados em Repositórios.');
   return lines;
 }

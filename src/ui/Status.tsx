@@ -1,9 +1,9 @@
 import clsx from 'clsx';
-import { ArrowDown, ArrowUp, CheckCircle2, CircleAlert, CircleX, Clock, Loader2, MessageSquare } from 'lucide-react';
-import type { AgentStatus, AppState, Decision, DiscoverySource, Eligibility, EligibilityCode, Priority, PullState, RoundStatus, ServiceState, Severity } from '../service/types.ts';
+import { ArrowDown, ArrowUp, CheckCircle2, CircleAlert, CircleX, Clock, Loader2, MessageSquare, type LucideIcon } from 'lucide-react';
+import type { AgentStatus, AppState, Decision, DiscoverySource, Priority, PullSituation, RoundStatus, ServiceState, Severity } from '../service/types.ts';
 import { Badge, type Tone } from './components.tsx';
 import { Mascot, serviceMood } from './Mascot.tsx';
-import { agentStatusText, decisionText, eligibilityText, priorityText, pullStateText, roundStatusText, severityText, sourceText } from './format.ts';
+import { agentStatusText, decisionText, priorityText, roundStatusText, severityText, situationText, sourceText } from './format.ts';
 
 const serviceBadge: Record<ServiceState, { tone: Tone; label: string }> = {
   idle: { tone: 'ok', label: 'Ativo' },
@@ -26,32 +26,40 @@ export function ServiceBadge({ state }: { state: AppState }) {
   );
 }
 
-const pullTone: Record<PullState, Tone> = {
-  waiting: 'neutral',
-  reviewing: 'brand',
-  pending: 'brand',
-  simulated: 'neutral',
-  approved: 'ok',
-  changes: 'bad',
-  commented: 'neutral',
-  failed: 'warn',
-  discarded: 'neutral',
-  cancelled: 'neutral',
-  closed: 'neutral',
+const situationStyle: Record<PullSituation, { tone: Tone; icon?: LucideIcon }> = {
+  pending: { tone: 'brand', icon: Clock },
+  failed: { tone: 'bad', icon: CircleAlert },
+  running: { tone: 'brand', icon: Loader2 },
+  queued: { tone: 'brand' },
+  'waiting-checks': { tone: 'warn', icon: Clock },
+  eligible: { tone: 'neutral' },
+  unknown: { tone: 'neutral' },
+  simulated: { tone: 'neutral' },
+  reviewed: { tone: 'ok', icon: CheckCircle2 },
+  analyzed: { tone: 'ok' },
+  'no-changes': { tone: 'ok' },
+  cancelled: { tone: 'neutral' },
+  disabled: { tone: 'neutral' },
+  draft: { tone: 'neutral' },
+  own: { tone: 'neutral' },
+  filtered: { tone: 'neutral' },
+  'not-matched': { tone: 'neutral' },
+  'out-of-scope': { tone: 'neutral' },
+  ignored: { tone: 'neutral' },
+  closed: { tone: 'neutral' },
 };
 
-export function PullStateBadge({ state }: { state: PullState }) {
-  const icon =
-    state === 'reviewing' ? <Loader2 className="size-3.5 animate-spin" /> : state === 'approved' ? <CheckCircle2 className="size-3.5" /> : state === 'changes' ? <CircleX className="size-3.5" /> : state === 'pending' ? <Clock className="size-3.5" /> : state === 'failed' ? <CircleAlert className="size-3.5" /> : null;
+export function SituationBadge({ situation }: { situation: PullSituation }) {
+  const { tone, icon: Icon } = situationStyle[situation];
   return (
-    <Badge tone={pullTone[state]}>
-      {icon}
-      {pullStateText[state]}
+    <Badge tone={tone}>
+      {Icon && <Icon className={clsx('size-3.5', situation === 'running' && 'animate-spin')} />}
+      {situationText[situation]}
     </Badge>
   );
 }
 
-const roundTone: Record<RoundStatus, Tone> = { running: 'brand', pending: 'brand', simulated: 'neutral', published: 'ok', failed: 'warn', discarded: 'neutral', cancelled: 'neutral' };
+const roundTone: Record<RoundStatus, Tone> = { running: 'brand', pending: 'brand', simulated: 'neutral', published: 'ok', failed: 'bad', discarded: 'neutral', cancelled: 'neutral' };
 
 export function RoundStatusBadge({ status }: { status: RoundStatus }) {
   return (
@@ -81,60 +89,18 @@ export function SeverityBadge({ severity }: { severity: Severity }) {
   return <Badge tone={severityTone[severity]}>{severityText[severity]}</Badge>;
 }
 
-const eligibilityTone: Record<EligibilityCode, Tone> = {
-  eligible: 'brand',
-  queued: 'brand',
-  running: 'brand',
-  closed: 'neutral',
-  ignored: 'neutral',
-  disabled: 'neutral',
-  'not-matched': 'neutral',
-  draft: 'neutral',
-  'out-of-scope': 'neutral',
-  filtered: 'neutral',
-  own: 'neutral',
-  cancelled: 'warn',
-  analyzed: 'ok',
-  reviewed: 'ok',
-  'no-changes': 'ok',
-  failed: 'bad',
-  'waiting-checks': 'warn',
-  unknown: 'neutral',
-};
-
-export function EligibilityBadge({ eligibility }: { eligibility: Eligibility }) {
+export function PriorityMark({ priority }: { priority: Priority }) {
+  if (priority === 0) return null;
+  const Icon = priority > 0 ? ArrowUp : ArrowDown;
   return (
-    <span title={eligibility.message}>
-      <Badge tone={eligibilityTone[eligibility.code]}>
-        {eligibility.code === 'running' && <Loader2 className="size-3.5 animate-spin" />}
-        {eligibilityText[eligibility.code]}
-      </Badge>
-    </span>
-  );
-}
-
-export function PriorityBadge({ priority, quiet }: { priority: Priority; quiet?: boolean }) {
-  if (priority === 0) return quiet ? null : <Badge>Normal</Badge>;
-  return (
-    <Badge tone={priority > 0 ? 'brand' : 'neutral'}>
-      {priority > 0 ? <ArrowUp className="size-3.5" /> : <ArrowDown className="size-3.5" />}
+    <span className={clsx('inline-flex shrink-0 items-center gap-0.5 text-xs font-medium', priority > 0 ? 'text-brand' : 'text-muted')}>
+      <Icon className="size-3.5" />
       {priorityText(priority)}
-    </Badge>
-  );
-}
-
-export function SourceList({ sources, max = 2 }: { sources: DiscoverySource[]; max?: number }) {
-  if (!sources.length) return <span className="text-xs text-muted">—</span>;
-  const shown = sources.slice(0, max);
-  return (
-    <span className="flex flex-wrap gap-1" title={sources.map((s) => sourceText[s]).join(', ')}>
-      {shown.map((s) => (
-        <Badge key={s}>{sourceText[s]}</Badge>
-      ))}
-      {sources.length > max && <Badge>+{sources.length - max}</Badge>}
     </span>
   );
 }
+
+export const sourceList = (sources: DiscoverySource[]) => (sources.length ? sources.map((s) => sourceText[s]).join(', ') : 'Nenhum critério encontra esta PR hoje');
 
 const agentTone: Record<AgentStatus, Tone> = {
   available: 'ok',
@@ -142,6 +108,7 @@ const agentTone: Record<AgentStatus, Tone> = {
   missing: 'neutral',
   'not-running': 'warn',
   'no-models': 'warn',
+  'model-missing': 'warn',
   unauthenticated: 'warn',
   error: 'bad',
   cooldown: 'warn',

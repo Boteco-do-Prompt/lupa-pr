@@ -1,23 +1,27 @@
-import { Send, XCircle } from 'lucide-react';
-import { useEffect, useState } from 'react';
-import type { RoundRow } from '../../service/types.ts';
+import { RefreshCw, Send, XCircle } from 'lucide-react';
+import { useState } from 'react';
+import type { Decision, RoundRow } from '../../service/types.ts';
 import { api } from '../api.ts';
-import { Badge, Button, ConfirmDialog, PageHeader, useBusy } from '../components.tsx';
-import { DataTable } from '../DataTable.tsx';
-import { decisionText, options, scopeText, time } from '../format.ts';
-import { go } from '../router.ts';
+import { Button, ConfirmDialog, PageHeader, useBusy } from '../components.tsx';
+import { DataTable, type Filter } from '../DataTable.tsx';
+import { count, decisionText, options, relative, time } from '../format.ts';
+import { PrCell } from '../PrCell.tsx';
+import { go, href } from '../router.ts';
 import { DecisionBadge } from '../Status.tsx';
-import { PrCell } from './Overview.tsx';
 
 type Bulk = { action: 'publish' | 'discard'; rows: RoundRow[]; clear: () => void };
 
+const filters: Filter[] = [
+  { key: 'decision', label: 'Decisão', options: options(decisionText) },
+  { key: 'repo', label: 'Repositório' },
+  { key: 'agent', label: 'Agente' },
+];
+
+const publishable = (r: RoundRow) => !r.outdated && !r.closed;
+
 export function PendingPage() {
-  const [repos, setRepos] = useState<string[]>([]);
   const [bulk, setBulk] = useState<Bulk | null>(null);
   const { busy, run, note, setMessage } = useBusy();
-  useEffect(() => {
-    api.options().then((o) => setRepos(o.repos));
-  }, []);
 
   const execute = ({ action, rows, clear }: Bulk) =>
     run(async () => {
@@ -26,74 +30,101 @@ export function PendingPage() {
         try {
           await (action === 'publish' ? api.publish(row.id) : api.discard(row.id));
         } catch (error) {
-          failures.push(`${row.repo}#${row.number}: ${(error as Error).message}`);
+          failures.push(`${row.prKey}: ${(error as Error).message}`);
         }
       }
       clear();
       const done = rows.length - failures.length;
-      const verb = action === 'publish' ? 'publicada(s)' : 'descartada(s)';
-      setMessage({ text: failures.length ? `${done} de ${rows.length} rodada(s) ${verb}. Falharam: ${failures.slice(0, 3).join('; ')}` : `${done} rodada(s) ${verb}.`, error: done === 0 && failures.length > 0 });
+      const result = action === 'publish' ? count(done, 'revisão publicada', 'revisões publicadas') : count(done, 'revisão descartada', 'revisões descartadas');
+      setMessage({ text: failures.length ? `${result}. Não foi possível em ${failures.length}: ${failures.slice(0, 3).join('; ')}` : `${result}.`, error: done === 0 && failures.length > 0 });
     });
 
-  const outdated = bulk?.rows.filter((r) => r.outdated).length ?? 0;
+  const summary = (Object.keys(decisionText) as Decision[])
+    .map((d) => ({ d, n: bulk?.rows.filter((r) => r.decision === d).length ?? 0 }))
+    .filter((x) => x.n)
+    .map((x) => `${x.n} com “${decisionText[x.d]}”`)
+    .join(', ');
 
   return (
     <>
-      <PageHeader
-        title="Pendentes de você"
-        description="Rodadas prontas que esperam sua aprovação para ir ao GitHub. Abra uma para editar, ou selecione várias para publicar ou descartar de uma vez."
-      />
+      <PageHeader title="Pendentes de você" description="Revisões prontas que só vão para o GitHub com a sua aprovação. Abra uma para conferir e ajustar, ou selecione várias." />
       {note}
       <DataTable<RoundRow>
         source="pending"
         rowKey={(r) => r.id}
-        searchPlaceholder="Buscar por título, repositório ou agente"
-        filters={[
-          { key: 'repo', label: 'Repositório', options: repos.map((r) => ({ value: r, label: r })) },
-          { key: 'decision', label: 'Decisão', options: options(decisionText) },
-        ]}
+        rowLabel={(r) => r.prKey}
+        searchPlaceholder="Buscar título, repositório ou número"
+        filters={filters}
         selectable
-        bulkActions={(rows, clear) => (
-          <>
-            <Button size="sm" variant="primary" disabled={busy} onClick={() => setBulk({ action: 'publish', rows, clear })}>
-              <Send className="size-4" />
-              Publicar
-            </Button>
-            <Button size="sm" variant="danger" disabled={busy} onClick={() => setBulk({ action: 'discard', rows, clear })}>
-              <XCircle className="size-4" />
-              Descartar
-            </Button>
-            <Button size="sm" variant="ghost" onClick={clear}>
-              Limpar seleção
-            </Button>
-          </>
-        )}
+        bulkActions={(rows, clear) => {
+          const ready = rows.filter(publishable);
+          const stale = rows.filter((r) => r.outdated && !r.closed);
+          return (
+            <>
+              <Button size="sm" variant="primary" disabled={busy || !ready.length} title={ready.length ? undefined : 'As selecionadas não podem mais ser publicadas.'} onClick={() => setBulk({ action: 'publish', rows: ready, clear })}>
+                <Send className="size-4" />
+                Publicar {ready.length > 0 && ready.length < rows.length ? ready.length : ''}
+              </Button>
+              {stale.length > 0 && (
+                <Button
+                  size="sm"
+                  disabled={busy}
+                  onClick={() =>
+                    run(async () => {
+                      await api.pullAction(
+                        stale.map((r) => r.prKey),
+                        'review',
+                      );
+                      clear();
+                    }, `${count(stale.length, 'PR adicionada', 'PRs adicionadas')} à fila.`)
+                  }
+                >
+                  <RefreshCw className="size-4" />
+                  Revisar de novo {stale.length < rows.length ? stale.length : ''}
+                </Button>
+              )}
+              <Button size="sm" variant="danger" disabled={busy} onClick={() => setBulk({ action: 'discard', rows, clear })}>
+                <XCircle className="size-4" />
+                Descartar
+              </Button>
+              <Button size="sm" variant="ghost" onClick={clear}>
+                Limpar seleção
+              </Button>
+            </>
+          );
+        }}
         onRowClick={(r) => go(['round', r.id])}
         empty="Nada esperando por você."
         columns={[
-          { key: 'title', header: 'Pull request', sortable: true, render: (r) => <PrCell repo={r.repo} number={r.number} title={r.title} /> },
           {
-            key: 'seq',
-            header: 'Rodada',
+            key: 'title',
+            header: 'Pull request',
+            sortable: true,
+            sortFirst: 'asc',
+            className: 'w-full max-w-0 min-w-64',
+            render: (r) => <PrCell title={r.title} repo={r.repo} number={r.number} to={href(['round', r.id])} />,
+          },
+          {
+            key: 'decision',
+            header: 'Decisão sugerida',
+            sortable: true,
             render: (r) => (
-              <span className="flex items-center gap-1">
-                #{r.seq}
-                {r.outdated && <Badge tone="warn">commit antigo</Badge>}
-              </span>
+              <div className="flex flex-col items-start gap-0.5">
+                <DecisionBadge decision={r.decision} />
+                {r.closed ? <span className="text-xs text-muted">PR encerrada</span> : r.outdated && <span className="text-xs text-warn">tem commits novos</span>}
+              </div>
             ),
           },
-          { key: 'scope', header: 'Escopo', render: (r) => <span className="text-xs">{scopeText[r.scope]}</span> },
-          { key: 'decision', header: 'Decisão sugerida', sortable: true, render: (r) => <DecisionBadge decision={r.decision} /> },
-          { key: 'findings', header: 'Apontamentos', sortable: true, className: 'text-right', render: (r) => r.findings },
-          { key: 'agent', header: 'Agente', sortable: true, render: (r) => r.agent },
-          { key: 'startedAt', header: 'Revisada', className: 'whitespace-nowrap', sortable: true, render: (r) => time(r.startedAt) },
+          { key: 'findings', header: 'Apontamentos', sortable: true, className: 'text-right tabular-nums', render: (r) => r.findings },
+          { key: 'agent', header: 'Agente', sortable: true, sortFirst: 'asc', className: 'hidden whitespace-nowrap @4xl:table-cell', render: (r) => r.agent || '—' },
+          { key: 'startedAt', header: 'Revisada', className: 'hidden whitespace-nowrap text-muted @2xl:table-cell', sortable: true, render: (r) => <span title={time(r.startedAt)}>{relative(r.startedAt)}</span> },
         ]}
       />
       {bulk && (
         <ConfirmDialog
           open
           danger={bulk.action === 'discard'}
-          title={bulk.action === 'publish' ? `Publicar ${bulk.rows.length} rodada(s) no GitHub?` : `Descartar ${bulk.rows.length} rodada(s)?`}
+          title={bulk.action === 'publish' ? `Publicar ${count(bulk.rows.length, 'revisão', 'revisões')} no GitHub?` : `Descartar ${count(bulk.rows.length, 'revisão', 'revisões')}?`}
           confirmLabel={bulk.action === 'publish' ? 'Publicar' : 'Descartar'}
           onCancel={() => setBulk(null)}
           onConfirm={() => {
@@ -102,14 +133,7 @@ export function PendingPage() {
             void execute(chosen);
           }}
         >
-          {bulk.action === 'publish' ? (
-            <>
-              Cada revisão vai em seu nome, com a decisão sugerida de cada uma (aprovar, pedir mudanças ou comentar).
-              {outdated > 0 && ` ${outdated} delas foi feita num commit antigo; o GitHub mostra a revisão nesse commit.`}
-            </>
-          ) : (
-            'Nada será publicado. Essas PRs só voltam a ser revisadas sozinhas quando houver mudança nova, ou com “Revisar agora”.'
-          )}
+          {bulk.action === 'publish' ? `Vão em seu nome: ${summary}.` : 'Nada será publicado. Essas PRs só voltam a ser revisadas sozinhas quando o código mudar, ou se você pedir.'}
         </ConfirmDialog>
       )}
     </>

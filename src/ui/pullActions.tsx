@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, ArrowUpDown, Equal, ExternalLink, Eye, EyeOff, Play, Power, PowerOff, ScanSearch, XCircle } from 'lucide-react';
+import { ArrowDown, ArrowUp, ArrowUpDown, Equal, ExternalLink, Eye, EyeOff, Play, Power, PowerOff, ScanSearch, XCircle, type LucideIcon } from 'lucide-react';
 import { useState } from 'react';
 import type { Priority, PullAction, PullRow } from '../service/types.ts';
 import { api } from './api.ts';
@@ -17,10 +17,16 @@ const verbs: Record<PullAction, string> = {
   cancel: 'Canceladas',
 };
 
+const priorities: { value: Priority; label: string; icon: LucideIcon }[] = [
+  { value: 1, label: 'Alta', icon: ArrowUp },
+  { value: 0, label: 'Normal', icon: Equal },
+  { value: -1, label: 'Baixa', icon: ArrowDown },
+];
+
 type Pending = { targets: PullTarget[]; action: 'ignore' | 'cancel'; done?: () => void };
 
 export function usePullActions() {
-  const { busy, run, note, setMessage } = useBusy();
+  const { busy, run, note, failed, setMessage } = useBusy();
   const [pending, setPending] = useState<Pending | null>(null);
 
   const apply = (targets: PullTarget[], action: PullAction, value?: Priority, done?: () => void) =>
@@ -56,11 +62,9 @@ export function usePullActions() {
         hint: cannotRun ?? 'Analisa o diff inteiro, sem limitar ao que mudou desde a última revisão.',
         onSelect: () => request([t], 'full-review'),
       },
-      { label: running ? 'Cancelar a revisão em andamento' : 'Tirar da fila', icon: XCircle, disabled: !t.queue, hint: t.queue ? undefined : 'A PR não está na fila.', onSelect: () => request([t], 'cancel') },
+      ...(t.queue ? [{ label: running ? 'Cancelar a revisão em andamento' : 'Tirar da fila', icon: XCircle, onSelect: () => request([t], 'cancel') }] : []),
       'separator',
-      { label: 'Prioridade alta', icon: ArrowUp, disabled: t.priority === 1, onSelect: () => request([t], 'priority', 1) },
-      { label: 'Prioridade normal', icon: Equal, disabled: t.priority === 0, onSelect: () => request([t], 'priority', 0) },
-      { label: 'Prioridade baixa', icon: ArrowDown, disabled: t.priority === -1, onSelect: () => request([t], 'priority', -1) },
+      ...priorities.filter((p) => p.value !== t.priority).map((p) => ({ label: `Prioridade ${p.label.toLowerCase()}`, icon: p.icon, onSelect: () => request([t], 'priority', p.value) })),
       'separator',
       ...(options.automation === false
         ? []
@@ -75,65 +79,75 @@ export function usePullActions() {
     ];
   };
 
-  const bulk = (rows: PullTarget[], clear: () => void, view?: string) => (
-    <>
-      <Button size="sm" disabled={busy} onClick={() => request(rows, 'review', undefined, clear)}>
-        <Play className="size-4" />
-        Revisar agora
-      </Button>
-      <Menu
-        label="Prioridade das selecionadas"
-        size="sm"
-        trigger={
-          <>
-            <ArrowUpDown className="size-4" />
-            Prioridade
-          </>
-        }
-        items={[
-          { label: 'Alta', icon: ArrowUp, onSelect: () => request(rows, 'priority', 1, clear) },
-          { label: 'Normal', icon: Equal, onSelect: () => request(rows, 'priority', 0, clear) },
-          { label: 'Baixa', icon: ArrowDown, onSelect: () => request(rows, 'priority', -1, clear) },
-        ]}
-      />
-      <Button size="sm" disabled={busy} onClick={() => request(rows, 'disable', undefined, clear)}>
-        <PowerOff className="size-4" />
-        Desligar automação
-      </Button>
-      <Button size="sm" disabled={busy} onClick={() => request(rows, 'enable', undefined, clear)}>
-        <Power className="size-4" />
-        Ligar automação
-      </Button>
-      {rows.some((r) => r.queue) && (
-        <Button size="sm" disabled={busy} onClick={() => request(rows.filter((r) => r.queue), 'cancel', undefined, clear)}>
-          <XCircle className="size-4" />
-          Tirar da fila
+  const bulk = (rows: PullTarget[], clear: () => void) => {
+    const ignored = rows.filter((r) => r.ignored);
+    const visible = rows.filter((r) => !r.ignored);
+    const off = visible.filter((r) => r.disabled);
+    const on = visible.filter((r) => !r.disabled);
+    const queued = rows.filter((r) => r.queue);
+    return (
+      <>
+        {visible.some((r) => r.open) && (
+          <Button size="sm" disabled={busy} onClick={() => request(visible, 'review', undefined, clear)}>
+            <Play className="size-4" />
+            Revisar agora
+          </Button>
+        )}
+        <Menu
+          label="Prioridade das selecionadas"
+          size="sm"
+          trigger={
+            <>
+              <ArrowUpDown className="size-4" />
+              Prioridade
+            </>
+          }
+          items={priorities.map((p) => ({ label: p.label, icon: p.icon, onSelect: () => request(rows, 'priority', p.value, clear) }))}
+        />
+        {on.length > 0 && (
+          <Button size="sm" disabled={busy} onClick={() => request(on, 'disable', undefined, clear)}>
+            <PowerOff className="size-4" />
+            Desligar automação
+          </Button>
+        )}
+        {off.length > 0 && (
+          <Button size="sm" disabled={busy} onClick={() => request(off, 'enable', undefined, clear)}>
+            <Power className="size-4" />
+            Ligar automação
+          </Button>
+        )}
+        {queued.length > 0 && (
+          <Button size="sm" disabled={busy} onClick={() => request(queued, 'cancel', undefined, clear)}>
+            <XCircle className="size-4" />
+            Tirar da fila
+          </Button>
+        )}
+        {ignored.length > 0 && (
+          <Button size="sm" disabled={busy} onClick={() => request(ignored, 'restore', undefined, clear)}>
+            <Eye className="size-4" />
+            Restaurar
+          </Button>
+        )}
+        {visible.length > 0 && (
+          <Button size="sm" variant="danger" disabled={busy} onClick={() => request(visible, 'ignore', undefined, clear)}>
+            <EyeOff className="size-4" />
+            Ignorar
+          </Button>
+        )}
+        <Button size="sm" variant="ghost" onClick={clear}>
+          Limpar seleção
         </Button>
-      )}
-      {view === 'ignored' || rows.every((r) => r.ignored) ? (
-        <Button size="sm" disabled={busy} onClick={() => request(rows, 'restore', undefined, clear)}>
-          <Eye className="size-4" />
-          Restaurar
-        </Button>
-      ) : (
-        <Button size="sm" variant="danger" disabled={busy} onClick={() => request(rows, 'ignore', undefined, clear)}>
-          <EyeOff className="size-4" />
-          Ignorar
-        </Button>
-      )}
-      <Button size="sm" variant="ghost" onClick={clear}>
-        Limpar seleção
-      </Button>
-    </>
-  );
+      </>
+    );
+  };
 
   const running = pending?.targets.some((t) => t.queue?.status === 'running') ?? false;
   const dialog = pending && (
     <ConfirmDialog
       open
       danger
-      title={pending.action === 'ignore' ? `Ignorar ${pending.targets.length} PR(s)?` : pending.targets.length > 1 ? `Tirar ${pending.targets.length} PR(s) da fila?` : 'Cancelar a revisão em andamento?'}
-      confirmLabel={pending.action === 'ignore' ? 'Ignorar' : 'Cancelar execução'}
+      title={pending.action === 'ignore' ? (pending.targets.length > 1 ? `Ignorar ${pending.targets.length} PRs?` : 'Ignorar esta PR?') : pending.targets.length > 1 ? `Tirar ${pending.targets.length} PRs da fila?` : 'Cancelar a revisão em andamento?'}
+      confirmLabel={pending.action === 'ignore' ? 'Ignorar' : pending.targets.length > 1 ? 'Tirar da fila' : 'Cancelar a revisão'}
       onCancel={() => setPending(null)}
       onConfirm={() => {
         const { targets, action, done } = pending;
@@ -143,8 +157,8 @@ export function usePullActions() {
     >
       {pending.action === 'ignore' ? (
         <>
-          Elas saem da fila e da lista principal e não voltam nas próximas sincronizações.{running && ' A revisão em andamento será cancelada.'} Nada muda no GitHub. Para desfazer, use “Restaurar” na
-          aba Ignoradas.
+          {pending.targets.length > 1 ? 'Elas saem' : 'Ela sai'} da fila e da lista e não {pending.targets.length > 1 ? 'voltam' : 'volta'} nas próximas sincronizações.
+          {running && ' A revisão em andamento será cancelada.'} Nada muda no GitHub. Para desfazer, filtre por Situação “Ignorada” e use “Restaurar”.
         </>
       ) : (
         <>
@@ -154,5 +168,5 @@ export function usePullActions() {
     </ConfirmDialog>
   );
 
-  return { busy, note, request, items, bulk, dialog };
+  return { busy, note, failed, request, items, bulk, dialog };
 }
