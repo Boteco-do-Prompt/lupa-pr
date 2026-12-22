@@ -605,6 +605,37 @@ test('GitHub falhando com pedido manual na fila não vira laço: espera crescent
   }
 });
 
+test('gh sem login vira GitHub desconectado, sem mandar para o terminal, e volta sozinho quando a conta aparece', async () => {
+  const t = setup();
+  try {
+    t.hub.failApi = (path) => (path === 'user' ? 'To get started with GitHub CLI, please run:  gh auth login' : null);
+    await t.cycle();
+    assert.equal(t.service.status.state, 'disconnected');
+    assert.equal(t.service.status.message, 'GitHub sem login. Conecte a sua conta em Conta GitHub.');
+    assert.equal(t.service.state().github.state, 'logged-out');
+    t.hub.failApi = () => null;
+    await t.cycle();
+    assert.equal(t.service.status.state, 'idle');
+    assert.equal(t.service.state().github.state, 'connected');
+    assert.equal(t.rounds().length, 1);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('gh antigo demais aparece como erro no Painel em vez de só no registro', async () => {
+  const t = setup();
+  try {
+    t.hub.failApi = (path) => (path.includes('/reviews') ? 'unknown flag: --jq\n\nUsage:  gh api <endpoint> [flags]' : null);
+    await t.cycle();
+    assert.equal(t.service.status.state, 'error');
+    assert.match(t.service.status.message, /gh.* é antigo demais\. Atualize o gh para a versão 2\.45/);
+    assert.equal(t.rounds().length, 0);
+  } finally {
+    t.cleanup();
+  }
+});
+
 test('falha ao reler a PR de um pedido manual espera 5 minutos em vez de tentar de novo na hora', async () => {
   const t = setup();
   try {

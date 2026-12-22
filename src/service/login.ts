@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { isOutdatedGh, MISSING_GH, OUTDATED_GH } from './github.ts';
 import { toolPath } from './process.ts';
 
 export const DEVICE_URL = 'https://github.com/login/device';
@@ -11,7 +12,7 @@ export type LoginFlow = { code: string; url: string; done: Promise<boolean>; can
 
 export function startGithubLogin(timeoutMs = 15 * 60_000): Promise<LoginFlow> {
   return new Promise((resolve, reject) => {
-    const child = spawn('gh', ['auth', 'login', '--hostname', 'github.com', '--git-protocol', 'https', '--web', '--skip-ssh-key'], {
+    const child = spawn('gh', ['auth', 'login', '--hostname', 'github.com', '--git-protocol', 'https', '--web'], {
       env: { ...process.env, PATH: toolPath(), GH_BROWSER: 'true', BROWSER: 'true', GH_PROMPT_DISABLED: '1', NO_COLOR: '1' },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -21,7 +22,7 @@ export function startGithubLogin(timeoutMs = 15 * 60_000): Promise<LoginFlow> {
     const done = new Promise<boolean>((finish) => {
       child.on('close', (code) => {
         clearTimeout(timer);
-        if (!announced) reject(Error(output.trim().split('\n').at(-1) || 'Não foi possível iniciar o login do GitHub.'));
+        if (!announced) reject(Error(isOutdatedGh(output) ? OUTDATED_GH : output.trim().split('\n').at(-1) || 'Não foi possível iniciar o login do GitHub.'));
         finish(code === 0);
       });
     });
@@ -36,7 +37,7 @@ export function startGithubLogin(timeoutMs = 15 * 60_000): Promise<LoginFlow> {
     child.stdout.on('data', read);
     child.stderr.on('data', read);
     child.stdin.on('error', () => undefined);
-    child.on('error', () => reject(Error('GitHub CLI (gh) não encontrado. Instale o gh.')));
+    child.on('error', () => reject(Error(MISSING_GH)));
     child.stdin.end('\n');
   });
 }

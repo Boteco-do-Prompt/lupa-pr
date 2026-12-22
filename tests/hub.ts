@@ -74,6 +74,9 @@ function updatedAt(p: FakePull) {
   return new Date(Date.parse('2026-12-15T00:00:00Z') + p.head.charCodeAt(0) * 60_000 + (p.state === 'open' ? 0 : 1_000) + (p.draft ? 2_000 : 0)).toISOString();
 }
 
+const lines = (items: unknown[]) => items.map((item) => JSON.stringify(item) + '\n').join('');
+const paginated = (args: string[], items: string) => args.includes('--paginate') && args[args.indexOf('--jq') + 1] === items && !args.includes('--slurp');
+
 export function fakeGh(hub: FakeHub, clock: () => Date): Runner {
   return async (command, args, options) => {
     if (command !== 'gh') throw new CommandError('MISSING_TOOL');
@@ -126,10 +129,10 @@ export function fakeGh(hub: FakeHub, clock: () => Date): Runner {
         }));
       return JSON.stringify({ total_count: items.length, incomplete_results: false, items });
     }
-    if (path.startsWith('user/orgs')) return JSON.stringify([[{ login: 'time' }], [{ login: 'outra-org' }]]);
+    if (path.startsWith('user/orgs')) return lines([{ login: 'time' }, { login: 'outra-org' }]);
     const listMatch = /^repos\/([\w.-]+\/[\w.-]+)\/(labels|assignees)\?per_page=100$/.exec(path);
-    if (listMatch) return JSON.stringify([listMatch[2] === 'labels' ? [{ name: 'backend' }, { name: `só-${listMatch[1]}` }] : [{ login: 'eu' }, { login: 'outra' }]]);
-    if (path.startsWith('user/repos')) return JSON.stringify([[{ full_name: 'time/app' }, { full_name: 'time/outro' }, { full_name: 'time/velho', archived: true }]]);
+    if (listMatch) return lines(listMatch[2] === 'labels' ? [{ name: 'backend' }, { name: `só-${listMatch[1]}` }] : [{ login: 'eu' }, { login: 'outra' }]);
+    if (path.startsWith('user/repos')) return lines([{ full_name: 'time/app' }, { full_name: 'time/outro' }, { full_name: 'time/velho', archived: true }]);
     const pullMatch = /^repos\/([\w.-]+\/[\w.-]+)\/pulls\/(\d+)$/.exec(path);
     const reviewMatch = /^repos\/([\w.-]+\/[\w.-]+)\/pulls\/(\d+)\/reviews(\?per_page=100)?$/.exec(path);
     if (pullMatch) {
@@ -156,11 +159,9 @@ export function fakeGh(hub: FakeHub, clock: () => Date): Runner {
       });
     }
     if (reviewMatch && reviewMatch[3]) {
-      assert.ok(args.includes('--paginate') && args.includes('--slurp'));
+      assert.ok(paginated(args, '.[]'));
       const key = `${reviewMatch[1]}#${reviewMatch[2]}`;
-      return JSON.stringify([
-        (hub.reviews[key] ?? []).map((r) => ({ id: r.id, user: { login: r.user }, state: r.state, body: r.body, commit_id: r.commit, submitted_at: r.at })),
-      ]);
+      return lines((hub.reviews[key] ?? []).map((r) => ({ id: r.id, user: { login: r.user }, state: r.state, body: r.body, commit_id: r.commit, submitted_at: r.at })));
     }
     if (reviewMatch) {
       const body = JSON.parse(options?.input ?? '{}');
@@ -178,8 +179,8 @@ export function fakeGh(hub: FakeHub, clock: () => Date): Runner {
       return JSON.stringify({ files: filesOf(hub.diffs[compareMatch[3]!] ?? sampleDiff) });
     }
     if (/\/commits\/[0-9a-f]{40}\/check-runs/.test(path)) {
-      assert.ok(args.includes('--paginate') && args.includes('--slurp'));
-      return JSON.stringify([{ total_count: hub.checkRuns.length, check_runs: hub.checkRuns }]);
+      assert.ok(paginated(args, '.check_runs[]'));
+      return lines(hub.checkRuns);
     }
     if (/\/commits\/[0-9a-f]{40}\/status$/.test(path)) return JSON.stringify({ state: 'pending', statuses: hub.statuses });
     if (path.includes('/contents/AGENTS.md')) return 'Sempre verifique cálculos.';

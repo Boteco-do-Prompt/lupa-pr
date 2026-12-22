@@ -21,7 +21,7 @@ const stateTitle: Record<ServiceState, string> = {
   reviewing: 'Revisando uma PR',
   paused: 'Revisão automática pausada',
   error: 'Não foi possível verificar suas PRs',
-  disconnected: 'GitHub desconectado do app',
+  disconnected: 'GitHub desconectado',
   'off-hours': 'Fora do horário de revisão',
 };
 

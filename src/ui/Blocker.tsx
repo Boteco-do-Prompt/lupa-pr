@@ -41,7 +41,7 @@ function stoppedQueue({ status, settings, github, overview }: UiState, manual: b
       tone: 'warn',
       icon: <KeyRound className="size-4" />,
       title: 'GitHub desconectado',
-      text: 'Nada é revisado até você conectar a conta do gh.',
+      text: 'Nada é revisado até você conectar a sua conta do GitHub.',
       action: { label: 'Conectar', run: () => go(['account']) },
     };
   if (settings.paused)

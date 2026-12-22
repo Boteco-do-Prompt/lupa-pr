@@ -12,7 +12,9 @@ const MAX_INSTRUCTION_CHARS = 8000;
 const SHA = /^[0-9a-f]{40}$/;
 const SEARCH_PAGE = 100;
 const MAX_SEARCH_PAGES = 3;
-const MAX_REVIEW_PAGES = 10;
+const MAX_REVIEWS = 1000;
+export const MISSING_GH = 'GitHub CLI (gh) não encontrado. Instale o gh.';
+export const OUTDATED_GH = 'O GitHub CLI (gh) desta máquina é antigo demais. Atualize o gh para a versão 2.45 ou mais nova.';
 
 const count = z.number().int().nonnegative().nullable().optional().transform((n) => n ?? null);
 
@@ -54,17 +56,15 @@ const searchSchema = z.object({
   ),
 });
 
-const reviewPagesSchema = z.array(
-  z.array(
-    z.object({
-      id: z.number(),
-      user: z.object({ login: z.string() }).nullable(),
-      state: z.string(),
-      body: z.string().nullable().optional(),
-      commit_id: z.string().nullable().optional(),
-      submitted_at: z.string().nullable().optional(),
-    }),
-  ),
+const reviewsSchema = z.array(
+  z.object({
+    id: z.number(),
+    user: z.object({ login: z.string() }).nullable(),
+    state: z.string(),
+    body: z.string().nullable().optional(),
+    commit_id: z.string().nullable().optional(),
+    submitted_at: z.string().nullable().optional(),
+  }),
 );
 
 const compareSchema = z.object({
@@ -88,15 +88,11 @@ const rateSchema = z.object({
 
 const checkRunsSchema = z.array(
   z.object({
-    check_runs: z.array(
-      z.object({
-        id: z.number(),
-        name: z.string(),
-        status: z.string(),
-        conclusion: z.string().nullable().optional(),
-        html_url: z.string().nullable().optional(),
-      }),
-    ),
+    id: z.number(),
+    name: z.string(),
+    status: z.string(),
+    conclusion: z.string().nullable().optional(),
+    html_url: z.string().nullable().optional(),
   }),
 );
 
@@ -154,6 +150,11 @@ export class GitHub {
     }
   }
 
+  private async list(path: string, items = '.[]'): Promise<unknown[]> {
+    const out = await this.api(path, ['--paginate', '--jq', items]);
+    return out.split('\n').filter((line) => line.trim()).map((line) => JSON.parse(line));
+  }
+
   async viewer(): Promise<string> {
     const data = z.object({ login: z.string() }).parse(JSON.parse(await this.api('user')));
     return data.login;
@@ -190,12 +191,12 @@ export class GitHub {
   async checks(repo: string, sha: string): Promise<Omit<CheckRun, 'ignored'>[]> {
     checkRepo(repo);
     if (!/^[0-9a-f]{40}$/.test(sha)) throw Error('INVALID_SHA');
-    const [runsOut, statusOut] = await Promise.all([
-      this.api(`repos/${repo}/commits/${sha}/check-runs?per_page=100`, ['--paginate', '--slurp']),
+    const [checkRuns, statusOut] = await Promise.all([
+      this.list(`repos/${repo}/commits/${sha}/check-runs?per_page=100`, '.check_runs[]'),
       this.api(`repos/${repo}/commits/${sha}/status`),
     ]);
     const latest = new Map<string, { id: number; name: string; status: string; conclusion?: string | null; html_url?: string | null }>();
-    for (const run of checkRunsSchema.parse(JSON.parse(runsOut)).flatMap((page) => page.check_runs)) {
+    for (const run of checkRunsSchema.parse(checkRuns)) {
       const current = latest.get(run.name);
       if (!current || run.id > current.id) latest.set(run.name, run);
     }
@@ -206,11 +207,9 @@ export class GitHub {
 
   async reviews(ref: PullRef, login: string): Promise<GithubReview[]> {
     const repo = checkRepo(ref.repo);
-    const out = await this.api(`repos/${repo}/pulls/${ref.number}/reviews?per_page=100`, ['--paginate', '--slurp']);
-    const pages = reviewPagesSchema.parse(JSON.parse(out)).slice(0, MAX_REVIEW_PAGES);
+    const reviews = reviewsSchema.parse((await this.list(`repos/${repo}/pulls/${ref.number}/reviews?per_page=100`)).slice(0, MAX_REVIEWS));
     const wanted = login.toLowerCase();
-    return pages
-      .flat()
+    return reviews
       .filter((r) => r.user?.login.toLowerCase() === wanted && r.state !== 'PENDING')
       .map((r) => ({
         id: r.id,
@@ -261,15 +260,14 @@ export class GitHub {
   }
 
   async repositories(): Promise<string[]> {
-    const out = await this.api('user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member', ['--paginate', '--slurp']);
-    const pages = z.array(z.array(z.object({ full_name: z.string(), archived: z.boolean().optional() }))).parse(JSON.parse(out));
-    return pages.flat().filter((r) => !r.archived && REPO.test(r.full_name)).map((r) => r.full_name);
+    const items = await this.list('user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member');
+    const repos = z.array(z.object({ full_name: z.string(), archived: z.boolean().optional() })).parse(items);
+    return repos.filter((r) => !r.archived && REPO.test(r.full_name)).map((r) => r.full_name);
   }
 
   private async names(path: string, field: 'login' | 'name'): Promise<string[]> {
-    const out = await this.api(path, ['--paginate', '--slurp']);
-    const pages = z.array(z.array(z.record(z.string(), z.unknown()))).parse(JSON.parse(out));
-    return pages.flat().map((item) => item[field]).filter((v): v is string => typeof v === 'string' && !!v);
+    const items = z.array(z.record(z.string(), z.unknown())).parse(await this.list(path));
+    return items.map((item) => item[field]).filter((v): v is string => typeof v === 'string' && !!v);
   }
 
   organizations() {
@@ -369,19 +367,24 @@ export class GitHub {
 
 export class GitHubError extends Error {
   constructor(
-    readonly code: 'AUTH' | 'MISSING_GH' | 'RATE_LIMIT' | 'NOT_FOUND' | 'UNPROCESSABLE' | 'REMOTE',
+    readonly code: 'AUTH' | 'MISSING_GH' | 'OUTDATED_GH' | 'RATE_LIMIT' | 'NOT_FOUND' | 'UNPROCESSABLE' | 'REMOTE',
     message: string,
   ) {
     super(message);
   }
 }
 
+export function isOutdatedGh(output: string) {
+  return /^unknown (shorthand )?(flag|command)/m.test(output);
+}
+
 function translate(error: unknown): Error {
   if (!(error instanceof CommandError)) return error instanceof Error ? error : Error(String(error));
   const detail = error.detail;
-  if (error.code === 'MISSING_TOOL') return new GitHubError('MISSING_GH', 'GitHub CLI (gh) não encontrado. Instale o gh.');
+  if (error.code === 'MISSING_TOOL') return new GitHubError('MISSING_GH', MISSING_GH);
+  if (isOutdatedGh(detail)) return new GitHubError('OUTDATED_GH', OUTDATED_GH);
   if (/auth login|not logged|401|Bad credentials|authentication/i.test(detail))
-    return new GitHubError('AUTH', 'Entre no GitHub pelo terminal com: gh auth login');
+    return new GitHubError('AUTH', 'GitHub sem login. Conecte a sua conta em Conta GitHub.');
   if (/rate limit|HTTP 403.*limit|HTTP 429/i.test(detail))
     return new GitHubError('RATE_LIMIT', 'Limite de uso da API do GitHub atingido. Nova tentativa em breve.');
   if (/HTTP 404|Not Found/i.test(detail)) return new GitHubError('NOT_FOUND', 'Não encontrado no GitHub.');

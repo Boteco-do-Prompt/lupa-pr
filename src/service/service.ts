@@ -187,7 +187,7 @@ const providerKey = (id: ProviderId) => `provider:${id}`;
 const hasModel = (models: readonly string[], model: string) => models.includes(model) || models.includes(model + ':latest');
 const confirmFirst = (agents: AgentSetting[], id: string) => [...agents.filter((a) => a.id === id), ...agents.filter((a) => a.id !== id)];
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
-const fatal = (error: unknown) => error instanceof GitHubError && (error.code === 'AUTH' || error.code === 'RATE_LIMIT' || error.code === 'MISSING_GH');
+const fatal = (error: unknown) => error instanceof GitHubError && (error.code === 'AUTH' || error.code === 'RATE_LIMIT' || error.code === 'MISSING_GH' || error.code === 'OUTDATED_GH');
 
 
 export type ServiceDeps = {
@@ -1538,8 +1538,8 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       this.lastFailure = null;
     } catch (error) {
       const message = errorText(error);
-      if (error instanceof GitHubError && (error.code === 'AUTH' || error.code === 'MISSING_GH'))
-        this.account = { ...this.account, state: error.code === 'AUTH' ? 'logged-out' : 'missing-gh', login: null };
+      const disconnected = error instanceof GitHubError && (error.code === 'AUTH' || error.code === 'MISSING_GH');
+      if (disconnected) this.account = { ...this.account, state: error.code === 'AUTH' ? 'logged-out' : 'missing-gh', login: null };
       let text = message;
       if (error instanceof GitHubError && error.code === 'RATE_LIMIT') {
         const reset = (await this.github.rateReset('search')) ?? (await this.github.rateReset('core'));
@@ -1550,7 +1550,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       this.failures++;
       if (text !== this.lastFailure) this.store.log('error', text);
       this.lastFailure = text;
-      this.setStatus({ state: 'error', message: text, lastCheck: this.now().toISOString(), current: null });
+      this.setStatus({ state: disconnected ? 'disconnected' : 'error', message: text, lastCheck: this.now().toISOString(), current: null });
     }
   }
 
