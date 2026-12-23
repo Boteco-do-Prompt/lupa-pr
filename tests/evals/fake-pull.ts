@@ -15,7 +15,7 @@ export function readTree(name: string): Record<string, string> {
   return Object.fromEntries(
     files.map((entry) => {
       const path = join(entry.parentPath, entry.name);
-      return [path.slice(root.length + 1).split(sep).join('/'), readFileSync(path, 'utf8')] as const;
+      return [path.slice(root.length + 1).split(sep).join('/'), readFileSync(path, 'utf8').replaceAll('\r\n', '\n')] as const;
     }),
   );
 }

@@ -397,7 +397,7 @@ function Findings({ round, editable, onEdit, onRemove }: { round: RoundDetail; e
             ]
           : []
       }
-      empty="O agente não encontrou problemas."
+      empty={round.scope === 'replies' ? 'Nenhum apontamento continua pendente.' : 'O agente não encontrou problemas.'}
       columns={[
         { key: 'severity', header: 'Severidade', sortable: true, className: 'align-top!', render: (f) => <SeverityBadge severity={f.severity} /> },
         {

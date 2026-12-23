@@ -4,6 +4,7 @@ import type { RemoteFile } from './diff.ts';
 import type { SearchHit } from './discovery.ts';
 import { CommandError, type Runner } from './process.ts';
 import type { CheckBucket, CheckRun, GithubDetails, GithubReview, PullRequest } from './types.ts';
+import type { TreeFile } from './usages.ts';
 import type { ReviewPayload } from './review.ts';
 
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -192,6 +193,8 @@ export function parsePullUrl(url: string) {
 }
 
 export type PullRef = { repo: string; number: number };
+
+const BLOBS_PER_QUERY = 50;
 
 export class GitHub {
   constructor(private readonly run: Runner) {}
@@ -432,6 +435,20 @@ export class GitHub {
       const blob = repository[`f${i}`];
       return blob?.text && !blob.isBinary ? [{ path, text: blob.text }] : [];
     });
+  }
+
+  async tree(repo: string, sha: string, signal?: AbortSignal): Promise<TreeFile[]> {
+    if (!SHA.test(sha)) throw Error('INVALID_SHA');
+    const out = await this.api(`repos/${checkRepo(repo)}/git/trees/${sha}?recursive=1`, ['--jq', '.tree[] | select(.type == "blob") | "\\(.size)\\t\\(.path)"'], undefined, signal);
+    return out
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => ({ size: Number(line.slice(0, line.indexOf('\t'))), path: line.slice(line.indexOf('\t') + 1) }));
+  }
+
+  async manyBlobs(repo: string, sha: string, paths: readonly string[], signal?: AbortSignal): Promise<RemoteBlob[]> {
+    const batches = Array.from({ length: Math.ceil(paths.length / BLOBS_PER_QUERY) }, (_, i) => paths.slice(i * BLOBS_PER_QUERY, (i + 1) * BLOBS_PER_QUERY));
+    return (await Promise.all(batches.map((batch) => this.blobs(repo, sha, batch, signal)))).flat();
   }
 
   async instructions(repo: string, ref: string): Promise<string> {

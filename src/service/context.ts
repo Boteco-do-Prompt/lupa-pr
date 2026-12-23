@@ -11,7 +11,7 @@ export type RemoteCommit = { title: string; body: string; merge: boolean };
 export type RemoteConversation = { commits: RemoteCommit[]; issues: RemoteIssue[]; comments: RemoteComment[]; threads: RemoteThread[] };
 export type RemoteBlob = { path: string; text: string };
 
-export type ContextSection = { title: string; unit: [one: string, many: string]; items: string[]; note?: string };
+export type ContextSection = { kind?: 'usages' | 'similar'; title: string; unit: [one: string, many: string]; items: string[]; note?: string };
 export type ReviewContext = { intent: ContextSection[]; code: ContextSection[] };
 
 export const MAX_CONTEXT_FILES = 30;

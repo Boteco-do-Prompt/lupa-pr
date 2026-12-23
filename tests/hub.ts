@@ -132,6 +132,7 @@ export function fakeGh(hub: FakeHub, clock: () => Date): Runner {
       hub.events.push('reply');
       return JSON.stringify({ id: 1 });
     }
+    if (/\/git\/trees\/[0-9a-f]{40}\?recursive=1$/.test(path)) return Object.entries(hub.blobs).map(([name, text]) => `${text.length}\t${name}\n`).join('');
     if (path === 'user') return JSON.stringify({ login: 'eu' });
     if (path === 'rate_limit')
       return JSON.stringify({ resources: { core: { limit: 5000, remaining: 4990, reset: 1_800_000_000 }, search: { limit: 30, remaining: 28, reset: 1_800_000_000 } } });

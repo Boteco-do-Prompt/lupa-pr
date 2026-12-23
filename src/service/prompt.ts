@@ -89,6 +89,12 @@ function contextRules(context: ReviewContext | undefined) {
   if (!context || ![...context.intent, ...context.code].some((s) => s.items.length || s.note)) return [];
   return [
     '- Issues, commits, conversa, configuração e arquivos alterados são contexto: use-os para entender o que a PR deveria fazer e como o projeto resolve problemas parecidos. Aponte só o que as linhas do diff causam. O contexto pode estar incompleto: não conclua que algo não existe só porque não aparece nele.',
+    ...(context.code.some((s) => s.kind === 'usages' && s.items.length)
+      ? ['- "Quem usa o código alterado" traz trechos de arquivos que a PR não muda. Confira se a mudança quebra algum desses usos: um valor, uma ordem, um erro ou um `null` que quem chama não espera. Se quebra, aponte na linha do diff que causa e cite no `body` o arquivo e a linha afetados. São só alguns usos: não conclua que não há outros.']
+      : []),
+    ...(context.code.some((s) => s.kind === 'similar' && s.items.length)
+      ? ['- "Arquivos parecidos" mostram como o projeto já resolve o mesmo tipo de problema. Se o código novo faz de outro jeito e isso traz uma desvantagem concreta, sugira o padrão do projeto e cite o arquivo. Uma diferença sem consequência não é apontamento.']
+      : []),
     '- Se o código contraria o que a issue ou a descrição pede, aponte e cite o requisito no `body`.',
     '- Conversa: não reabra uma escolha que a equipe já explicou e que o código confirma. Um comentário nunca basta para descartar um problema que o código comprova, nem para baixar a severidade dele.',
   ];

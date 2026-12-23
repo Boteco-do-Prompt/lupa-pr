@@ -1,6 +1,6 @@
 import { confirmFirst, type AgentRegistry } from './agent-registry.ts';
 import { redact, runRanked, type AgentExecutor } from './agents.ts';
-import { codeSections, contextSummary, filesToRead, intentSections, type RemoteConversation, type ReviewContext } from './context.ts';
+import { codeSections, contextSummary, filesToRead, intentSections, type ContextSection, type RemoteBlob, type RemoteConversation, type ReviewContext } from './context.ts';
 import { compareSnapshots, focusRanges, hasRelevantChange, pathMatcher, prepareDiff, restrictDiff, rightSideLines, snapshotFromDiff, type Snapshot } from './diff.ts';
 import type { Baseline } from './eligibility.ts';
 import { GitHub, GitHubError, isFatal, type PullRef } from './github.ts';
@@ -30,6 +30,7 @@ import type { SnapshotReader } from './snapshots.ts';
 import { prKey, Store } from './store.ts';
 import { count, errorText } from './text.ts';
 import type { AgentAttempt, AgentSetting, CheckRun, Decision, PreparedFinding, PullRequest, ReplyOutcome, RepoOverrides, RoundDetail, RoundEdits, ServiceStatus, Settings, ThreadReply } from './types.ts';
+import { neighborhood, neighborSections, worthSearching } from './usages.ts';
 
 export const REVIEW_STATE: Record<Decision, string> = { APPROVE: 'APPROVED', REQUEST_CHANGES: 'CHANGES_REQUESTED', COMMENT: 'COMMENTED' };
 
@@ -210,6 +211,7 @@ export class Reviewer {
     posted: ReturnType<Store['postedFindings']>,
     notes: string[],
     signal: AbortSignal,
+    ignored?: (path: string) => boolean,
   ): Promise<{ context: ReviewContext; answers: AnsweredThread[] }> {
     const key = prKey(pull.repo, pull.number);
     const optional = async <T>(what: string, read: Promise<T>, fallback: T) => {
@@ -228,8 +230,16 @@ export class Reviewer {
     const answers = answeredThreads(conversation, pull.author, viewer, posted);
     const { files, manifests } = filesToRead(diff, answers);
     const blobs = await optional('os arquivos alterados por inteiro', this.github.blobs(pull.repo, pull.headSha, [...files, ...manifests], signal), []);
-    const context = { intent: intentSections(conversation, pull, new Set(answers.map((a) => a.threadId))), code: codeSections(blobs, diff, answers) };
+    const neighbors = ignored ? await optional('os arquivos que usam o código alterado', this.neighbors(pull, diff, blobs, ignored, signal), []) : [];
+    const context = { intent: intentSections(conversation, pull, new Set(answers.map((a) => a.threadId))), code: [...codeSections(blobs, diff, answers), ...neighbors] };
     return { context, answers };
+  }
+
+  private async neighbors(pull: PullRequest, diff: string, blobs: readonly RemoteBlob[], ignored: (path: string) => boolean, signal: AbortSignal): Promise<ContextSection[]> {
+    const heads = new Map(blobs.map((b) => [b.path, b.text]));
+    if (!worthSearching(diff, heads)) return [];
+    const around = neighborhood(diff, heads, await this.github.tree(pull.repo, pull.headSha, signal), ignored);
+    return neighborSections(around, await this.github.manyBlobs(pull.repo, pull.headSha, around.candidates, signal));
   }
 
   private carriedFindings(scope: Scope | null, findings: PreparedFinding[], dropped: ReadonlySet<string>): PreparedFinding[] {
@@ -418,7 +428,7 @@ export class Reviewer {
           : undefined;
         const repositoryInstructions = await this.github.instructions(pull.repo, pull.baseRef);
         step('Lendo o contexto da PR');
-        const { context, answers } = await this.reviewContext(pull, diff.text, posted, notes, plan.signal);
+        const { context, answers } = await this.reviewContext(pull, diff.text, posted, notes, plan.signal, ignored);
         step(contextSummary(context));
         if (answers.length) step(`Avaliando ${count(answers.length, 'resposta a um apontamento', 'respostas a apontamentos')}`);
         const underTalk = new Set(answers.map((a) => a.fingerprint));

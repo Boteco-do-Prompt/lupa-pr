@@ -28,6 +28,7 @@ flowchart LR
   - `context.ts`: o contexto da PR além do diff: o que é lido, o que é filtrado, os limites de tamanho e o ajuste por provedor (ver Contexto da PR);
   - `replies.ts`: as respostas aos apontamentos publicados: quais conversas avaliar, o veredito e o texto enviado (ver Respostas aos apontamentos);
   - `outcomes.ts`: o desfecho de cada apontamento e os números da tela Resultados (ver Resultados);
+  - `usages.ts`: quem usa o código alterado e os arquivos parecidos com os novos (ver Usos e arquivos parecidos);
   - `languages.ts`: as linguagens com guia próprio, as extensões e os arquivos de configuração de cada uma;
   - `github.ts`: busca de PRs, detalhes da PR, diff, contexto da PR (commits, issues, conversa e arquivos, por GraphQL), comparação entre commits, suas revisões na PR, checks do commit, instruções, repositórios, organizações, labels e pessoas (para as listas de escolha), escopos do token, limites da API, estado do login e envio do review pelo `gh`;
   - `login.ts`: fluxo de dispositivo do `gh auth login --web`;
@@ -116,7 +117,7 @@ Ficam em `~/.config/lupa-pr/lupa.db`. Na primeira abertura, se existir o banco d
   - `skip_sha` (commit cuja execução o usuário cancelou) e `settled_sha` (commit já analisado antes de uma limpeza do histórico).
 - `rounds`: uma linha por rodada, com:
   - estado: `running`, `pending`, `simulated`, `published`, `failed`, `discarded` ou `cancelled`;
-  - gatilho (`auto` ou `manual`), escopo (`full` ou `incremental`), `base_sha` e `scope_files` do incremental, `steps` (etapas com início e fim) e `github_review_id` (a revisão publicada no GitHub);
+  - gatilho (`auto` ou `manual`), escopo (`full`, `incremental` ou `replies`), `base_sha` e `scope_files` do incremental, `steps` (etapas com início e fim) e `github_review_id` (a revisão publicada no GitHub);
   - decisão, resumo, corpo e payload;
   - agente, duração, tentativas, notas e marca de edição;
   - `replies`, em JSON: as respostas avaliadas na rodada, com o veredito, o texto e o resultado do envio (ver Respostas aos apontamentos).
@@ -178,7 +179,7 @@ Se o ciclo inteiro falhar (sem login no `gh`, sem rede, limite da API), a próxi
 
 ## Contexto da PR
 
-O diff mostra o que mudou, mas não o que a PR deveria fazer nem como o projeto já resolve o mesmo problema. Antes de montar o prompt, `reviewContext` faz duas consultas GraphQL. A conversa vem primeiro, porque os arquivos com respostas a avaliar também são lidos, mesmo fora do diff. Cada uma custa 1 ponto dos 5.000 por hora da API GraphQL e o resultado fica só na memória:
+O diff mostra o que mudou, mas não o que a PR deveria fazer nem como o projeto já resolve o mesmo problema. Antes de montar o prompt, `reviewContext` consulta o GitHub: a conversa, os arquivos alterados e, por último, os arquivos em volta deles. A conversa vem primeiro, porque os arquivos com respostas a avaliar também são lidos, mesmo fora do diff. São até 6 consultas GraphQL, de 1 ponto cada dos 5.000 por hora, e uma à API REST. O resultado fica só na memória:
 
 | Parte | De onde vem | Filtros e limites |
 | --- | --- | --- |
@@ -187,6 +188,8 @@ O diff mostra o que mudou, mas não o que a PR deveria fazer nem como o projeto 
 | Conversa | comentários, revisões com texto e conversas por linha, com a situação de cada uma | Sem robôs, comentários ocultos e quem não tem vínculo com o repositório (o autor da PR sempre entra) |
 | Arquivos alterados | o conteúdo no commit da PR, até 30 | Só os editados e não ignorados: um arquivo novo já está inteiro no diff |
 | Configuração | os arquivos das linguagens do diff, na raiz (`languages.ts`) | 4 mil caracteres cada |
+| Quem usa o código alterado | arquivos que a PR não muda (ver Usos e arquivos parecidos) | Até 8 arquivos, com 6 linhas em volta de até 3 usos |
+| Arquivos parecidos | os que lembram os arquivos que a PR cria | Até 3, com até 5 mil caracteres cada |
 
 Decisões:
 
@@ -198,7 +201,23 @@ Decisões:
 - **O limite depende do agente.** `promptForProvider` monta o prompt para cada candidato do ranking: até 100 mil caracteres de contexto no Claude Code e no Codex; no Ollama, só o que ainda cabe em 64 mil caracteres de prompt, porque a janela dele está fixa em 32 mil tokens. Issues, commits e conversa têm prioridade sobre os arquivos, e o prompt diz quantos itens ficaram de fora.
 - **Falha não impede a revisão.** Se uma consulta falhar, a rodada segue sem aquela parte, com o motivo no registro e em Limitações.
 
-O que ainda não é lido: quem usa o código alterado em outros arquivos, arquivos parecidos que mostrariam o padrão do projeto e a configuração de subpacotes de um monorepo. A dificuldade é escolher os arquivos certos sem levar o repositório inteiro.
+O que ainda não é lido: a configuração de subpacotes de um monorepo e usos em outros repositórios.
+
+### Usos e arquivos parecidos
+
+Uma PR pode estar certa no diff e quebrar um arquivo que não aparece nele. `usages.ts` procura esses arquivos em quatro passos:
+
+1. **O que mudou.** Para cada linha alterada, acha a função, o método, a classe ou a constante exportada em volta dela, no arquivo já com a PR. Definições removidas ou renomeadas entram; as novas, as privadas e as de testes não, porque ninguém de fora as usa.
+2. **Onde procurar.** Lê a lista de arquivos do repositório no commit da PR e escolhe até 200 da mesma linguagem, dos mais próximos aos mais distantes dos alterados. Ficam de fora os gerados, os ignorados pela configuração e os maiores que 80 KB.
+3. **O que conta como uso.** Uma linha com o nome conta se o arquivo importa o módulo alterado ou se o nome é próprio, como `listByCustomer`. Um nome comum, como `total`, só conta com a importação. Um nome próprio que aparece em mais de 12 arquivos também passa a exigir a importação.
+4. **O que mostrar.** Primeiro os arquivos que usam mais símbolos e importam o módulo; os testes ficam por último.
+
+Os arquivos parecidos vêm dos mesmos 200: nomes com palavras em comum, de preferência na mesma pasta (`cancel-payment.ts` para um `refund-payment.ts` novo).
+
+- **Por que não a busca de código do GitHub.** Ela olha só a branch padrão, aceita 10 consultas por minuto e não cobre todo repositório: em 23/12/2026, não achou nada no repositório deste projeto.
+- **É uma busca por texto, não uma análise do código.** Pode perder um uso ou trazer um que é de outro objeto com o mesmo nome. Por isso o prompt diz que são só alguns usos, e a seção informa quando nem todos os arquivos foram olhados.
+- **Custo.** Em repositórios públicos com cerca de 1.700 arquivos de código, a leitura levou de 5 a 7 segundos. Se a PR não altera nada que outro arquivo possa usar nem cria arquivo, nada disso é lido.
+- **A rodada só de respostas não faz essa busca.**
 
 ## O que falta
 

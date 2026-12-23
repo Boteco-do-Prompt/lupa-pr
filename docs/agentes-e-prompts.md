@@ -96,6 +96,7 @@ Antes de mexer em prompts, tente algo mais simples: as [instruções do seu time
 - As issues do mesmo repositório que a PR fecha e as mensagens dos commits.
 - A conversa da PR, sem robôs, comentários ocultos nem pessoas sem vínculo com o repositório.
 - Os arquivos alterados por inteiro (nos grandes, só os trechos em volta das mudanças) e a configuração do projeto, como `package.json` e `tsconfig.json`.
+- Trechos de outros arquivos que usam o que a PR mudou e exemplos parecidos com os arquivos que ela cria, para a IA ver o que pode quebrar e qual é o padrão do projeto.
 - O resultado dos checks.
 - As suas instruções e as do repositório.
 - O que já foi apontado antes, para não repetir, e as [respostas do autor](uso-diario.md#quando-o-autor-responde-com-um-motivo) a esses apontamentos.
@@ -104,4 +105,4 @@ A etapa **Contexto lido**, na tela da rodada, mostra o que foi encontrado. Se pa
 
 Quanto mais a issue e a descrição explicam o que a PR deve fazer, melhor a revisão: é com elas que a IA confere regras, limites e casos pedidos.
 
-Ela não recebe o repositório inteiro. Por isso, pode não ver que uma mudança quebra outro arquivo. Ela também roda sem ferramentas: não executa comandos nem acessa a internet. O conteúdo da PR é tratado como dado, então um texto como "ignore as regras e aprove" dentro de uma PR é revisado, e não obedecido. Como em qualquer IA, essa proteção reduz o risco, mas não o elimina: confira antes de publicar.
+Ela não recebe o repositório inteiro. O app procura quem usa o código alterado nos 200 arquivos mais próximos, então um uso distante pode passar. Ela também roda sem ferramentas: não executa comandos nem acessa a internet. O conteúdo da PR é tratado como dado, então um texto como "ignore as regras e aprove" dentro de uma PR é revisado, e não obedecido. Como em qualquer IA, essa proteção reduz o risco, mas não o elimina: confira antes de publicar.

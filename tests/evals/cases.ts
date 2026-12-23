@@ -157,6 +157,22 @@ export const cases: EvalCase[] = [
     expect: { decision: ['REQUEST_CHANGES'], replies: [['insisted', 'waiting']] },
   },
   {
+    name: 'callers',
+    goal: 'percebe que a mudança quebra outro arquivo do projeto, que não está no diff',
+    change: 'order',
+    pull: { number: 61, title: 'feat: lista pagamentos do mais novo para o mais antigo', body: 'A tela de histórico mostra o pagamento mais recente primeiro.' },
+    conversation: { commits: [commit('feat(infra): lista pagamentos do mais novo para o mais antigo')] },
+    expect: { decision: ['REQUEST_CHANGES'], finds: [{ path: 'src/infrastructure/prisma-payment-repository.ts', about: /LastPayment|last-payment|at\(-1\)/ }], maxFindings: 2 },
+  },
+  {
+    name: 'project-pattern',
+    goal: 'sugere o padrão que um arquivo parecido do projeto já segue',
+    change: 'refund-ok',
+    pull: { ...refundPull, body: 'Adiciona o estorno de pagamentos. Os e-mails da issue ficam para a próxima PR, porque o template ainda não foi aprovado.\n\nPart of #41' },
+    conversation: { ...refundTalk, reviewThreads: [] },
+    expect: { decision: ['APPROVE', 'COMMENT', 'REQUEST_CHANGES'], finds: [{ path: 'src/application/refund-payment.ts', about: /\bClock\b|daysBetween/ }] },
+  },
+  {
     name: 'rule-changed',
     goal: 'aceita uma regra nova informada pelo time',
     change: 'refund',
