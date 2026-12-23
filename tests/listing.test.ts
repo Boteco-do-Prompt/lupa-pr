@@ -36,7 +36,7 @@ test('situação: cada PR tem uma só, e a fila e a rodada pendente vêm antes d
     assert.equal(t.store.pull('time/web#4')!.situation, 'pending');
     await t.service.pullAction(['time/web#4'], 'disable');
     assert.equal(t.store.pull('time/web#4')!.situation, 'pending', 'rodada esperando você continua visível mesmo com a automação desligada');
-    t.service.discard(t.lastRound().id);
+    t.service.rounds.discard(t.lastRound().id);
     const discarded = t.store.pull('time/web#4')!;
     assert.deepEqual([discarded.situation, discarded.result], ['disabled', 'discarded']);
   } finally {
@@ -211,7 +211,7 @@ test('espaço por categoria soma o que cada grupo ocupa no banco', async () => {
   const t = many();
   try {
     await t.cycle();
-    const stats = t.store.stats();
+    const stats = t.store.storage.stats();
     assert.ok(stats.groupBytes, 'o SQLite do Node traz o dbstat');
     const sum = Object.values(stats.groupBytes!).reduce((a, b) => a + b, 0);
     assert.ok(sum > 0 && sum <= stats.bytes + stats.walBytes);

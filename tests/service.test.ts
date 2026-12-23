@@ -8,7 +8,8 @@ import { AgentError, claudeArgs, classify, codexArgs, parseRetryAt, relevantLine
 import { parsePullUrl } from '../src/service/github.ts';
 import { parseDeviceCode } from '../src/service/login.ts';
 import { effectiveSettings, normalizeOverrides, normalizeSettings, withinSchedule } from '../src/service/settings.ts';
-import { copyLegacyDatabase, Store } from '../src/service/store.ts';
+import { copyLegacyDatabase } from '../src/service/database.ts';
+import { Store } from '../src/service/store.ts';
 import type { AgentInfo, AgentSetting } from '../src/service/types.ts';
 import { blocker, diffWith, otherFileDiff, setup, SHA1, SHA2, SHA3, SHA4 } from './hub.ts';
 
@@ -28,7 +29,7 @@ test('o padrão “revisar antes de publicar” deixa a rodada pendente sem publ
     assert.equal(t.service.state().overview.pending, 1);
     assert.equal(t.store.pull('time/app#7')?.situation, 'pending');
     await t.cycle();
-    assert.equal(t.store.stats().rounds, 1, 'não revisa o mesmo commit duas vezes');
+    assert.equal(t.store.storage.stats().rounds, 1, 'não revisa o mesmo commit duas vezes');
   } finally {
     t.cleanup();
   }
@@ -40,16 +41,16 @@ test('o editor altera apontamentos e decisão e a publicação usa a versão edi
     await t.cycle();
     const id = t.lastRound().id;
     const [finding] = t.store.findings(id);
-    t.service.editRound(id, { summary: 'Resumo revisado por mim.', decision: 'COMMENT', findings: [{ id: finding!.id, severity: 'major', title: 'Cálculo suspeito' }] });
+    t.service.rounds.editRound(id, { summary: 'Resumo revisado por mim.', decision: 'COMMENT', findings: [{ id: finding!.id, severity: 'major', title: 'Cálculo suspeito' }] });
     const edited = t.store.round(id)!;
     assert.equal(edited.edited, true);
     assert.match(edited.body, /Resumo revisado por mim[\s\S]*Apenas comentários/);
-    await t.service.publish(id);
+    await t.service.rounds.publish(id);
     const sent = t.hub.submitted[0]!.body;
     assert.equal(sent.event, 'COMMENT');
     assert.match(JSON.stringify(sent.comments), /Cálculo suspeito/);
     assert.equal(t.store.round(id)!.status, 'published');
-    assert.throws(() => t.service.editRound(id, {}), /Só é possível editar/);
+    assert.throws(() => t.service.rounds.editRound(id, {}), /Só é possível editar/);
   } finally {
     t.cleanup();
   }
@@ -61,11 +62,11 @@ test('remover apontamento no editor e descartar rodada', async () => {
     await t.cycle();
     const id = t.lastRound().id;
     const [finding] = t.store.findings(id);
-    t.service.editRound(id, { decision: 'APPROVE', findings: [{ id: finding!.id, remove: true }] });
+    t.service.rounds.editRound(id, { decision: 'APPROVE', findings: [{ id: finding!.id, remove: true }] });
     assert.equal(t.store.findings(id).length, 0);
-    t.service.discard(id);
+    t.service.rounds.discard(id);
     assert.equal(t.store.round(id)!.status, 'discarded');
-    await assert.rejects(t.service.publish(id), /pendente ou simulada/);
+    await assert.rejects(t.service.rounds.publish(id), /pendente ou simulada/);
   } finally {
     t.cleanup();
   }
@@ -136,11 +137,11 @@ test('agente sem cota entra em pausa e o próximo do ranking assume', async () =
     const round = t.lastRound();
     assert.equal(round.agent, 'Codex');
     assert.deepEqual(round.attempts.map((a) => [a.agent, a.ok]), [['Claude Code', false], ['Codex', true]]);
-    const claude = t.service.agentInfos().find((a) => a.id === 'claude')!;
+    const claude = t.service.agents.agentInfos().find((a) => a.id === 'claude')!;
     assert.equal(claude.cooldownUntil, '2026-12-16T15:00:00.000Z');
     assert.equal(claude.available, false);
     t.tick(4 * 3_600_000);
-    assert.equal(t.service.agentInfos().find((a) => a.id === 'claude')!.available, true);
+    assert.equal(t.service.agents.agentInfos().find((a) => a.id === 'claude')!.available, true);
   } finally {
     t.cleanup();
   }
@@ -183,11 +184,11 @@ test('escopo “só selecionados” revisa apenas repositórios ligados e avisa 
   try {
     t.store.saveSettings({ repoScope: 'selected' });
     await t.cycle();
-    assert.equal(t.store.stats().rounds, 0);
+    assert.equal(t.store.storage.stats().rounds, 0);
     assert.deepEqual(t.service.status.unselectedPending, [{ repo: 'time/app', count: 1 }]);
     t.service.setReposEnabled(['time/app'], true);
     await t.cycle();
-    assert.equal(t.store.stats().rounds, 1);
+    assert.equal(t.store.storage.stats().rounds, 1);
     assert.equal(t.store.listRepos({ page: 1, pageSize: 25, filters: { enabled: 'yes' } }, 'selected').total, 1);
   } finally {
     t.cleanup();
@@ -234,7 +235,7 @@ test('descoberta: equipes, autores e labels', async () => {
     await t.cycle();
     assert.match(t.hub.queries[0]!, /user-review-requested:@me/);
     assert.ok(!t.hub.queries.some((q) => / review-requested:@me/.test(q)));
-    assert.equal(t.store.stats().rounds, 0, 'autor fora da lista');
+    assert.equal(t.store.storage.stats().rounds, 0, 'autor fora da lista');
     t.store.saveSettings({ discovery: { ...t.store.settings().discovery, team: true, authored: true, authors: [], labels: ['Backend'] } });
     await t.cycle();
     assert.ok(t.hub.queries.some((q) => q.includes('author:@me')));
@@ -286,10 +287,10 @@ test('limpeza de dados preserva o que já foi publicado', async () => {
     t.store.log('info', 'x');
     t.tick(40 * 86_400_000);
     assert.equal((await t.service.clearData('old-rounds', { days: 30 })).removed, 1);
-    assert.equal(t.store.stats().rounds, 0);
+    assert.equal(t.store.storage.stats().rounds, 0);
     assert.equal(t.store.postedFindings('time/app#7').size, 1, 'impressões digitais publicadas ficam');
     assert.ok((await t.service.clearData('logs')).removed >= 1);
-    assert.equal(t.store.stats().logs, 0, 'a limpeza de logs não registra uma linha nova');
+    assert.equal(t.store.storage.stats().logs, 0, 'a limpeza de logs não registra uma linha nova');
     await t.service.clearData('settings');
     assert.equal(t.store.settings().publishMode, 'review');
     assert.equal(t.store.settings().theme, 'system');
@@ -340,17 +341,17 @@ test('o banco da versão anterior é migrado sem perder rodadas', () => {
     assert.equal(store.postedFindings('a/b#1').size, 1);
     assert.equal(store.settings().publishMode, 'auto');
     assert.equal(store.listRepos({ page: 1, pageSize: 10 }, 'all').rows[0]?.name, 'a/b');
-    assert.deepEqual(store.promptsOf().filter((p) => p.kind !== 'focus').map((p) => [p.id, p.builtin]), [[1, 'review'], [2, 'confirm']]);
-    assert.equal(store.focuses().length, 16);
-    const enabled = Object.fromEntries(store.focuses().map((f) => [f.slug, f.enabled]));
+    assert.deepEqual(store.prompts.promptsOf().filter((p) => p.kind !== 'focus').map((p) => [p.id, p.builtin]), [[1, 'review'], [2, 'confirm']]);
+    assert.equal(store.prompts.focuses().length, 16);
+    const enabled = Object.fromEntries(store.prompts.focuses().map((f) => [f.slug, f.enabled]));
     assert.deepEqual([enabled.security, enabled.tests, enabled.readability, enabled['clean-code'], enabled.observability], [true, false, false, true, false]);
     assert.equal(store.settings().allowNits, true);
     assert.equal(store.db.prepare(`select count(*) as n from settings where key = 'focus'`).get()!.n, 0);
-    assert.equal(store.promptsOf('focus').length, 16);
+    assert.equal(store.prompts.promptsOf('focus').length, 16);
     assert.equal(store.round(1)?.promptName, null);
     store.close();
     const again = new Store(file);
-    assert.equal(again.stats().rounds, 1);
+    assert.equal(again.storage.stats().rounds, 1);
     again.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -469,21 +470,21 @@ test('prompts: criar, editar com histórico, restaurar e usar por repositório',
     requested: ['time/app#7', 'time/outro#9'],
   });
   try {
-    const builtin = t.service.promptDetail(1)!;
+    const builtin = t.service.prompts.promptDetail(1)!;
     assert.equal(builtin.builtin, true);
     assert.equal(builtin.customized, false);
     assert.equal(builtin.isDefault, true);
-    assert.throws(() => t.service.createPrompt({ name: 'revisão PADRÃO', kind: 'review' }), /Já existe/);
-    const strict = t.service.createPrompt({ name: 'Rigoroso', kind: 'review', from: 1 });
-    assert.equal(t.service.promptDetail(strict)!.body, builtin.body);
-    t.service.updatePrompt(strict, { body: 'Seja rigoroso com {{repo}}.' });
-    t.service.updatePrompt(strict, { body: 'Seja muito rigoroso com {{repo}}.' });
-    const versions = t.store.listPromptVersions(strict, { page: 1, pageSize: 10 });
+    assert.throws(() => t.service.prompts.createPrompt({ name: 'revisão PADRÃO', kind: 'review' }), /Já existe/);
+    const strict = t.service.prompts.createPrompt({ name: 'Rigoroso', kind: 'review', from: 1 });
+    assert.equal(t.service.prompts.promptDetail(strict)!.body, builtin.body);
+    t.service.prompts.updatePrompt(strict, { body: 'Seja rigoroso com {{repo}}.' });
+    t.service.prompts.updatePrompt(strict, { body: 'Seja muito rigoroso com {{repo}}.' });
+    const versions = t.store.prompts.listPromptVersions(strict, { page: 1, pageSize: 10 });
     assert.equal(versions.total, 2);
-    assert.match(t.service.promptVersion(versions.rows[0]!.id)!.body, /^Seja rigoroso/);
-    t.service.restorePromptVersion(versions.rows[0]!.id);
-    assert.equal(t.service.promptDetail(strict)!.body, 'Seja rigoroso com {{repo}}.');
-    assert.throws(() => t.service.updatePrompt(strict, { body: '   ' }), /vazio/);
+    assert.match(t.service.prompts.promptVersion(versions.rows[0]!.id)!.body, /^Seja rigoroso/);
+    t.service.prompts.restorePromptVersion(versions.rows[0]!.id);
+    assert.equal(t.service.prompts.promptDetail(strict)!.body, 'Seja rigoroso com {{repo}}.');
+    assert.throws(() => t.service.prompts.updatePrompt(strict, { body: '   ' }), /vazio/);
 
     t.service.setRepoOverrides('time/outro', { prompt: strict });
     await t.cycle();
@@ -492,16 +493,16 @@ test('prompts: criar, editar com histórico, restaurar e usar por repositório',
     assert.match(byRepo['time/app']!, /^Você é um revisor de código sênior/);
     const rows = t.store.listRounds({ page: 1, pageSize: 10, filters: { prompt: String(strict) } }).rows;
     assert.deepEqual(rows.map((r) => [r.repo, r.promptName]), [['time/outro', 'Rigoroso']]);
-    const listed = t.store.listPrompts({ page: 1, pageSize: 10 }, { review: 1, confirm: 2 }).rows.find((p) => p.id === strict)!;
+    const listed = t.store.prompts.listPrompts({ page: 1, pageSize: 10 }, { review: 1, confirm: 2 }).rows.find((p) => p.id === strict)!;
     assert.deepEqual([listed.repos, listed.rounds, listed.changes], [1, 1, 1]);
 
-    t.service.setDefaultPrompt(strict);
+    t.service.prompts.setDefaultPrompt(strict);
     assert.equal(t.store.settings().reviewPrompt, strict);
-    t.service.deletePrompt(strict);
+    t.service.prompts.deletePrompt(strict);
     assert.equal(t.store.settings().reviewPrompt, 1);
     assert.deepEqual(t.store.repoOverrides('time/outro'), {});
     assert.equal(t.store.round(rows[0]!.id)!.promptName, 'Rigoroso');
-    assert.throws(() => t.service.deletePrompt(1), /originais/);
+    assert.throws(() => t.service.prompts.deletePrompt(1), /originais/);
   } finally {
     t.cleanup();
   }
@@ -510,15 +511,15 @@ test('prompts: criar, editar com histórico, restaurar e usar por repositório',
 test('prompt original editado pode voltar ao texto do app', () => {
   const t = setup();
   try {
-    const original = t.service.promptDetail(1)!.body;
-    t.service.updatePrompt(1, { body: 'Revise em inglês.' });
-    assert.equal(t.service.promptDetail(1)!.customized, true);
-    t.service.resetPrompt(1);
-    const back = t.service.promptDetail(1)!;
+    const original = t.service.prompts.promptDetail(1)!.body;
+    t.service.prompts.updatePrompt(1, { body: 'Revise em inglês.' });
+    assert.equal(t.service.prompts.promptDetail(1)!.customized, true);
+    t.service.prompts.resetPrompt(1);
+    const back = t.service.prompts.promptDetail(1)!;
     assert.equal(back.body, original);
     assert.equal(back.customized, false);
-    assert.equal(t.store.prompt(1)!.body, null);
-    assert.equal(t.store.listPromptVersions(1, { page: 1, pageSize: 10 }).total, 2);
+    assert.equal(t.store.prompts.prompt(1)!.body, null);
+    assert.equal(t.store.prompts.listPromptVersions(1, { page: 1, pageSize: 10 }).total, 2);
   } finally {
     t.cleanup();
   }
@@ -527,7 +528,7 @@ test('prompt original editado pode voltar ao texto do app', () => {
 test('segunda opinião usa o prompt escolhido e o teste de prompt usa a PR de exemplo', async () => {
   const t = setup();
   try {
-    const confirm = t.service.createPrompt({ name: 'Cético', kind: 'confirm', body: 'Duvide de tudo em {{repo}}.' });
+    const confirm = t.service.prompts.createPrompt({ name: 'Cético', kind: 'confirm', body: 'Duvide de tudo em {{repo}}.' });
     t.store.saveSettings({ secondOpinion: true, confirmPrompt: confirm });
     await t.cycle();
     const second = t.calls.find((c) => c.provider === 'codex')!;
@@ -535,13 +536,13 @@ test('segunda opinião usa o prompt escolhido e o teste de prompt usa a PR de ex
     assert.match(second.prompt, /"confirmations"/);
     assert.match(second.prompt, /## Instruções do repositório\n\n### AGENTS\.md\n\nSempre verifique cálculos\./);
     assert.equal(t.hub.calls.filter((p) => p.includes('/contents/AGENTS.md')).length, 1, 'as instruções são lidas uma vez e servem às duas etapas');
-    const preview = t.service.previewPrompt('review', 'Olá {{repo}}');
+    const preview = t.service.prompts.previewPrompt('review', 'Olá {{repo}}');
     assert.match(preview, /^Olá exemplo\/loja/);
-    const result = await t.service.testPrompt('review', 'Teste {{repo}}');
+    const result = await t.service.trials.testPrompt('review', 'Teste {{repo}}');
     assert.equal(result.ok, true);
     assert.equal(result.agent, 'Claude Code');
     assert.match(t.calls.at(-1)!.prompt, /^Teste exemplo\/loja/);
-    const confirmTest = await t.service.testPrompt('confirm', 'Confirme.');
+    const confirmTest = await t.service.trials.testPrompt('confirm', 'Confirme.');
     assert.equal(confirmTest.findings[0]!.confirmed, true);
   } finally {
     t.cleanup();
@@ -557,17 +558,17 @@ test('focos: o prompt final junta um bloco por foco ligado, na ordem, com overri
     requested: ['time/app#7', 'time/outro#9'],
   });
   try {
-    const { focusId, promptId } = t.service.createFocus({ name: 'LGPD e privacidade', description: 'Dados pessoais tratados sem base legal.' });
-    const lgpd = t.store.focus(focusId)!;
+    const { focusId, promptId } = t.service.prompts.createFocus({ name: 'LGPD e privacidade', description: 'Dados pessoais tratados sem base legal.' });
+    const lgpd = t.store.prompts.focus(focusId)!;
     assert.equal(lgpd.slug, 'lgpd-e-privacidade');
-    assert.match(t.service.promptDetail(promptId)!.body, /^Procure:\n- Dados pessoais tratados sem base legal\.\n\nNão aponte:/);
-    const extra = t.service.createPrompt({ name: 'Cookies', kind: 'focus', focusId, body: 'Verifique consentimento de cookies.' });
-    const security = t.store.focusBySlug('security')!;
-    t.service.moveFocus(focusId, -100);
-    for (let i = 0; i < 20; i++) t.service.moveFocus(focusId, -1);
-    assert.equal(t.store.focuses()[0]!.slug, 'lgpd-e-privacidade');
-    const off = t.store.promptsOf('focus').find((p) => p.focusId === security.id)!;
-    t.service.setPromptFocus(off.id, { enabled: false });
+    assert.match(t.service.prompts.promptDetail(promptId)!.body, /^Procure:\n- Dados pessoais tratados sem base legal\.\n\nNão aponte:/);
+    const extra = t.service.prompts.createPrompt({ name: 'Cookies', kind: 'focus', focusId, body: 'Verifique consentimento de cookies.' });
+    const security = t.store.prompts.focusBySlug('security')!;
+    t.service.prompts.moveFocus(focusId, -100);
+    for (let i = 0; i < 20; i++) t.service.prompts.moveFocus(focusId, -1);
+    assert.equal(t.store.prompts.focuses()[0]!.slug, 'lgpd-e-privacidade');
+    const off = t.store.prompts.promptsOf('focus').find((p) => p.focusId === security.id)!;
+    t.service.prompts.setPromptFocus(off.id, { enabled: false });
     t.service.setRepoOverrides('time/outro', { focus: { 'lgpd-e-privacidade': false, observability: true } });
     t.behavior.findings = [{ ...blocker, focus: 'lgpd-e-privacidade' }];
     await t.cycle();
@@ -590,15 +591,15 @@ test('focos: o prompt final junta um bloco por foco ligado, na ordem, com overri
     assert.equal(t.store.findings(appRound.id)[0]!.focus, 'lgpd-e-privacidade');
     assert.equal(t.store.findings(t.store.listRounds({ page: 1, pageSize: 10, filters: { repo: 'time/outro' } }).rows[0]!.id)[0]!.focus, null, 'foco desligado no repo não vale');
     assert.equal(t.store.listRounds({ page: 1, pageSize: 10, filters: { prompt: String(extra) } }).total, 1);
-    assert.equal(t.store.listFocuses({ page: 1, pageSize: 50 }).rows.find((f) => f.id === focusId)!.findings, 1);
-    const listed = t.store.listPrompts({ page: 1, pageSize: 10, filters: { focus: String(focusId) } }, { review: 1, confirm: 2 }).rows;
+    assert.equal(t.store.prompts.listFocuses({ page: 1, pageSize: 50 }).rows.find((f) => f.id === focusId)!.findings, 1);
+    const listed = t.store.prompts.listPrompts({ page: 1, pageSize: 10, filters: { focus: String(focusId) } }, { review: 1, confirm: 2 }).rows;
     assert.deepEqual(listed.map((p) => [p.name, p.rounds]).sort(), [['Cookies', 1], ['LGPD e privacidade', 1]]);
 
-    assert.throws(() => t.service.deleteFocus(security.id), /originais/);
-    assert.throws(() => t.service.setDefaultPrompt(extra), /não têm padrão/);
+    assert.throws(() => t.service.prompts.deleteFocus(security.id), /originais/);
+    assert.throws(() => t.service.prompts.setDefaultPrompt(extra), /não têm padrão/);
     t.service.setRepoOverrides('time/app', { focus: { 'lgpd-e-privacidade': true } });
-    t.service.deleteFocus(focusId);
-    assert.equal(t.store.prompt(extra), null);
+    t.service.prompts.deleteFocus(focusId);
+    assert.equal(t.store.prompts.prompt(extra), null);
     assert.deepEqual(t.store.repoOverrides('time/app'), {});
     assert.deepEqual(t.store.repoOverrides('time/outro'), { focus: { observability: true } });
   } finally {
@@ -609,13 +610,13 @@ test('focos: o prompt final junta um bloco por foco ligado, na ordem, com overri
 test('pré-visualização de um prompt de foco usa o texto do editor dentro da revisão completa', () => {
   const t = setup();
   try {
-    const observability = t.store.focusBySlug('observability')!;
-    const prompt = t.store.promptsOf('focus').find((p) => p.focusId === observability.id)!;
-    const preview = t.service.previewPrompt('focus', 'TEXTO NOVO de {{repo}}', { promptId: prompt.id });
+    const observability = t.store.prompts.focusBySlug('observability')!;
+    const prompt = t.store.prompts.promptsOf('focus').find((p) => p.focusId === observability.id)!;
+    const preview = t.service.prompts.previewPrompt('focus', 'TEXTO NOVO de {{repo}}', { promptId: prompt.id });
     assert.match(preview, /### Observabilidade — `observability`\n\nTEXTO NOVO de exemplo\/loja/);
     assert.match(preview, /### Segurança — `security`/);
     assert.match(preview, /Checks do commit:\n- build: passou\n- test: falhou/);
-    assert.throws(() => t.service.previewPrompt('focus', 'x'), /Escolha o foco/);
+    assert.throws(() => t.service.prompts.previewPrompt('focus', 'x'), /Escolha o foco/);
   } finally {
     t.cleanup();
   }
@@ -663,14 +664,14 @@ test('checks em andamento: espera até o prazo, revisa depois e não espera pedi
   const t = setup({ checkRuns: [{ id: 1, name: 'e2e', status: 'in_progress', conclusion: null }] });
   try {
     await t.cycle();
-    assert.equal(t.store.stats().rounds, 0);
+    assert.equal(t.store.storage.stats().rounds, 0);
     assert.deepEqual(t.service.state().status.waitingChecks.map((w) => [w.key, w.pending]), [['time/app#7', ['e2e']]]);
     t.tick(30 * 60_000);
     await t.cycle();
-    assert.equal(t.store.stats().rounds, 0);
+    assert.equal(t.store.storage.stats().rounds, 0);
     t.tick(31 * 60_000);
     await t.cycle();
-    assert.equal(t.store.stats().rounds, 1);
+    assert.equal(t.store.storage.stats().rounds, 1);
     assert.deepEqual(t.service.state().status.waitingChecks, []);
     assert.match(t.lastRound().notes.join(' '), /1 check ainda em andamento/);
 
@@ -679,7 +680,7 @@ test('checks em andamento: espera até o prazo, revisa depois e não espera pedi
     t.hub.requested = [];
     await t.service.reviewUrl('https://github.com/time/app/pull/7');
     await t.cycle();
-    assert.equal(t.store.stats().rounds, 2, 'pedido manual não espera');
+    assert.equal(t.store.storage.stats().rounds, 2, 'pedido manual não espera');
   } finally {
     t.cleanup();
   }
@@ -689,14 +690,14 @@ test('sem checks configurados no repositório, a API antiga de status não trava
   const t = setup();
   try {
     await t.cycle();
-    assert.equal(t.store.stats().rounds, 1);
+    assert.equal(t.store.storage.stats().rounds, 1);
     assert.deepEqual(t.lastRound().checks, []);
     assert.match(t.calls[0]!.prompt, /Checks do commit: nenhum\./);
     t.store.saveSettings({ checks: { enabled: false, onFailure: 'no-approve', waitPending: true, maxWaitMinutes: 60, ignored: [] } });
     t.hub.pulls[0]!.head = SHA2;
     t.hub.diffs[SHA2] = diffWith('// novo');
     await t.cycle();
-    assert.equal(t.store.stats().rounds, 2);
+    assert.equal(t.store.storage.stats().rounds, 2);
     assert.doesNotMatch(t.calls.at(-1)!.prompt, /Checks do commit/);
   } finally {
     t.cleanup();
@@ -706,14 +707,14 @@ test('sem checks configurados no repositório, a API antiga de status não trava
 test('prompt final mostra o que entra e o que fica fora, no padrão e por repositório', () => {
   const t = setup();
   try {
-    const security = t.store.focusBySlug('security')!;
-    const bugs = t.store.focusBySlug('bugs')!;
-    t.service.updateFocus(bugs.id, { enabled: false });
-    const regression = t.store.focusBySlug('regression')!;
-    for (const p of t.store.promptsOf('focus').filter((p) => p.focusId === regression.id)) t.service.setPromptFocus(p.id, { enabled: false });
+    const security = t.store.prompts.focusBySlug('security')!;
+    const bugs = t.store.prompts.focusBySlug('bugs')!;
+    t.service.prompts.updateFocus(bugs.id, { enabled: false });
+    const regression = t.store.prompts.focusBySlug('regression')!;
+    for (const p of t.store.prompts.promptsOf('focus').filter((p) => p.focusId === regression.id)) t.service.prompts.setPromptFocus(p.id, { enabled: false });
     t.service.setRepoOverrides('time/app', { focus: { security: false, observability: true } });
 
-    const standard = t.service.previewFinalPrompt();
+    const standard = t.service.prompts.previewFinalPrompt();
     const state = (d: typeof standard) => Object.fromEntries(d.focuses.map((f) => [f.slug, f.state]));
     assert.deepEqual([state(standard).security, state(standard).bugs, state(standard).regression, state(standard).observability], ['used', 'off', 'no-prompt', 'off']);
     assert.equal(standard.base.id, 1);
@@ -721,12 +722,12 @@ test('prompt final mostra o que entra e o que fica fora, no padrão e por reposi
     assert.doesNotMatch(standard.prompt, /`bugs`|`regression`/);
     assert.equal(standard.focuses[0]!.prompts.length, 1);
 
-    const repo = t.service.previewFinalPrompt('time/app');
+    const repo = t.service.prompts.previewFinalPrompt('time/app');
     assert.deepEqual([state(repo).security, state(repo).observability], ['repo-off', 'repo-on']);
     assert.match(repo.prompt, /Repositório: time\/app/);
     assert.match(repo.prompt, /### Observabilidade — `observability`/);
     assert.doesNotMatch(repo.prompt, /`security`/);
-    assert.throws(() => t.service.previewFinalPrompt('nada válido'));
+    assert.throws(() => t.service.prompts.previewFinalPrompt('nada válido'));
     assert.equal(security.enabled, true);
   } finally {
     t.cleanup();

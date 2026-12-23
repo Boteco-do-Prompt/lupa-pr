@@ -29,7 +29,7 @@ async function published(mode: 'review' | 'auto' = 'review') {
   const t = setup();
   t.store.saveSettings({ publishMode: mode, secondOpinion: false });
   await t.cycle();
-  if (mode === 'review') await t.service.publish(t.lastRound().id);
+  if (mode === 'review') await t.service.rounds.publish(t.lastRound().id);
   t.hub.events.length = 0;
   return t;
 }
@@ -79,7 +79,7 @@ test('uma regra descumprida rejeita a PR mesmo que o agente a classifique como m
     assert.equal(round.decision, 'REQUEST_CHANGES');
     assert.equal(t.store.findings(round.id)[0]!.missing, RULE);
     assert.ok(round.attempts.some((a) => a.role === 'second-opinion'), 'passa pela segunda opinião');
-    t.service.editRound(round.id, { findings: [{ id: t.store.findings(round.id)[0]!.id, missing: '' }] });
+    t.service.rounds.editRound(round.id, { findings: [{ id: t.store.findings(round.id)[0]!.id, missing: '' }] });
     assert.equal(t.store.findings(round.id)[0]!.missing, null);
     assert.doesNotMatch(t.store.round(round.id)!.body, /O que falta/);
   } finally {
@@ -133,7 +133,7 @@ test('motivo aceito: só depois do clique responde, resolve a conversa e não ap
     assert.deepEqual(round.replies.map((r) => [r.verdict, r.author, r.answer, r.outcome]), [['accepted', 'outra', REASON, null]]);
     assert.deepEqual([t.hub.replied, t.hub.resolved], [[], []], 'nada vai ao GitHub sem o clique');
 
-    await t.service.publish(round.id);
+    await t.service.rounds.publish(round.id);
     assert.deepEqual(t.hub.events, ['review', 'reply', 'resolve']);
     assert.deepEqual(t.hub.replied, [{ comment: 501, body: '**✅ Motivo aceito: apontamento desconsiderado**\n\nA tarifa fixa explica a soma.' }]);
     assert.deepEqual(t.hub.resolved, ['T1']);
@@ -181,12 +181,12 @@ test('depois de dois contra-argumentos o app para de responder e deixa a decisã
     assert.deepEqual(round.replies.map((r) => [r.verdict, r.message, r.stalled]), [['waiting', '', true]]);
     assert.equal(round.decision, 'REQUEST_CHANGES');
 
-    t.service.editRound(round.id, { replies: [{ threadId: 'T1', verdict: 'accepted', message: 'Combinado com o time.' }], decision: 'APPROVE' });
+    t.service.rounds.editRound(round.id, { replies: [{ threadId: 'T1', verdict: 'accepted', message: 'Combinado com o time.' }], decision: 'APPROVE' });
     assert.equal(t.store.findings(round.id).length, 0);
-    t.service.editRound(round.id, { replies: [{ threadId: 'T1', verdict: 'insisted' }] });
+    t.service.rounds.editRound(round.id, { replies: [{ threadId: 'T1', verdict: 'insisted' }] });
     assert.deepEqual(t.store.findings(round.id).map((f) => [f.title, f.body, f.repeated]), [['Soma no lugar de multiplicação', 'Total errado.', true]]);
-    t.service.editRound(round.id, { replies: [{ threadId: 'T1', verdict: 'accepted' }] });
-    await t.service.publish(round.id);
+    t.service.rounds.editRound(round.id, { replies: [{ threadId: 'T1', verdict: 'accepted' }] });
+    await t.service.rounds.publish(round.id);
     assert.equal(t.hub.replied[0]!.body, '**✅ Motivo aceito: apontamento desconsiderado**\n\nCombinado com o time.');
     assert.equal(t.store.postedFindings('time/app#7').values().next().value!.dismissed, 'Combinado com o time.');
   } finally {

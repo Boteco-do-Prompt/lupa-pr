@@ -206,10 +206,10 @@ test('o foco de linguagem chega a quem já usa o app, no fim da lista, sem dupli
     old.close();
     for (let i = 0; i < 2; i++) {
       const store = new Store(file);
-      const focuses = store.focuses();
+      const focuses = store.prompts.focuses();
       assert.equal(focuses.length, 16);
       assert.deepEqual([focuses.at(-1)!.slug, focuses.at(-1)!.enabled, focuses.at(-1)!.builtin], ['language', true, true]);
-      assert.equal(store.focusPrompts([focuses.at(-1)!.id]).length, 1);
+      assert.equal(store.prompts.focusPrompts([focuses.at(-1)!.id]).length, 1);
       store.close();
     }
   } finally {

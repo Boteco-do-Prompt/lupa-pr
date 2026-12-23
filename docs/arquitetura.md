@@ -15,7 +15,12 @@ flowchart LR
 ## Pastas
 
 - `src/service/` — regras e integrações, sem dependência do Electron:
-  - `service.ts`: o loop, a sincronização, a fila, as ações por PR, a execução das rodadas (com etapas e cancelamento), o horário, o limite por hora, a edição e a publicação das rodadas, a conta, os agentes e a limpeza;
+  - `service.ts`: a porta de entrada do serviço. Cuida do loop, da sincronização, da elegibilidade, da fila, das ações por PR, do horário, do limite por hora, da conta e das limpezas, e expõe as partes abaixo como `agents`, `prompts`, `trials` e `rounds`;
+  - `agent-registry.ts`: os agentes cadastrados e os provedores encontrados: situação, pausa, criação, ordem, modelos e diagnóstico;
+  - `prompt-library.ts`: prompts e focos: edição, versões, padrão, composição dos focos ligados e prévia do prompt final;
+  - `trials.ts`: os testes de agente e de prompt, com a PR de exemplo de `samples.ts`;
+  - `reviewer.ts`: uma rodada do começo ao fim (contexto, prompt, agente, segunda opinião, decisão e publicação), a edição e o envio das respostas;
+  - `snapshots.ts`: leitura do diff, assinaturas por commit e comparação entre elas;
   - `discovery.ts`: critérios de descoberta, consultas da busca do GitHub, junção dos resultados sem duplicatas, filtros locais e o resumo em texto;
   - `eligibility.ts`: decide se uma PR pode ser revisada e por quê; acha a última revisão concluída (baseline) e a referência usada para "sem mudança nova";
   - `settings.ts`: padrões, validação com zod (inclui a conversão dos antigos gatilhos em critérios de descoberta e dos antigos agentes fixos em agentes e provedores), entrada automática dos agentes encontrados na máquina, configuração efetiva por repositório, focos ligados por repositório, curingas de nomes de checks e janela de horário;
@@ -31,7 +36,8 @@ flowchart LR
   - `review.ts`: schemas, filtro de ruído, decisão, ajuste por checks, modo de decisão, segunda opinião e montagem do review;
   - `diff.ts`: separação por arquivo, arquivos ignorados, linhas comentáveis, assinatura do diff por arquivo, comparação entre assinaturas e recorte do diff para a revisão incremental;
   - `prompt.ts`: montagem do prompt (base, blocos por foco, bloco da revisão incremental e moldura fixa) e do prompt de confirmação. Os textos originais ficam em `prompts/review.md`, `prompts/confirm.md`, `prompts/focus/<slug>.md` e `prompts/language/<id>.md`;
-  - `store.ts`: SQLite, migrações, fila, situação de cada PR, listas paginadas com contagem por filtro, sugestões, uso do disco e limpezas;
+  - `database.ts`: a conexão SQLite, as transações e as consultas genéricas (paginação, filtros com contagem). `schema.ts` tem o esquema e as migrações;
+  - `store.ts`: PRs, rodadas, apontamentos, fila, repositórios e registro. `store.prompts` (`prompt-store.ts`) guarda prompts e focos, e `store.storage` (`storage.ts`) mede o disco e faz as limpezas;
   - `process.ts`: execução de comandos com timeout e cancelamento, encerramento da árvore de processos, PATH do shell de login, pastas conhecidas de instalação e localização de executáveis.
 - `src/main/` — Electron: janela, IPC (só aceita a própria página), bandeja (`tray.ts`, sem dependência do Electron para ser testável), notificações, autostart (`~/.config/autostart/lupa-pr.desktop`) e a limpeza do cache e do armazenamento da janela.
 - `src/ui/` — interface React + Tailwind:

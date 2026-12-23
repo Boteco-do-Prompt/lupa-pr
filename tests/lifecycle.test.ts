@@ -357,25 +357,25 @@ test('cenário 12: cada escopo de limpeza remove só o que promete', async () =>
     t.store.saveSettings({ publishMode: 'auto', theme: 'dark', paused: false });
     await t.cycle();
     await t.service.pullAction(['time/app#8'], 'ignore');
-    const before = t.store.stats();
+    const before = t.store.storage.stats();
     assert.ok(before.rounds === 2 && before.posted > 0 && before.githubReviews > 0 && before.snapshots > 0);
 
     const cache = await t.service.clearData('cache');
     assert.ok(cache.removed > 0);
-    assert.equal(t.store.stats().snapshots, 0);
-    assert.equal(t.store.stats().rounds, 2, 'cache não toca no histórico');
+    assert.equal(t.store.storage.stats().snapshots, 0);
+    assert.equal(t.store.storage.stats().rounds, 2, 'cache não toca no histórico');
 
     await t.service.clearData('history');
-    let stats = t.store.stats();
+    let stats = t.store.storage.stats();
     assert.equal(stats.rounds, 0);
     assert.equal(stats.findings, 0);
     assert.ok(stats.posted > 0, 'sem a opção, as marcas do que já foi publicado ficam para não repetir comentários');
     assert.equal(t.store.pull('time/app#8')!.ignored, true, 'preferências por PR ficam');
     await t.service.clearData('history', { forgetPosted: true });
-    assert.equal(t.store.stats().posted, 0);
+    assert.equal(t.store.storage.stats().posted, 0);
 
     await t.service.clearData('synced');
-    stats = t.store.stats();
+    stats = t.store.storage.stats();
     assert.equal(stats.githubReviews, 0);
     assert.ok(t.store.pull('time/app#8'), 'PR com preferência fica');
 
@@ -388,7 +388,7 @@ test('cenário 12: cada escopo de limpeza remove só o que promete', async () =>
 
     t.store.log('warn', 'antes');
     await t.service.clearData('factory');
-    stats = t.store.stats();
+    stats = t.store.storage.stats();
     assert.equal(t.store.listLogs({ page: 1, pageSize: 100 }).rows.some((l) => l.message === 'antes'), false, 'o registro anterior some');
     assert.deepEqual([stats.pulls, stats.rounds, stats.queue, stats.posted, stats.repos, stats.githubReviews, stats.snapshots, stats.customPrompts, stats.focuses], [0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert.equal(stats.prompts, 18, 'os prompts e focos originais voltam');
@@ -423,7 +423,7 @@ test('cenário 13: dados apagados não reaparecem depois de sincronizar ou reini
     t.service.start();
     await new Promise((r) => setTimeout(r, 30));
     await t.service.stop();
-    const stats = t.store.stats();
+    const stats = t.store.storage.stats();
     assert.deepEqual([stats.pulls, stats.rounds], [0, 0], 'pausado depois do reset: nada volta sozinho');
   } finally {
     t.cleanup();
@@ -552,7 +552,7 @@ test('agentes: detecção em paralelo e única, caminho manual validado e diagn�
   const t = setup();
   try {
     let calls = 0;
-    const service = t.service as unknown as { detect: () => Promise<unknown>; detected: unknown[] };
+    const service = t.service.agents as unknown as { detect: () => Promise<unknown>; detected: unknown[] };
     const original = service.detect;
     service.detect = async () => {
       calls++;
@@ -560,23 +560,23 @@ test('agentes: detecção em paralelo e única, caminho manual validado e diagn�
       return original();
     };
     service.detected = [];
-    await Promise.all([t.service.refreshAgents(), t.service.refreshAgents(), t.service.refreshAgents()]);
+    await Promise.all([t.service.agents.refreshAgents(), t.service.agents.refreshAgents(), t.service.agents.refreshAgents()]);
     assert.equal(calls, 1, 'chamadas simultâneas compartilham a mesma detecção');
-    const infos = t.service.agentInfos();
+    const infos = t.service.agents.agentInfos();
     assert.deepEqual(infos.map((a) => [a.id, a.status, a.active]), [
       ['claude', 'available', true],
       ['codex', 'available', false],
     ]);
-    assert.deepEqual(t.service.providerInfos().map((p) => [p.id, p.status, p.ready]), [
+    assert.deepEqual(t.service.agents.providerInfos().map((p) => [p.id, p.status, p.ready]), [
       ['claude', 'available', true],
       ['codex', 'available', true],
       ['ollama', 'missing', false],
     ]);
-    await assert.rejects(t.service.setProviderPath('claude', 'relativo/claude'), /caminho completo/);
-    await assert.rejects(t.service.setProviderPath('claude', '/nao/existe/claude'), /não existe/);
-    t.service.setDefaultAgent('codex');
-    assert.equal(t.service.agentInfos()[0]!.id, 'codex');
-    const diag = t.service.providerDiagnostics('claude');
+    await assert.rejects(t.service.agents.setProviderPath('claude', 'relativo/claude'), /caminho completo/);
+    await assert.rejects(t.service.agents.setProviderPath('claude', '/nao/existe/claude'), /não existe/);
+    t.service.agents.setDefaultAgent('codex');
+    assert.equal(t.service.agents.agentInfos()[0]!.id, 'codex');
+    const diag = t.service.agents.providerDiagnostics('claude');
     assert.ok(diag.checks.some((c) => c.label === 'Executável' && c.ok === true));
     assert.doesNotMatch(JSON.stringify(diag), /gho_|sk-/);
   } finally {

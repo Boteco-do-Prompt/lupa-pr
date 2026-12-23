@@ -500,3 +500,7 @@ function translate(error: unknown): Error {
 function firstLine(text: string) {
   return text.split('\n').find((l) => l.trim())?.trim().slice(0, 300) ?? '';
 }
+
+export function isFatal(error: unknown) {
+  return error instanceof GitHubError && ['AUTH', 'RATE_LIMIT', 'MISSING_GH', 'OUTDATED_GH'].includes(error.code);
+}

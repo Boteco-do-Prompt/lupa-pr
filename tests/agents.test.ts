@@ -65,42 +65,42 @@ test('configuração antiga: a ordem e as personalizações ficam, e o provedor 
 test('agentes: criar, editar, ordenar e excluir, com validação do provedor e do modelo', async () => {
   const t = setup();
   try {
-    await t.service.refreshAgents();
-    assert.deepEqual(t.service.agentInfos().map((a) => a.id), ['claude', 'codex']);
-    assert.throws(() => t.service.createAgent({ name: ' ', provider: 'claude', model: '' }), /Dê um nome/);
-    assert.throws(() => t.service.createAgent({ name: 'claude code', provider: 'claude', model: '' }), /Já existe um agente/);
-    assert.throws(() => t.service.createAgent({ name: 'X', provider: 'claude', model: '--tools all' }), /caracteres que nenhum provedor aceita/);
-    assert.throws(() => t.service.createAgent({ name: 'Local', provider: 'ollama', model: 'llama3.2' }), /Ollama não está pronto para uso\. Instale o Ollama/);
+    await t.service.agents.refreshAgents();
+    assert.deepEqual(t.service.agents.agentInfos().map((a) => a.id), ['claude', 'codex']);
+    assert.throws(() => t.service.agents.createAgent({ name: ' ', provider: 'claude', model: '' }), /Dê um nome/);
+    assert.throws(() => t.service.agents.createAgent({ name: 'claude code', provider: 'claude', model: '' }), /Já existe um agente/);
+    assert.throws(() => t.service.agents.createAgent({ name: 'X', provider: 'claude', model: '--tools all' }), /caracteres que nenhum provedor aceita/);
+    assert.throws(() => t.service.agents.createAgent({ name: 'Local', provider: 'ollama', model: 'llama3.2' }), /Ollama não está pronto para uso\. Instale o Ollama/);
 
-    t.service.createAgent({ name: 'Revisão rápida', provider: 'claude', model: 'haiku' });
-    assert.deepEqual(t.service.agentInfos().map((a) => [a.id, a.available]), [['claude', true], ['codex', true], ['revisao-rapida', true]]);
-    assert.deepEqual(t.service.agentInfos().map((a) => a.modelLabel), ['Padrão do Claude Code', 'Padrão do Codex', 'Haiku'], 'a lista mostra o nome do modelo, não o identificador');
+    t.service.agents.createAgent({ name: 'Revisão rápida', provider: 'claude', model: 'haiku' });
+    assert.deepEqual(t.service.agents.agentInfos().map((a) => [a.id, a.available]), [['claude', true], ['codex', true], ['revisao-rapida', true]]);
+    assert.deepEqual(t.service.agents.agentInfos().map((a) => a.modelLabel), ['Padrão do Claude Code', 'Padrão do Codex', 'Haiku'], 'a lista mostra o nome do modelo, não o identificador');
 
     t.probes.ollama = OLLAMA_READY;
-    await t.service.rediscoverAgents();
-    assert.equal(t.service.agentInfos().at(-1)!.id, 'ollama', 'o Ollama entra sozinho quando passa a funcionar');
-    assert.throws(() => t.service.createAgent({ name: 'Local', provider: 'ollama', model: '' }), /Escolha um dos modelos baixados/);
-    assert.throws(() => t.service.createAgent({ name: 'Local', provider: 'ollama', model: 'nao-tem' }), /não está baixado/);
-    t.service.createAgent({ name: 'Local', provider: 'ollama', model: 'llama3.2' });
-    assert.equal(t.service.agentInfos().at(-1)!.status, 'available', 'a etiqueta latest é implícita');
+    await t.service.agents.rediscoverAgents();
+    assert.equal(t.service.agents.agentInfos().at(-1)!.id, 'ollama', 'o Ollama entra sozinho quando passa a funcionar');
+    assert.throws(() => t.service.agents.createAgent({ name: 'Local', provider: 'ollama', model: '' }), /Escolha um dos modelos baixados/);
+    assert.throws(() => t.service.agents.createAgent({ name: 'Local', provider: 'ollama', model: 'nao-tem' }), /não está baixado/);
+    t.service.agents.createAgent({ name: 'Local', provider: 'ollama', model: 'llama3.2' });
+    assert.equal(t.service.agents.agentInfos().at(-1)!.status, 'available', 'a etiqueta latest é implícita');
 
-    t.service.moveAgent('revisao-rapida', -1);
-    t.service.setDefaultAgent('codex');
-    assert.deepEqual(t.service.agentInfos().map((a) => a.id), ['codex', 'claude', 'revisao-rapida', 'ollama', 'local']);
-    t.service.updateAgent('claude', { enabled: false });
-    t.service.updateAgent('revisao-rapida', { name: 'Rápida', model: 'sonnet' });
-    assert.deepEqual(t.service.agentInfos().map((a) => [a.name, a.model, a.status]).slice(1, 3), [['Claude Code', '', 'disabled'], ['Rápida', 'sonnet', 'available']]);
+    t.service.agents.moveAgent('revisao-rapida', -1);
+    t.service.agents.setDefaultAgent('codex');
+    assert.deepEqual(t.service.agents.agentInfos().map((a) => a.id), ['codex', 'claude', 'revisao-rapida', 'ollama', 'local']);
+    t.service.agents.updateAgent('claude', { enabled: false });
+    t.service.agents.updateAgent('revisao-rapida', { name: 'Rápida', model: 'sonnet' });
+    assert.deepEqual(t.service.agents.agentInfos().map((a) => [a.name, a.model, a.status]).slice(1, 3), [['Claude Code', '', 'disabled'], ['Rápida', 'sonnet', 'available']]);
 
     t.store.seeRepo('time/app');
     t.service.setRepoOverrides('time/app', { agent: 'revisao-rapida', model: 'opus', publishMode: 'auto' });
     t.service.updateSettings({ confirmAgent: 'revisao-rapida' });
-    assert.equal(t.service.agentInfos().find((a) => a.id === 'revisao-rapida')!.repos, 1);
-    assert.equal(t.service.deleteAgent('revisao-rapida'), 1, 'informa quantos repositórios perderam a preferência');
+    assert.equal(t.service.agents.agentInfos().find((a) => a.id === 'revisao-rapida')!.repos, 1);
+    assert.equal(t.service.agents.deleteAgent('revisao-rapida'), 1, 'informa quantos repositórios perderam a preferência');
     assert.deepEqual(t.store.repoOverrides('time/app'), { publishMode: 'auto' });
     assert.equal(t.store.settings().confirmAgent, '');
-    t.service.deleteAgent('claude');
-    await t.service.rediscoverAgents();
-    assert.deepEqual(t.service.agentInfos().map((a) => a.id), ['codex', 'ollama', 'local'], 'excluído continua excluído depois de procurar de novo');
+    t.service.agents.deleteAgent('claude');
+    await t.service.agents.rediscoverAgents();
+    assert.deepEqual(t.service.agents.agentInfos().map((a) => a.id), ['codex', 'ollama', 'local'], 'excluído continua excluído depois de procurar de novo');
   } finally {
     t.cleanup();
   }
@@ -109,17 +109,17 @@ test('agentes: criar, editar, ordenar e excluir, com validação do provedor e d
 test('agente de provedor que deixou de funcionar continua na lista, sem parecer disponível', async () => {
   const t = setup();
   try {
-    await t.service.refreshAgents();
-    t.service.createAgent({ name: 'Rápida', provider: 'claude', model: 'haiku' });
+    await t.service.agents.refreshAgents();
+    t.service.agents.createAgent({ name: 'Rápida', provider: 'claude', model: 'haiku' });
     t.probes.claude = { installed: false, authenticated: null, path: null };
-    await t.service.rediscoverAgents();
-    const rapid = t.service.agentInfos().find((a) => a.name === 'Rápida')!;
+    await t.service.agents.rediscoverAgents();
+    const rapid = t.service.agents.agentInfos().find((a) => a.name === 'Rápida')!;
     assert.deepEqual([rapid.status, rapid.available], ['missing', false]);
     assert.match(rapid.reason!, /Instale pelo site oficial/);
-    t.service.updateAgent(rapid.id, { name: 'Leve', enabled: false });
-    assert.equal(t.service.agentInfos().find((a) => a.id === rapid.id)!.name, 'Leve', 'renomear e desligar funcionam com o provedor fora do ar');
-    assert.throws(() => t.service.updateAgent(rapid.id, { model: 'opus' }), /não está pronto/);
-    await assert.rejects(t.service.providerModels('claude'), /Instale pelo site oficial/);
+    t.service.agents.updateAgent(rapid.id, { name: 'Leve', enabled: false });
+    assert.equal(t.service.agents.agentInfos().find((a) => a.id === rapid.id)!.name, 'Leve', 'renomear e desligar funcionam com o provedor fora do ar');
+    assert.throws(() => t.service.agents.updateAgent(rapid.id, { model: 'opus' }), /não está pronto/);
+    await assert.rejects(t.service.agents.providerModels('claude'), /Instale pelo site oficial/);
   } finally {
     t.cleanup();
   }
@@ -128,13 +128,13 @@ test('agente de provedor que deixou de funcionar continua na lista, sem parecer 
 test('falha de login pausa o provedor inteiro; cota e modelo pausam só o agente', async () => {
   const t = setup();
   try {
-    await t.service.refreshAgents();
-    t.service.createAgent({ name: 'Rápida', provider: 'claude', model: 'haiku' });
-    t.service.moveAgent('rapida', -1);
+    await t.service.agents.refreshAgents();
+    t.service.agents.createAgent({ name: 'Rápida', provider: 'claude', model: 'haiku' });
+    t.service.agents.moveAgent('rapida', -1);
     t.behavior.fail.claude = new AgentError('quota', 'Claude Code sem cota', new Date('2026-12-16T15:00:00Z'));
     await t.cycle();
     assert.deepEqual(t.lastRound().attempts.map((a) => a.agent), ['Claude Code', 'Rápida', 'Codex'], 'sem cota em um modelo, o outro agente do mesmo provedor ainda é tentado');
-    assert.deepEqual(t.service.providerInfos()[0]!.status, 'available');
+    assert.deepEqual(t.service.agents.providerInfos()[0]!.status, 'available');
 
     t.tick(4 * 3_600_000);
     t.behavior.fail.claude = new AgentError('auth', 'Claude Code não está autenticado.', new Date(t.now().getTime() + 600_000));
@@ -142,13 +142,13 @@ test('falha de login pausa o provedor inteiro; cota e modelo pausam só o agente
     t.hub.diffs[SHA2] = diffWith('// novo');
     await t.cycle();
     assert.deepEqual(t.lastRound().attempts.map((a) => a.agent), ['Claude Code', 'Codex'], 'sem login não adianta tentar o mesmo provedor');
-    assert.equal(t.service.providerInfos()[0]!.status, 'cooldown');
-    assert.deepEqual(t.service.agentInfos().map((a) => a.status), ['cooldown', 'cooldown', 'available']);
+    assert.equal(t.service.agents.providerInfos()[0]!.status, 'cooldown');
+    assert.deepEqual(t.service.agents.agentInfos().map((a) => a.status), ['cooldown', 'cooldown', 'available']);
 
     t.behavior.fail = {};
-    const result = await t.service.testAgent({ id: 'claude' });
+    const result = await t.service.trials.testAgent({ id: 'claude' });
     assert.equal(result.ok, true);
-    assert.deepEqual(t.service.agentInfos().map((a) => a.status), ['available', 'available', 'available'], 'teste que dá certo tira da pausa');
+    assert.deepEqual(t.service.agents.agentInfos().map((a) => a.status), ['available', 'available', 'available'], 'teste que dá certo tira da pausa');
   } finally {
     t.cleanup();
   }
@@ -157,15 +157,15 @@ test('falha de login pausa o provedor inteiro; cota e modelo pausam só o agente
 test('segunda opinião: quem confere pode ser escolhido e nunca é quem revisou', async () => {
   const t = setup();
   try {
-    await t.service.refreshAgents();
-    t.service.createAgent({ name: 'Conferente', provider: 'claude', model: 'opus' });
+    await t.service.agents.refreshAgents();
+    t.service.agents.createAgent({ name: 'Conferente', provider: 'claude', model: 'opus' });
     t.store.saveSettings({ secondOpinion: true, confirmAgent: 'conferente' });
-    assert.deepEqual(t.service.agentInfos().map((a) => [a.id, a.active, a.confirms]), [['claude', true, false], ['codex', false, false], ['conferente', false, true]]);
+    assert.deepEqual(t.service.agents.agentInfos().map((a) => [a.id, a.active, a.confirms]), [['claude', true, false], ['codex', false, false], ['conferente', false, true]]);
     await t.cycle();
     assert.deepEqual(t.calls.map((c) => [c.provider, c.model]), [['claude', ''], ['claude', 'opus']]);
     assert.deepEqual(t.lastRound().attempts.map((a) => [a.agent, a.model, a.role]), [['Claude Code', '', 'review'], ['Conferente', 'opus', 'second-opinion']]);
     t.store.saveSettings({ confirmAgent: 'claude' });
-    assert.deepEqual(t.service.agentInfos().map((a) => a.confirms), [false, true, false], 'se quem confere é quem revisa, vale o próximo da ordem');
+    assert.deepEqual(t.service.agents.agentInfos().map((a) => a.confirms), [false, true, false], 'se quem confere é quem revisa, vale o próximo da ordem');
   } finally {
     t.cleanup();
   }
@@ -174,16 +174,16 @@ test('segunda opinião: quem confere pode ser escolhido e nunca é quem revisou'
 test('teste de agente: usa o rascunho e guarda a pausa só quando o agente é o mesmo', async () => {
   const t = setup();
   try {
-    await t.service.refreshAgents();
+    await t.service.agents.refreshAgents();
     t.behavior.fail.claude = new AgentError('model', 'Claude Code: o modelo “x” não existe.', new Date('2026-12-16T13:00:00Z'));
-    assert.equal((await t.service.testAgent({ id: 'claude', provider: 'claude', model: 'x' })).ok, false);
-    assert.equal(t.service.agentInfos()[0]!.status, 'available', 'testar outro modelo no formulário não pausa o agente salvo');
+    assert.equal((await t.service.trials.testAgent({ id: 'claude', provider: 'claude', model: 'x' })).ok, false);
+    assert.equal(t.service.agents.agentInfos()[0]!.status, 'available', 'testar outro modelo no formulário não pausa o agente salvo');
     assert.equal(t.calls.at(-1)!.model, 'x');
-    await t.service.testAgent({ id: 'claude' });
-    assert.deepEqual([t.service.agentInfos()[0]!.status, t.service.agentInfos()[1]!.status], ['cooldown', 'available']);
-    t.service.updateAgent('claude', { model: 'opus' });
-    assert.equal(t.service.agentInfos()[0]!.status, 'available', 'trocar o modelo limpa a pausa');
-    await assert.rejects(t.service.testAgent({ id: 'nada' }), /não encontrado/);
+    await t.service.trials.testAgent({ id: 'claude' });
+    assert.deepEqual([t.service.agents.agentInfos()[0]!.status, t.service.agents.agentInfos()[1]!.status], ['cooldown', 'available']);
+    t.service.agents.updateAgent('claude', { model: 'opus' });
+    assert.equal(t.service.agents.agentInfos()[0]!.status, 'available', 'trocar o modelo limpa a pausa');
+    await assert.rejects(t.service.trials.testAgent({ id: 'nada' }), /não encontrado/);
   } finally {
     t.cleanup();
   }
@@ -272,7 +272,7 @@ test('migração: rodadas antigas mostram o nome do agente, e só a descrição 
     await t.cycle();
     const id = t.lastRound().id;
     t.store.db.prepare(`update rounds set agent = 'codex', attempts = ? where id = ?`).run('[{"agent":"claude","ok":false,"error":"x","role":"review"},{"agent":"codex","ok":true,"role":"review"}]', id);
-    const [security, bugs] = t.store.promptsOf().filter((p) => p.kind === 'focus');
+    const [security, bugs] = t.store.prompts.promptsOf().filter((p) => p.kind === 'focus');
     const describe = (text: string, promptId: number) => t.store.db.prepare('update prompts set description = ? where id = ?').run(text, promptId);
     describe('Verificações padrão do foco Segurança.', security!.id);
     describe('Escrita por mim.', bugs!.id);
@@ -282,8 +282,8 @@ test('migração: rodadas antigas mostram o nome do agente, e só a descrição 
     const round = t.store.round(id)!;
     assert.equal(round.agent, 'Codex');
     assert.deepEqual(round.attempts.map((a) => a.agent), ['Claude Code', 'Codex']);
-    const description = (promptId: number) => t.store.promptsOf().find((p) => p.id === promptId)!.description;
-    assert.equal(description(security!.id), t.store.focuses().find((f) => f.id === security!.focusId)!.description);
+    const description = (promptId: number) => t.store.prompts.promptsOf().find((p) => p.id === promptId)!.description;
+    assert.equal(description(security!.id), t.store.prompts.focuses().find((f) => f.id === security!.focusId)!.description);
     assert.equal(description(bugs!.id), 'Escrita por mim.');
   } finally {
     t.cleanup();

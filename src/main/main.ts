@@ -8,7 +8,8 @@ import { GitHub } from '../service/github.ts';
 import { refuseNewProcesses, runCommand, stopRunningCommands } from '../service/process.ts';
 import { decisionLabel } from '../service/review.ts';
 import { ReviewService } from '../service/service.ts';
-import { copyLegacyDatabase, Store } from '../service/store.ts';
+import { copyLegacyDatabase } from '../service/database.ts';
+import { Store } from '../service/store.ts';
 import { detectUpdateKind } from '../service/update.ts';
 import {
   dataScopes,
@@ -251,16 +252,16 @@ function registerIpc(service: ReviewService, paths: Paths) {
       if (patch.autoUpdate === true) void updater?.check();
       return settings;
     },
-    rediscoverAgents: () => service.rediscoverAgents(),
-    createAgent: (value: AgentDraft) => service.createAgent(agentDraft(value)),
-    updateAgent: (id: string, patch: Partial<AgentDraft> & { enabled?: boolean }) => service.updateAgent(text(id), agentPatch(patch)),
-    deleteAgent: (id: string) => service.deleteAgent(text(id)),
-    moveAgent: (id: string, delta: number) => service.moveAgent(text(id), num(delta)),
-    setDefaultAgent: (id: string) => service.setDefaultAgent(text(id)),
-    testAgent: (target: AgentTarget) => service.testAgent(agentTarget(target)),
-    setProviderPath: (id: string, path: string) => service.setProviderPath(providerId(id), text(path)),
-    providerDiagnostics: (id: string) => service.providerDiagnostics(providerId(id)),
-    providerModels: (id: string, refresh?: boolean) => service.providerModels(providerId(id), refresh === true),
+    rediscoverAgents: () => service.agents.rediscoverAgents(),
+    createAgent: (value: AgentDraft) => service.agents.createAgent(agentDraft(value)),
+    updateAgent: (id: string, patch: Partial<AgentDraft> & { enabled?: boolean }) => service.agents.updateAgent(text(id), agentPatch(patch)),
+    deleteAgent: (id: string) => service.agents.deleteAgent(text(id)),
+    moveAgent: (id: string, delta: number) => service.agents.moveAgent(text(id), num(delta)),
+    setDefaultAgent: (id: string) => service.agents.setDefaultAgent(text(id)),
+    testAgent: (target: AgentTarget) => service.trials.testAgent(agentTarget(target)),
+    setProviderPath: (id: string, path: string) => service.agents.setProviderPath(providerId(id), text(path)),
+    providerDiagnostics: (id: string) => service.agents.providerDiagnostics(providerId(id)),
+    providerModels: (id: string, refresh?: boolean) => service.agents.providerModels(providerId(id), refresh === true),
     checkNow: () => service.checkNow(),
     reviewUrl: (url: string) => service.reviewUrl(text(url)),
     rerun: (repo: string, number: number, full?: boolean) => service.rerun({ repo: text(repo), number: num(number) }, full === true),
@@ -270,9 +271,9 @@ function registerIpc(service: ReviewService, paths: Paths) {
     discoveryPlan: (value?: unknown) => service.discoveryPlan(draft(value)),
     previewDiscovery: (value?: unknown) => service.previewDiscovery(draft(value)),
     githubDetails: () => service.githubDetails(),
-    editRound: (id: number, edits: RoundEdits) => service.editRound(num(id), edits),
-    publish: (id: number) => service.publish(num(id)),
-    discard: (id: number) => service.discard(num(id)),
+    editRound: (id: number, edits: RoundEdits) => service.rounds.editRound(num(id), edits),
+    publish: (id: number) => service.rounds.publish(num(id)),
+    discard: (id: number) => service.rounds.discard(num(id)),
     loadRepositories: () => service.loadRepositories(),
     setReposEnabled: (names: string[], enabled: boolean) => service.setReposEnabled(strings(names), enabled === true),
     setOwnerEnabled: (owner: string, enabled: boolean) => service.setOwnerEnabled(text(owner), enabled === true),
@@ -281,10 +282,10 @@ function registerIpc(service: ReviewService, paths: Paths) {
     connectGithub: () => service.connectGithub(),
     cancelLogin: () => service.cancelLogin(),
     disconnectGithub: (logout: boolean) => service.disconnectGithub(logout === true),
-    promptDetail: (id: number) => service.promptDetail(num(id)),
-    promptVersion: (id: number) => service.promptVersion(num(id)),
+    promptDetail: (id: number) => service.prompts.promptDetail(num(id)),
+    promptVersion: (id: number) => service.prompts.promptVersion(num(id)),
     createPrompt: (input: { name: unknown; kind: unknown; description?: unknown; body?: unknown; from?: unknown; focusId?: unknown }) =>
-      service.createPrompt({
+      service.prompts.createPrompt({
         name: text(input?.name),
         kind: input?.kind === 'confirm' || input?.kind === 'focus' ? input.kind : 'review',
         focusId: input?.focusId === undefined ? undefined : num(input.focusId),
@@ -293,29 +294,29 @@ function registerIpc(service: ReviewService, paths: Paths) {
         from: input?.from === undefined ? undefined : num(input.from),
       }),
     updatePrompt: (id: number, draft: { name?: unknown; description?: unknown; body?: unknown }) =>
-      service.updatePrompt(num(id), {
+      service.prompts.updatePrompt(num(id), {
         name: draft?.name === undefined ? undefined : text(draft.name),
         description: draft?.description === undefined ? undefined : text(draft.description),
         body: draft?.body === undefined ? undefined : text(draft.body),
       }),
-    resetPrompt: (id: number) => service.resetPrompt(num(id)),
-    restorePromptVersion: (id: number) => service.restorePromptVersion(num(id)),
-    deletePrompt: (id: number) => service.deletePrompt(num(id)),
-    setDefaultPrompt: (id: number) => service.setDefaultPrompt(num(id)),
-    previewFinalPrompt: (repo?: unknown) => service.previewFinalPrompt(typeof repo === 'string' && repo ? repo : null),
-    previewPrompt: (kind: string, body: string, target?: { promptId?: unknown; focusId?: unknown }) => service.previewPrompt(promptKind(kind), text(body), promptTarget(target)),
-    testPrompt: (kind: string, body: string, target?: { promptId?: unknown; focusId?: unknown }) => service.testPrompt(promptKind(kind), text(body), promptTarget(target)),
+    resetPrompt: (id: number) => service.prompts.resetPrompt(num(id)),
+    restorePromptVersion: (id: number) => service.prompts.restorePromptVersion(num(id)),
+    deletePrompt: (id: number) => service.prompts.deletePrompt(num(id)),
+    setDefaultPrompt: (id: number) => service.prompts.setDefaultPrompt(num(id)),
+    previewFinalPrompt: (repo?: unknown) => service.prompts.previewFinalPrompt(typeof repo === 'string' && repo ? repo : null),
+    previewPrompt: (kind: string, body: string, target?: { promptId?: unknown; focusId?: unknown }) => service.prompts.previewPrompt(promptKind(kind), text(body), promptTarget(target)),
+    testPrompt: (kind: string, body: string, target?: { promptId?: unknown; focusId?: unknown }) => service.trials.testPrompt(promptKind(kind), text(body), promptTarget(target)),
     setPromptFocus: (id: number, patch: { focusId?: unknown; enabled?: unknown }) =>
-      service.setPromptFocus(num(id), { focusId: patch?.focusId === undefined ? undefined : num(patch.focusId), enabled: typeof patch?.enabled === 'boolean' ? patch.enabled : undefined }),
-    createFocus: (input: { name?: unknown; description?: unknown }) => service.createFocus({ name: text(input?.name), description: text(input?.description) }),
+      service.prompts.setPromptFocus(num(id), { focusId: patch?.focusId === undefined ? undefined : num(patch.focusId), enabled: typeof patch?.enabled === 'boolean' ? patch.enabled : undefined }),
+    createFocus: (input: { name?: unknown; description?: unknown }) => service.prompts.createFocus({ name: text(input?.name), description: text(input?.description) }),
     updateFocus: (id: number, draft: { name?: unknown; description?: unknown; enabled?: unknown }) =>
-      service.updateFocus(num(id), {
+      service.prompts.updateFocus(num(id), {
         name: draft?.name === undefined ? undefined : text(draft.name),
         description: draft?.description === undefined ? undefined : text(draft.description),
         enabled: typeof draft?.enabled === 'boolean' ? draft.enabled : undefined,
       }),
-    moveFocus: (id: number, delta: number) => service.moveFocus(num(id), num(delta)),
-    deleteFocus: (id: number) => service.deleteFocus(num(id)),
+    moveFocus: (id: number, delta: number) => service.prompts.moveFocus(num(id), num(delta)),
+    deleteFocus: (id: number) => service.prompts.deleteFocus(num(id)),
     stats: () => service.stats(),
     oldRounds: (days: number) => service.oldRounds(num(days)),
     storageInfo: (): StorageInfo => ({

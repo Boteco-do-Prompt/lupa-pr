@@ -1,188 +1,49 @@
-import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import {
-  AgentError,
-  createExecutor,
-  detectProviders,
-  emptyProbe,
-  installUrls,
-  isProviderWide,
-  loginCommands,
-  providerCapabilities,
-  redact,
-  runRanked,
-  type AgentExecutor,
-  type Fetch,
-} from './agents.ts';
-import {
-  compareSnapshots,
-  focusRanges,
-  hasRelevantChange,
-  pathMatcher,
-  prepareDiff,
-  restrictDiff,
-  rightSideLines,
-  snapshotFromDiff,
-  snapshotFromFiles,
-  type Snapshot,
-  type SnapshotChange,
-} from './diff.ts';
+import { AgentRegistry } from './agent-registry.ts';
+import { createExecutor, detectProviders, redact, type AgentExecutor, type Fetch } from './agents.ts';
 import { authorAllowed, discoveryQueries, discoverySummary, excludedBy, FOLLOW_UP_DAYS, mergeHits, type SearchHit } from './discovery.ts';
 import { evaluateEligibility, latestBaseline, latestReference, needsFollowUp, type Baseline, type EligibilityInput, type EligibilityResult } from './eligibility.ts';
-import { GitHub, GitHubError, checkRepo, parsePullUrl, type PullRef } from './github.ts';
+import { checkRepo, GitHub, GitHubError, isFatal, parsePullUrl, type PullRef } from './github.ts';
 import { startGithubLogin, type LoginFlow } from './login.ts';
-import { claudeAliases, listModels } from './models.ts';
-import { CancelledError, checkExecutable, isCancelled, loadShellPath, resetShellPath, searchDirs, shellPathState, type Runner } from './process.ts';
-import { answeredThreads, closesThread, pendingFinding, replyBody, settleReplies, worthListing, type AnsweredThread } from './replies.ts';
-import { codeSections, contextSummary, filesToRead, intentSections, type RemoteConversation, type ReviewContext } from './context.ts';
-import { buildConfirmPrompt, buildPrompt, defaultPromptBody, MAX_PROMPT_LENGTH, promptForProvider, type IncrementalScope } from './prompt.ts';
-import {
-  applyChecks,
-  applyConfirmations,
-  applyDecisionMode,
-  blockingFindings,
-  buildPayload,
-  checkSummary,
-  confirmationJsonSchema,
-  decide,
-  parseAgentReview,
-  parseConfirmations,
-  payloadWithoutInline,
-  prepareFindings,
-  reviewJsonSchema,
-  reviewSchemaFor,
-  type ReviewPayload,
-} from './review.ts';
-import { effectiveSettings, enabledFocuses, MAX_AGENT_NAME, MAX_AGENTS, MODEL_NAME, nameMatcher, normalizeSettings, reconcileAgents, slugify, withinSchedule } from './settings.ts';
-import { PRESERVED_ON_RESET, prKey, Store, type BaselineRecord, type PromptRecord, type PullFacts, type QueueEntry } from './store.ts';
-import { count } from './text.ts';
+import { loadShellPath, type Runner } from './process.ts';
+import { PromptLibrary } from './prompt-library.ts';
+import { checkSummary } from './review.ts';
+import { Reviewer } from './reviewer.ts';
+import { effectiveSettings, nameMatcher, normalizeSettings, withinSchedule } from './settings.ts';
+import { SnapshotReader } from './snapshots.ts';
+import { PRESERVED_ON_RESET } from './storage.ts';
+import { prKey, Store, type BaselineRecord, type PullFacts, type QueueEntry } from './store.ts';
+import { count, errorText } from './text.ts';
+import { Trials } from './trials.ts';
 import {
   providerIds,
-  providerLabels,
   type ActionResult,
-  type AgentAttempt,
-  type AgentDraft,
-  type AgentInfo,
-  type AgentSetting,
-  type AgentTarget,
-  type AgentStatus,
-  type AgentTestResult,
   type AppState,
   type CheckRun,
   type ClearOptions,
   type ClearResult,
   type DataScope,
-  type Decision,
   type DiscoveryPlan,
   type DiscoveryPreview,
   type DiscoverySettings,
   type DiscoverySource,
-  type FinalPromptFocus,
-  type FinalPromptPreview,
-  type FocusDraft,
-  type FocusSection,
   type GithubStatus,
   type ListName,
   type ListQuery,
-  type ModelList,
-  type PreparedFinding,
   type Priority,
-  type ProviderDiagnostics,
   type ProviderId,
-  type ProviderInfo,
   type ProviderProbe,
   type ProviderSetting,
   type PullAction,
   type PullDetail,
-  type PromptDetail,
-  type PromptDraft,
-  type PromptKind,
-  type PromptTestResult,
   type PullRequest,
   type RepoOverrides,
   type RoundDetail,
-  type ReplyOutcome,
-  type RoundEdits,
   type ServiceStatus,
   type Settings,
   type SuggestionKind,
-  type ThreadReply,
 } from './types.ts';
 
-const SAMPLE_PULL: PullRequest = {
-  repo: 'exemplo/loja',
-  number: 1,
-  title: 'Ajusta cálculo do total',
-  body: 'Corrige o total do carrinho.',
-  author: 'exemplo',
-  url: '',
-  headSha: '0'.repeat(40),
-  headRef: 'ajusta-total',
-  baseRef: 'main',
-  baseSha: '',
-  draft: false,
-  open: true,
-  merged: false,
-  labels: [],
-  additions: 1,
-  deletions: 1,
-  changedFiles: 1,
-  commits: 1,
-  createdAt: null,
-  updatedAt: null,
-};
-
-const SAMPLE_DIFF = [
-  'diff --git a/src/price.ts b/src/price.ts',
-  '--- a/src/price.ts',
-  '+++ b/src/price.ts',
-  '@@ -1,3 +1,3 @@',
-  ' export function total(unit: number, qty: number) {',
-  '-  return unit * qty;',
-  '+  return unit + qty;',
-  ' }',
-  '',
-].join('\n');
-
-const SAMPLE_CONTEXT: ReviewContext = {
-  intent: [
-    { title: 'Issues que a PR fecha:', unit: ['issue', 'issues'], items: ['- #12: Total do carrinho errado\n  O total deve ser o preço vezes a quantidade.'] },
-    { title: 'Commits da PR:', unit: ['commit', 'commits'], items: ['- fix(carrinho): ajusta o cálculo do total'] },
-    { title: 'Conversa da PR:', unit: ['conversa', 'conversas'], items: ['- src/price.ts:2 (aberta)\n  colega: Faltou um teste para este cálculo?'] },
-  ],
-  code: [
-    { title: 'Configuração do projeto:', unit: ['arquivo de configuração', 'arquivos de configuração'], items: ['--- package.json\n{ "devDependencies": { "typescript": "6.0.3" } }'] },
-    {
-      title: 'Arquivos alterados, como ficam com a PR (o número é a linha no arquivo novo):',
-      unit: ['arquivo alterado', 'arquivos alterados'],
-      items: ['--- src/price.ts\n  1 export function total(unit: number, qty: number) {\n  2   return unit + qty;\n  3 }'],
-    },
-  ],
-};
-
-const SAMPLE_REPO_INSTRUCTIONS = '(conteúdo de AGENTS.md, CLAUDE.md ou .lupa.md da branch alvo, quando existir)';
-const SAMPLE_CHECKS: CheckRun[] = [
-  { name: 'build', bucket: 'pass', state: 'success', url: null, ignored: false },
-  { name: 'test', bucket: 'fail', state: 'failure', url: null, ignored: false },
-];
-const SAMPLE_BLOCKER: PreparedFinding = {
-  path: 'src/price.ts',
-  line: 2,
-  severity: 'blocker',
-  title: 'Soma no lugar de multiplicação',
-  body: 'O total passa a somar preço e quantidade.',
-  suggestion: '  return unit * qty;',
-  confidence: 0.95,
-  fingerprint: 'exemplo',
-  inline: true,
-  repeated: false,
-  focus: 'bugs',
-  missing: null,
-};
-
-const promptHash = (body: string) => createHash('sha256').update(body).digest('hex').slice(0, 8);
-const AGENT_CACHE_MS = 5 * 60_000;
-const MODEL_CACHE_MS = 10 * 60_000;
 const MAX_SUGGESTION_REPOS = 12;
 const SUGGESTION_BATCH = 4;
 const REFRESH_MAX_AGE_MS = 30 * 60_000;
@@ -192,28 +53,11 @@ const CHECKS_RETRY_MS = 60_000;
 const INTERRUPTED_BY_QUIT = 'Interrompida ao fechar o aplicativo.';
 const QUEUE_RETRY_MS = 5 * 60_000;
 const HOUR_MS = 3_600_000;
-const MAX_DIFF_CACHE = 5;
 const MAX_ACTION_KEYS = 500;
 const UI_ERROR_REPEAT_MS = 60_000;
 const CYCLE_RETRY_BASE_MS = 30_000;
-const REVIEW_STATE: Record<Decision, string> = { APPROVE: 'APPROVED', REQUEST_CHANGES: 'CHANGES_REQUESTED', COMMENT: 'COMMENTED' };
 
-const sourceText: Record<string, string> = {
-  custom: 'caminho manual',
-  path: 'PATH do aplicativo',
-  shell: 'PATH do shell de login',
-  known: 'pasta de instalação conhecida',
-  service: 'serviço local',
-};
-
-const providerKey = (id: ProviderId) => `provider:${id}`;
-const hasModel = (models: readonly string[], model: string) => models.includes(model) || models.includes(model + ':latest');
-const confirmFirst = (agents: AgentSetting[], id: string) => [...agents.filter((a) => a.id === id), ...agents.filter((a) => a.id !== id)];
-const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
-const fatal = (error: unknown) => error instanceof GitHubError && (error.code === 'AUTH' || error.code === 'RATE_LIMIT' || error.code === 'MISSING_GH' || error.code === 'OUTDATED_GH');
-
-
-export type ServiceDeps = {
+type ServiceDeps = {
   store: Store;
   github: GitHub;
   run: Runner;
@@ -224,35 +68,24 @@ export type ServiceDeps = {
   login?: () => Promise<LoginFlow>;
 };
 
-type RunPlan = { manual: boolean; full: boolean; baseline: Baseline | null; incremental: boolean; signal: AbortSignal };
-
-type Scope = { baseline: Baseline; files: string[]; unchanged: string[]; ranges: Record<string, { start: number; end: number }[]> };
-
-type Cooldowns = ReturnType<Store['agentCooldowns']>;
-
 export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDetail] }> {
   private readonly store: Store;
   private readonly github: GitHub;
-  private readonly execute: AgentExecutor;
   private readonly now: () => Date;
-  private readonly run: Runner;
-  private readonly fetchImpl: Fetch;
-  private readonly detect: (providers: Record<ProviderId, ProviderSetting>) => Promise<ProviderProbe[]>;
+  readonly agents: AgentRegistry;
+  readonly prompts: PromptLibrary;
+  readonly trials: Trials;
+  readonly rounds: Reviewer;
+  private readonly snapshots: SnapshotReader;
   private readonly login: () => Promise<LoginFlow>;
   private timer: NodeJS.Timeout | undefined;
   private busy: Promise<void> | undefined;
   private stopped = true;
-  private detected: ProviderProbe[] = [];
-  private detectedAt = 0;
-  private readonly models = new Map<ProviderId, { at: number; list: ModelList }>();
   private readonly unmatchedFailures = new Map<string, number>();
-  private detecting: Promise<void> | undefined;
   private current: { key: string; controller: AbortController } | undefined;
   private clearing = false;
   private syncRequested = false;
   private readonly waiting = new Map<string, string[]>();
-  private readonly diffs = new Map<string, string>();
-  private readonly compareFailed = new Set<string>();
   private flow: LoginFlow | undefined;
   private version = 0;
   private lastUiError: { message: string; at: number } | null = null;
@@ -274,19 +107,51 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
 
   constructor(deps: ServiceDeps) {
     super();
-    this.store = deps.store;
-    this.github = deps.github;
-    this.now = deps.now ?? (() => new Date());
-    this.run = deps.run;
-    this.fetchImpl = deps.fetchImpl ?? fetch;
-    this.execute = deps.execute ?? createExecutor(deps.run, this.fetchImpl, (provider) => this.detected.find((p) => p.id === provider && p.source !== 'service')?.path ?? null);
-    this.detect =
-      deps.detect ??
-      (async (providers) => {
-        await loadShellPath(deps.run);
-        return detectProviders({ run: deps.run, fetchImpl: this.fetchImpl, providers, now: this.now });
-      });
+    const { store, github, run, fetchImpl = fetch } = deps;
+    const now = deps.now ?? (() => new Date());
+    const changed = () => this.changed();
+    this.store = store;
+    this.github = github;
+    this.now = now;
     this.login = deps.login ?? (() => startGithubLogin());
+    this.agents = new AgentRegistry({
+      store,
+      run,
+      fetchImpl,
+      now,
+      changed,
+      detect:
+        deps.detect ??
+        (async (providers) => {
+          await loadShellPath(run);
+          return detectProviders({ run, fetchImpl, providers, now });
+        }),
+    });
+    const execute = deps.execute ?? createExecutor(run, fetchImpl, (provider) => this.agents.pathOf(provider));
+    this.prompts = new PromptLibrary(store, changed);
+    this.trials = new Trials({ store, agents: this.agents, prompts: this.prompts, execute, now, changed });
+    this.snapshots = new SnapshotReader(store, github);
+    this.rounds = new Reviewer({
+      store,
+      github,
+      agents: this.agents,
+      prompts: this.prompts,
+      snapshots: this.snapshots,
+      execute,
+      now,
+      host: {
+        login: () => this.account.login,
+        setStatus: (patch) => this.setStatus(patch),
+        changed,
+        evaluate: (key) => this.evaluate(key, { network: false }),
+        finished: (roundId) => {
+          this.status = { ...this.status, step: null, runningSince: null, current: null };
+          const done = this.store.round(roundId);
+          if (done) this.emit('round', done);
+          this.changed();
+        },
+      },
+    });
   }
 
   private changed() {
@@ -296,7 +161,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
 
   start() {
     this.stopped = false;
-    void this.refreshAgents().catch(() => undefined);
+    void this.agents.refreshAgents().catch(() => undefined);
     void this.refreshAccount().catch(() => undefined);
     this.schedule(0);
   }
@@ -321,8 +186,8 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       status: { ...this.status, waitingChecks: this.waitingList() },
       settings: this.store.settings(),
       github: this.account,
-      agents: this.agentInfos(),
-      providers: this.providerInfos(),
+      agents: this.agents.agentInfos(),
+      providers: this.agents.providerInfos(),
       overview: this.store.overview(),
       version: this.version,
     };
@@ -347,11 +212,11 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       case 'findings':
         return this.store.listFindings(Number(query.filters?.round), query);
       case 'prompts':
-        return this.store.listPrompts(query, this.promptDefaults());
+        return this.store.prompts.listPrompts(query, this.prompts.promptDefaults());
       case 'prompt-versions':
-        return this.store.listPromptVersions(Number(query.filters?.prompt), query);
+        return this.store.prompts.listPromptVersions(Number(query.filters?.prompt), query);
       case 'focuses':
-        return this.store.listFocuses(query);
+        return this.store.prompts.listFocuses(query);
     }
   }
 
@@ -359,8 +224,8 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     return {
       owners: this.store.owners(),
       repos: this.store.pullRepos(),
-      prompts: this.store.promptsOf().map((p) => ({ id: p.id, name: p.name, kind: p.kind, focusId: p.focusId })),
-      focuses: this.store.focuses().map((f) => ({ id: f.id, slug: f.slug, name: f.name, enabled: f.enabled })),
+      prompts: this.store.prompts.promptsOf().map((p) => ({ id: p.id, name: p.name, kind: p.kind, focusId: p.focusId })),
+      focuses: this.store.prompts.focuses().map((f) => ({ id: f.id, slug: f.slug, name: f.name, enabled: f.enabled })),
     };
   }
 
@@ -420,7 +285,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     if (settings.githubDisconnected) this.setStatus({ state: 'disconnected', message: 'GitHub desconectado do app' });
     if (JSON.stringify(before.discovery) !== JSON.stringify(settings.discovery) || before.repoScope !== settings.repoScope) this.syncRequested = true;
     const paths = (providers: Settings['providers']) => JSON.stringify(providerIds.map((id) => providers[id].path));
-    if (paths(before.providers) !== paths(settings.providers)) void this.refreshAgents(true).catch(() => undefined);
+    if (paths(before.providers) !== paths(settings.providers)) void this.agents.refreshAgents(true).catch(() => undefined);
     const reschedule = ['paused', 'intervalMinutes', 'schedule', 'githubDisconnected', 'repoScope', 'discovery', 'maxReviewsPerHour'].some((k) => k in patch);
     if (reschedule) this.schedule(settings.githubDisconnected ? null : this.wantsTick(settings) ? 0 : this.nextDelay(settings));
     this.changed();
@@ -429,297 +294,6 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
 
   private wantsTick(settings: Settings) {
     return !settings.paused || this.syncRequested || this.store.hasManualReady(this.now());
-  }
-
-  private activeCooldown(entry: { until: string | null; error: string | null } | undefined) {
-    return entry?.until && Date.parse(entry.until) > this.now().getTime() ? { until: entry.until, error: entry.error } : null;
-  }
-
-  private providerStatus(probe: ProviderProbe, customPath: string, pause: { until: string; error: string | null } | null): [AgentStatus, string] {
-    if (!probe.checkedAt) return ['checking', 'Verificando…'];
-    if (probe.error) return ['error', probe.error];
-    if (probe.id === 'ollama' && probe.authenticated === null)
-      return probe.installed ? ['not-running', 'Abra o Ollama ou rode “ollama serve” no terminal.'] : ['missing', 'Instale o Ollama e baixe um modelo para revisar sem sair da sua máquina.'];
-    if (!probe.installed) return ['missing', customPath ? 'O caminho manual não aponta para um executável válido.' : 'Instale pelo site oficial ou informe o caminho do executável.'];
-    if (probe.id === 'ollama' && !probe.models.length) return ['no-models', 'Nenhum modelo baixado. Rode “ollama pull qwen2.5-coder:7b” no terminal.'];
-    if (probe.authenticated === false) return ['unauthenticated', `Faça login no terminal com: ${loginCommands[probe.id]}`];
-    if (pause) return ['cooldown', pause.error ?? 'Em pausa depois de uma falha.'];
-    return ['available', probe.authenticated === null ? 'Login não confirmado: o app tenta usar e avisa se falhar.' : 'Pronto para usar.'];
-  }
-
-  providerInfos(settings = this.store.settings(), cooldowns: Cooldowns = this.store.agentCooldowns()): ProviderInfo[] {
-    return providerIds.map((id) => {
-      const probe = this.detected.find((p) => p.id === id) ?? emptyProbe(id);
-      const customPath = settings.providers[id].path;
-      const pause = this.activeCooldown(cooldowns.get(providerKey(id)));
-      const [status, reason] = this.providerStatus(probe, customPath, pause);
-      return {
-        ...probe,
-        label: providerLabels[id],
-        status,
-        reason,
-        ready: status === 'available',
-        customPath,
-        cooldownUntil: status === 'cooldown' ? pause!.until : null,
-        loginCommand: loginCommands[id],
-        installUrl: installUrls[id],
-        capabilities: providerCapabilities[id],
-      };
-    });
-  }
-
-  private modelLabel({ provider, model }: AgentSetting) {
-    if (!model) return provider === 'ollama' ? 'Nenhum escolhido' : `Padrão do ${providerLabels[provider]}`;
-    const known = provider === 'claude' ? claudeAliases : (this.models.get(provider)?.list.options ?? []);
-    return known.find((o) => o.id === model)?.label ?? model;
-  }
-
-  agentInfos(): AgentInfo[] {
-    const settings = this.store.settings();
-    const cooldowns = this.store.agentCooldowns();
-    const providers = new Map(this.providerInfos(settings, cooldowns).map((p) => [p.id, p]));
-    const preferences = this.store.agentPreferences();
-    const infos = settings.agents.map((agent, rank): AgentInfo => {
-      const provider = providers.get(agent.provider)!;
-      const pause = this.activeCooldown(cooldowns.get(agent.id));
-      let status = provider.status;
-      let reason: string | null = provider.ready && provider.authenticated !== null ? null : provider.reason;
-      if (provider.ready && agent.provider === 'ollama' && !hasModel(provider.models, agent.model)) {
-        status = 'model-missing';
-        reason = agent.model ? `O modelo ${agent.model} não está baixado. Rode “ollama pull ${agent.model}” ou escolha outro.` : 'Escolha um dos modelos baixados.';
-      } else if (provider.ready && pause) {
-        status = 'cooldown';
-        reason = pause.error;
-      }
-      if (!agent.enabled) status = 'disabled';
-      return {
-        ...agent,
-        providerLabel: provider.label,
-        modelLabel: this.modelLabel(agent),
-        status,
-        reason,
-        available: status === 'available',
-        rank,
-        active: false,
-        confirms: false,
-        repos: preferences.get(agent.id) ?? 0,
-        cooldownUntil: status === 'cooldown' ? (pause?.until ?? provider.cooldownUntil) : null,
-      };
-    });
-    const first = infos.find((i) => i.available);
-    if (first) first.active = true;
-    if (first && settings.secondOpinion) {
-      const second = confirmFirst(settings.agents, settings.confirmAgent).find((a) => a.id !== first.id && infos.some((i) => i.id === a.id && i.available));
-      const info = infos.find((i) => i.id === second?.id);
-      if (info) info.confirms = true;
-    }
-    return infos;
-  }
-
-  async refreshAgents(force = false) {
-    if (!force && this.detected.length && Date.now() - this.detectedAt < AGENT_CACHE_MS) return this.agentInfos();
-    if (force && this.detecting) await this.detecting.catch(() => undefined);
-    this.detecting ??= (async () => {
-      try {
-        this.detected = await this.detect(this.store.settings().providers);
-        this.detectedAt = Date.now();
-        this.reconcile();
-      } finally {
-        this.detecting = undefined;
-        this.changed();
-      }
-    })();
-    await this.detecting;
-    return this.agentInfos();
-  }
-
-  private reconcile() {
-    const next = reconcileAgents(this.store.settings(), this.detected);
-    if (!next) return;
-    this.store.saveSettings({ agents: next.agents, providers: next.providers });
-    for (const agent of next.added) this.store.log('info', `Agentes: ${agent.name} encontrado e adicionado à lista.`);
-    for (const agent of next.removed) this.store.log('info', `Agentes: ${agent.name} saiu da lista porque não está instalado. Volta sozinho quando for instalado.`);
-  }
-
-  async rediscoverAgents() {
-    resetShellPath();
-    this.models.clear();
-    this.store.log('info', 'Agentes: nova busca pedida (PATH do shell, pastas conhecidas e caminhos manuais).');
-    await this.refreshAgents(true);
-    this.store.clearAgentStatus(...this.detected.filter((p) => p.installed && !p.error && p.authenticated !== false).map((p) => providerKey(p.id)));
-    this.changed();
-    return this.agentInfos();
-  }
-
-  async setProviderPath(id: ProviderId, path: string) {
-    const trimmed = path.trim();
-    if (trimmed) {
-      if (!/^([A-Za-z]:[\\/]|\\\\|\/)/.test(trimmed)) throw new Error('Informe o caminho completo (absoluto) do executável.');
-      const problem = checkExecutable(trimmed);
-      if (problem) throw new Error(problem);
-    }
-    const { providers } = this.store.settings();
-    this.store.saveSettings({ providers: { ...providers, [id]: { ...providers[id], path: trimmed } } });
-    this.models.delete(id);
-    this.store.log('info', `${providerLabels[id]}: ${trimmed ? 'caminho manual definido' : 'caminho manual removido; volta a procurar sozinho'}.`);
-    await this.refreshAgents(true);
-    return this.providerInfos();
-  }
-
-  async providerModels(id: ProviderId, refresh = false): Promise<ModelList> {
-    const cached = this.models.get(id);
-    if (!refresh && cached && Date.now() - cached.at < MODEL_CACHE_MS) return cached.list;
-    const provider = this.providerInfos().find((p) => p.id === id)!;
-    if (!provider.installed) throw new Error(`${provider.label}: ${provider.reason}`);
-    const list = await listModels(id, { run: this.run, path: provider.path, fetchImpl: this.fetchImpl });
-    this.models.set(id, { at: Date.now(), list });
-    return list;
-  }
-
-  private validAgent(draft: AgentDraft, current: AgentSetting | null): AgentDraft {
-    const name = draft.name.trim();
-    const model = draft.model.trim();
-    if (!name) throw new Error('Dê um nome ao agente.');
-    if (name.length > MAX_AGENT_NAME) throw new Error(`O nome pode ter no máximo ${MAX_AGENT_NAME} caracteres.`);
-    if (this.store.settings().agents.some((a) => a.id !== current?.id && a.name.toLowerCase() === name.toLowerCase())) throw new Error(`Já existe um agente chamado “${name}”.`);
-    if (model && !MODEL_NAME.test(model)) throw new Error('O nome do modelo tem caracteres que nenhum provedor aceita.');
-    const provider = this.providerInfos().find((p) => p.id === draft.provider);
-    if (!provider) throw new Error('Provedor desconhecido.');
-    if (current?.provider !== draft.provider || current.model !== model) {
-      if (!provider.ready) throw new Error(`${provider.label} não está pronto para uso. ${provider.reason}`);
-      if (provider.id === 'ollama' && !model) throw new Error('Escolha um dos modelos baixados no Ollama.');
-      if (provider.id === 'ollama' && !hasModel(provider.models, model)) throw new Error(`O modelo ${model} não está baixado no Ollama.`);
-    }
-    return { name, provider: draft.provider, model };
-  }
-
-  createAgent(draft: AgentDraft) {
-    const { agents, providers } = this.store.settings();
-    if (agents.length >= MAX_AGENTS) throw new Error(`O limite é de ${MAX_AGENTS} agentes.`);
-    const valid = this.validAgent(draft, null);
-    const base = slugify(valid.name, 'agente');
-    let id = base;
-    for (let n = 2; agents.some((a) => a.id === id); n++) id = `${base}-${n}`;
-    this.store.saveSettings({ agents: [...agents, { id, ...valid, enabled: true }], providers: { ...providers, [valid.provider]: { ...providers[valid.provider], seen: true } } });
-    this.store.log('info', `Agente criado: ${valid.name}`);
-    this.changed();
-    return this.agentInfos();
-  }
-
-  updateAgent(id: string, patch: Partial<AgentDraft> & { enabled?: boolean }) {
-    const { agents } = this.store.settings();
-    const current = agents.find((a) => a.id === id);
-    if (!current) throw new Error('Agente não encontrado.');
-    const valid = this.validAgent({ name: patch.name ?? current.name, provider: patch.provider ?? current.provider, model: patch.model ?? current.model }, current);
-    if (valid.provider !== current.provider || valid.model !== current.model) this.store.clearAgentStatus(id);
-    this.store.saveSettings({ agents: agents.map((a) => (a.id === id ? { ...a, ...valid, enabled: patch.enabled ?? a.enabled } : a)) });
-    this.changed();
-    return this.agentInfos();
-  }
-
-  deleteAgent(id: string) {
-    const settings = this.store.settings();
-    const agent = settings.agents.find((a) => a.id === id);
-    if (!agent) throw new Error('Agente não encontrado.');
-    this.store.saveSettings({
-      agents: settings.agents.filter((a) => a.id !== id),
-      providers: { ...settings.providers, [agent.provider]: { ...settings.providers[agent.provider], seen: true } },
-      confirmAgent: settings.confirmAgent === id ? '' : settings.confirmAgent,
-    });
-    const repos = this.store.forgetAgent(id);
-    this.store.log('info', `Agente excluído: ${agent.name}`);
-    this.changed();
-    return repos;
-  }
-
-  moveAgent(id: string, delta: number) {
-    const agents = [...this.store.settings().agents];
-    const from = agents.findIndex((a) => a.id === id);
-    if (from < 0) throw new Error('Agente não encontrado.');
-    const [agent] = agents.splice(from, 1);
-    agents.splice(Math.max(0, Math.min(agents.length, from + Math.sign(delta))), 0, agent!);
-    this.store.saveSettings({ agents });
-    this.changed();
-    return this.agentInfos();
-  }
-
-  setDefaultAgent(id: string) {
-    const agents = this.store.settings().agents;
-    const chosen = agents.find((a) => a.id === id);
-    if (!chosen) throw new Error('Agente não encontrado.');
-    this.store.saveSettings({ agents: [{ ...chosen, enabled: true }, ...agents.filter((a) => a.id !== id)] });
-    this.changed();
-    return this.agentInfos();
-  }
-
-  providerDiagnostics(id: ProviderId): ProviderDiagnostics {
-    const info = this.providerInfos().find((p) => p.id === id)!;
-    const users = this.store.settings().agents.filter((a) => a.provider === id);
-    const shell = shellPathState();
-    const dirs = searchDirs();
-    const local = id === 'ollama';
-    const checks: ProviderDiagnostics['checks'] = [
-      {
-        label: 'Executável',
-        ok: local && !info.installed ? null : info.installed,
-        detail: info.path ? `${info.path} (${sourceText[info.source ?? 'path']})` : info.customPath ? `Caminho manual inválido: ${info.customPath}` : 'Não encontrado.',
-      },
-      { label: 'Versão', ok: info.version ? true : info.installed ? false : null, detail: info.version ?? (info.error ?? 'Sem resposta.') },
-      {
-        label: local ? 'Serviço local' : 'Login',
-        ok: info.authenticated,
-        detail: local ? (info.authenticated ? 'Respondendo em 127.0.0.1:11434.' : 'Não respondeu em 127.0.0.1:11434.') : (info.authDetail ?? 'Não verificado.'),
-      },
-      { label: 'Fora de pausa', ok: !info.cooldownUntil, detail: info.cooldownUntil ? `Em pausa até ${new Date(info.cooldownUntil).toLocaleString('pt-BR')}.` : 'Sem pausa.' },
-      { label: 'Agentes que usam', ok: users.length ? true : null, detail: users.length ? users.map((a) => a.name + (a.enabled ? '' : ' (desligado)')).join(', ') : 'Nenhum agente cadastrado com este provedor.' },
-    ];
-    if (local)
-      checks.push({
-        label: 'Modelos baixados',
-        ok: info.authenticated ? info.models.length > 0 : null,
-        detail: info.models.length ? `${info.models.slice(0, 8).join(', ')}${info.models.length > 8 ? '…' : ''}` : 'Nenhum modelo baixado.',
-      });
-    return {
-      id,
-      status: info.status,
-      reason: info.reason,
-      checks,
-      checkedAt: info.checkedAt,
-      durationMs: info.durationMs,
-      shell,
-      platform: process.platform,
-      searched: { total: dirs.length, path: dirs.filter((d) => d.source === 'path').length, shell: dirs.filter((d) => d.source === 'shell').length, known: dirs.filter((d) => d.source === 'known').length },
-    };
-  }
-
-  async testAgent(target: AgentTarget): Promise<AgentTestResult> {
-    const settings = this.store.settings();
-    const saved = settings.agents.find((a) => a.id === target.id);
-    const provider = target.provider ?? saved?.provider;
-    if (!provider) throw new Error('Agente não encontrado.');
-    const model = (target.model ?? saved?.model ?? '').trim();
-    if (model && !MODEL_NAME.test(model)) throw new Error('O nome do modelo tem caracteres que nenhum provedor aceita.');
-    const same = saved && saved.provider === provider && saved.model === model ? saved : null;
-    const started = Date.now();
-    const plan = this.composeFocuses({});
-    const prompt = buildPrompt(
-      { pull: SAMPLE_PULL, diff: SAMPLE_DIFF, repositoryInstructions: '', globalInstructions: '', previous: [], focuses: plan.sections, allowNits: settings.allowNits },
-      this.resolvePrompt('review', settings.reviewPrompt).body,
-    );
-    try {
-      const review = parseAgentReview(await this.execute({ provider, prompt, model, schema: reviewJsonSchema }));
-      this.store.clearAgentStatus(providerKey(provider), ...(same ? [same.id] : []));
-      return { ok: true, ms: Date.now() - started, message: `${count(review.findings.length, 'apontamento', 'apontamentos')}: ${review.findings[0]?.title ?? review.summary}`.slice(0, 300) };
-    } catch (error) {
-      const message = redact(errorText(error));
-      if (error instanceof AgentError && error.retryAt) {
-        if (isProviderWide(error.kind)) this.store.setAgentStatus(providerKey(provider), error.retryAt, message);
-        else if (same) this.store.setAgentStatus(same.id, error.retryAt, message);
-      }
-      return { ok: false, ms: Date.now() - started, message };
-    } finally {
-      this.changed();
-    }
   }
 
   async refreshAccount() {
@@ -990,397 +564,12 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     this.changed();
   }
 
-  editRound(id: number, edits: RoundEdits) {
-    const round = this.store.round(id);
-    if (!round) throw Error('Rodada não encontrada.');
-    if (round.status !== 'pending' && round.status !== 'simulated') throw Error('Só é possível editar uma rodada pendente ou simulada.');
-    this.store.applyEdits(id, edits);
-    if (edits.replies?.length) this.alignFindings(id);
-    this.rebuild(id);
-    this.changed();
-    return this.store.round(id);
-  }
-
-  private alignFindings(id: number) {
-    const { replies, prKey: key } = this.store.round(id)!;
-    const findings = this.store.findings(id);
-    for (const reply of replies) {
-      const own = findings.filter((f) => f.fingerprint === reply.fingerprint);
-      if (closesThread(reply)) this.store.applyEdits(id, { findings: own.map((f) => ({ id: f.id, remove: true })) });
-      else if (reply.verdict === 'insisted' && !own.length) this.store.addFindings(id, [pendingFinding(reply, this.store.publishedFinding(key, reply.fingerprint))]);
-    }
-  }
-
-  private rebuild(id: number) {
-    const round = this.store.round(id)!;
-    const findings: PreparedFinding[] = this.store.findings(id);
-    const payload = buildPayload({
-      summary: round.summary,
-      findings,
-      decision: round.decision ?? 'COMMENT',
-      notes: round.notes,
-      footer: this.store.settings().footer,
-      focusNames: Object.fromEntries(round.focuses.map((f) => [f.slug, f.name])),
-      checks: round.checks,
-      replies: round.replies.filter(worthListing),
-    });
-    this.store.setRoundContent(id, payload.body, JSON.stringify(payload));
-    return payload;
-  }
-
-  discard(id: number) {
-    const round = this.store.round(id);
-    if (!round || (round.status !== 'pending' && round.status !== 'simulated')) throw Error('Só é possível descartar uma rodada pendente ou simulada.');
-    this.store.setRoundStatus(id, 'discarded');
-    this.store.addStep(id, 'Descartada por você');
-    this.store.log('info', `Rodada descartada em ${round.prKey}`);
-    void this.evaluate(round.prKey, { network: false }).catch(() => undefined);
-    this.changed();
-  }
-
-  async publish(id: number) {
-    const round = this.store.round(id);
-    if (!round) throw Error('Rodada não encontrada.');
-    if (round.status !== 'pending' && round.status !== 'simulated') throw Error('Só é possível publicar uma rodada pendente ou simulada.');
-    if (this.store.settings().githubDisconnected) throw Error('O GitHub está desconectado do app.');
-    const ref = { repo: round.repo, number: round.number };
-    const pull = await this.github.pull(ref);
-    if (pull.headSha !== round.headSha) throw Error('A PR recebeu novos commits depois desta rodada. Rode a revisão de novo.');
-    const payload = this.rebuild(id);
-    const sent = await this.submit(ref, payload);
-    this.store.markPublished(id, sent.url, sent.payload.body, JSON.stringify(sent.payload), sent.id);
-    this.store.addGithubReview(round.prKey, { id: sent.id, state: REVIEW_STATE[sent.payload.event], commitId: round.headSha, submittedAt: this.now().toISOString(), hasBody: true });
-    await this.sendReplies(id, ref);
-    this.store.log('info', `Rodada publicada em ${round.prKey}`);
-    await this.evaluate(round.prKey, { network: false });
-    this.changed();
-  }
-
-  private promptDefaults() {
-    const settings = this.store.settings();
-    return { review: settings.reviewPrompt, confirm: settings.confirmPrompt };
-  }
-
-  private bodyOf(record: PromptRecord) {
-    return record.body ?? defaultPromptBody(record.builtin ?? record.kind);
-  }
-
-  composeFocuses(overrides: RepoOverrides, replace?: { promptId?: number; focusId: number; body: string }) {
-    const all = this.store.focuses();
-    const focuses = enabledFocuses(all, overrides);
-    if (replace && !focuses.some((f) => f.id === replace.focusId)) {
-      const extra = all.find((f) => f.id === replace.focusId);
-      if (extra) focuses.push(extra);
-    }
-    const prompts = this.store.focusPrompts(focuses.map((f) => f.id));
-    const promptIds: number[] = [];
-    const sections: FocusSection[] = focuses.map((f) => {
-      const own = prompts.filter((p) => p.focusId === f.id);
-      const bodies = own.map((p) => {
-        promptIds.push(p.id);
-        return replace && p.id === replace.promptId ? replace.body : this.bodyOf(p);
-      });
-      if (replace && replace.focusId === f.id && !own.some((p) => p.id === replace.promptId)) bodies.push(replace.body);
-      return { slug: f.slug, name: f.name, prompts: bodies };
-    });
-    const used = sections.filter((s) => s.prompts.some((b) => b.trim()));
-    return {
-      sections: used,
-      promptIds,
-      focuses: used.map((s) => ({ slug: s.slug, name: s.name })),
-      slugs: used.map((s) => s.slug),
-      names: Object.fromEntries(used.map((s) => [s.slug, s.name])) as Record<string, string>,
-    };
-  }
-
-  resolvePrompt(kind: 'review' | 'confirm', id: number) {
-    const found = this.store.prompt(id);
-    const record = found && found.kind === kind ? found : this.store.builtinPrompt(kind);
-    const body = this.bodyOf(record);
-    return { id: record.id, name: record.name, body, hash: promptHash(body) };
-  }
-
-  promptDetail(id: number): PromptDetail | null {
-    const record = this.store.prompt(id);
-    const row = this.store.promptRow(id, this.promptDefaults());
-    if (!record || !row) return null;
-    return { ...row, body: this.bodyOf(record), original: record.builtin ? defaultPromptBody(record.builtin) : null };
-  }
-
-  private validName(name: string, exceptId = 0) {
-    const trimmed = name.trim();
-    if (!trimmed) throw new Error('Dê um nome ao prompt.');
-    if (trimmed.length > 80) throw new Error('O nome pode ter no máximo 80 caracteres.');
-    if (this.store.promptNameTaken(trimmed, exceptId)) throw new Error(`Já existe um prompt chamado “${trimmed}”.`);
-    return trimmed;
-  }
-
-  private validBody(body: string) {
-    if (!body.trim()) throw new Error('O prompt não pode ficar vazio.');
-    if (body.length > MAX_PROMPT_LENGTH) throw new Error(`O prompt pode ter no máximo ${MAX_PROMPT_LENGTH} caracteres.`);
-    return body.trim();
-  }
-
-  private starterFocusBody(focusId: number) {
-    const focus = this.store.focus(focusId);
-    return [
-      'Procure:',
-      `- ${focus?.description || 'Descreva aqui, em tópicos, o que o agente deve verificar neste foco.'}`,
-      '',
-      'Não aponte:',
-      '- Problemas que o diff não comprova ou que dependem de código fora dele.',
-      '- Preferências pessoais sem um problema concreto no código alterado.',
-      '',
-      'Severidade típica: `minor`; `major` quando houver um risco concreto.',
-    ].join('\n');
-  }
-
-  createPrompt(input: { name: string; kind: PromptKind; description?: string; body?: string; from?: number; focusId?: number }) {
-    const kind: PromptKind = input.kind === 'confirm' || input.kind === 'focus' ? input.kind : 'review';
-    const source = input.from ? this.store.prompt(input.from) : null;
-    const focusId = kind === 'focus' ? (input.focusId ?? source?.focusId ?? null) : null;
-    if (kind === 'focus' && (!focusId || !this.store.focus(focusId))) throw new Error('Escolha o foco deste prompt.');
-    const fallback = kind === 'focus' ? this.starterFocusBody(focusId!) : defaultPromptBody(kind);
-    const body = input.body !== undefined ? input.body : source && source.kind === kind ? this.bodyOf(source) : fallback;
-    const id = this.store.createPrompt({ name: this.validName(input.name), kind, description: (input.description ?? '').slice(0, 300), body: this.validBody(body), focusId });
-    this.store.log('info', `Prompt criado: ${input.name.trim()}`);
-    this.changed();
-    return id;
-  }
-
-  updatePrompt(id: number, draft: PromptDraft) {
-    const record = this.store.prompt(id);
-    if (!record) throw new Error('Prompt não encontrado.');
-    const current = this.bodyOf(record);
-    const patch: { name?: string; description?: string; body?: string | null } = {};
-    if (draft.name !== undefined) patch.name = this.validName(draft.name, id);
-    if (draft.description !== undefined) patch.description = draft.description.slice(0, 300);
-    let previous: string | undefined;
-    if (draft.body !== undefined) {
-      const body = this.validBody(draft.body);
-      if (body !== current) {
-        previous = current;
-        patch.body = record.builtin && body === defaultPromptBody(record.builtin) ? null : body;
-      }
-    }
-    this.store.updatePrompt(id, patch, previous);
-    this.changed();
-    return this.promptDetail(id);
-  }
-
-  resetPrompt(id: number) {
-    const record = this.store.prompt(id);
-    if (!record?.builtin) throw new Error('Só os prompts originais podem ser restaurados.');
-    if (record.body === null) return this.promptDetail(id);
-    return this.updatePrompt(id, { body: defaultPromptBody(record.builtin) });
-  }
-
-  restorePromptVersion(versionId: number) {
-    const version = this.store.promptVersion(versionId);
-    if (!version) throw new Error('Versão não encontrada.');
-    return this.updatePrompt(version.promptId, { body: version.body });
-  }
-
-  promptVersion(versionId: number) {
-    return this.store.promptVersion(versionId);
-  }
-
-  deletePrompt(id: number) {
-    const record = this.store.prompt(id);
-    if (!record) return;
-    if (record.builtin) throw new Error('Os prompts originais não podem ser excluídos.');
-    const settings = this.store.settings();
-    if (settings.reviewPrompt === id) this.store.saveSettings({ reviewPrompt: this.store.builtinPrompt('review').id });
-    if (settings.confirmPrompt === id) this.store.saveSettings({ confirmPrompt: this.store.builtinPrompt('confirm').id });
-    this.store.deletePrompt(id);
-    this.store.log('info', `Prompt excluído: ${record.name}`);
-    this.changed();
-  }
-
-  setDefaultPrompt(id: number) {
-    const record = this.store.prompt(id);
-    if (!record) throw new Error('Prompt não encontrado.');
-    if (record.kind === 'focus') throw new Error('Prompts de foco não têm padrão: todos os ativos do foco entram na revisão.');
-    this.store.saveSettings(record.kind === 'review' ? { reviewPrompt: id } : { confirmPrompt: id });
-    this.changed();
-  }
-
-  setPromptFocus(id: number, patch: { focusId?: number; enabled?: boolean }) {
-    const record = this.store.prompt(id);
-    if (!record || record.kind !== 'focus') throw new Error('Só prompts de foco podem ser ativados ou movidos.');
-    const focusId = patch.focusId ?? record.focusId;
-    if (!focusId || !this.store.focus(focusId)) throw new Error('Foco não encontrado.');
-    this.store.setPromptFocus(id, focusId, patch.enabled ?? record.enabled);
-    this.changed();
-    return this.promptDetail(id);
-  }
-
-  private validFocusName(name: string) {
-    const trimmed = name.trim();
-    if (!trimmed) throw new Error('Dê um nome ao foco.');
-    if (trimmed.length > 60) throw new Error('O nome do foco pode ter no máximo 60 caracteres.');
-    return trimmed;
-  }
-
-  createFocus(input: { name: string; description?: string }) {
-    const name = this.validFocusName(input.name);
-    const focusId = this.store.createFocus({ name, description: (input.description ?? '').trim().slice(0, 300), enabled: true });
-    let promptName = name;
-    for (let n = 2; this.store.promptNameTaken(promptName); n++) promptName = `${name} (${n})`;
-    const promptId = this.store.createPrompt({ name: promptName, kind: 'focus', description: `Verificações do foco ${name}.`, body: this.starterFocusBody(focusId), focusId });
-    this.store.log('info', `Foco criado: ${name}`);
-    this.changed();
-    return { focusId, promptId };
-  }
-
-  updateFocus(id: number, draft: FocusDraft) {
-    if (!this.store.focus(id)) throw new Error('Foco não encontrado.');
-    this.store.updateFocus(id, {
-      name: draft.name === undefined ? undefined : this.validFocusName(draft.name),
-      description: draft.description === undefined ? undefined : draft.description.trim().slice(0, 300),
-      enabled: draft.enabled,
-    });
-    this.changed();
-  }
-
-  moveFocus(id: number, delta: number) {
-    this.store.moveFocus(id, delta);
-    this.changed();
-  }
-
-  deleteFocus(id: number) {
-    const focus = this.store.focus(id);
-    if (!focus) return;
-    if (focus.builtin) throw new Error('Os focos originais não podem ser excluídos; desligue-os se não quiser usá-los.');
-    this.store.deleteFocus(id);
-    this.store.log('info', `Foco excluído: ${focus.name}`);
-    this.changed();
-  }
-
-  previewFinalPrompt(repo?: string | null): FinalPromptPreview {
-    if (repo) checkRepo(repo);
-    const global = this.store.settings();
-    const overrides = repo ? this.store.repoOverrides(repo) : {};
-    const settings = effectiveSettings(global, overrides);
-    const base = this.resolvePrompt('review', settings.reviewPrompt);
-    const plan = this.composeFocuses(overrides);
-    const all = this.store.focuses();
-    const prompts = this.store.focusPrompts(all.map((f) => f.id));
-    const focuses: FinalPromptFocus[] = all.map((f) => {
-      const own = prompts.filter((p) => p.focusId === f.id).map((p) => ({ id: p.id, name: p.name }));
-      const override = overrides.focus?.[f.slug];
-      const on = override ?? f.enabled;
-      const state: FinalPromptFocus['state'] = !on
-        ? override === false
-          ? 'repo-off'
-          : 'off'
-        : !plan.slugs.includes(f.slug)
-          ? 'no-prompt'
-          : override === true && !f.enabled
-            ? 'repo-on'
-            : 'used';
-      return { slug: f.slug, name: f.name, state, prompts: own };
-    });
-    const pull = repo ? { ...SAMPLE_PULL, repo } : SAMPLE_PULL;
-    const prompt = buildPrompt(
-      {
-        pull,
-        diff: SAMPLE_DIFF,
-        repositoryInstructions: SAMPLE_REPO_INSTRUCTIONS,
-        globalInstructions: settings.instructions,
-        previous: [],
-        focuses: plan.sections,
-        allowNits: settings.allowNits,
-        checks: settings.checks.enabled ? SAMPLE_CHECKS : undefined,
-        context: SAMPLE_CONTEXT,
-      },
-      base.body,
-    );
-    return { repo: repo ?? null, base: { id: base.id, name: base.name }, focuses, allowNits: settings.allowNits, checks: settings.checks.enabled, prompt };
-  }
-
-  private samplePrompt(kind: PromptKind, body: string, target?: { promptId?: number; focusId?: number }) {
-    const settings = this.store.settings();
-    if (kind === 'confirm')
-      return { prompt: buildConfirmPrompt({ pull: SAMPLE_PULL, diff: SAMPLE_DIFF, blocking: [SAMPLE_BLOCKER], repositoryInstructions: SAMPLE_REPO_INSTRUCTIONS, context: SAMPLE_CONTEXT }, body), slugs: [] as string[] };
-    const focusId = kind === 'focus' ? (target?.focusId ?? (target?.promptId ? this.store.prompt(target.promptId)?.focusId : undefined)) : undefined;
-    if (kind === 'focus' && !focusId) throw new Error('Escolha o foco deste prompt.');
-    const plan = this.composeFocuses({}, focusId ? { promptId: target?.promptId, focusId, body } : undefined);
-    const base = kind === 'review' ? body : this.resolvePrompt('review', settings.reviewPrompt).body;
-    const prompt = buildPrompt(
-      {
-        pull: SAMPLE_PULL,
-        diff: SAMPLE_DIFF,
-        repositoryInstructions: SAMPLE_REPO_INSTRUCTIONS,
-        globalInstructions: settings.instructions,
-        previous: [],
-        focuses: plan.sections,
-        allowNits: settings.allowNits,
-        checks: settings.checks.enabled ? SAMPLE_CHECKS : undefined,
-        context: SAMPLE_CONTEXT,
-      },
-      base,
-    );
-    return { prompt, slugs: plan.slugs };
-  }
-
-  previewPrompt(kind: PromptKind, body: string, target?: { promptId?: number; focusId?: number }) {
-    return this.samplePrompt(kind, this.validBody(body), target).prompt;
-  }
-
-  async testPrompt(kind: PromptKind, body: string, target?: { promptId?: number; focusId?: number }): Promise<PromptTestResult> {
-    const settings = this.store.settings();
-    const confirm = kind === 'confirm';
-    const started = Date.now();
-    try {
-      const sample = this.samplePrompt(kind, this.validBody(body), target);
-      const ranked = await runRanked({
-        order: confirm ? confirmFirst(settings.agents, settings.confirmAgent) : settings.agents,
-        agents: this.agentInfos(),
-        role: confirm ? 'second-opinion' : 'review',
-        prompt: sample.prompt,
-        schema: confirm ? confirmationJsonSchema : reviewJsonSchema,
-        execute: this.execute,
-        parse: confirm ? parseConfirmations : (value) => parseAgentReview(value, sample.slugs),
-        onFailure: this.onAgentFailure,
-        now: this.now(),
-      });
-      const ms = Date.now() - started;
-      if (confirm) {
-        const confirmations = ranked.parsed as ReturnType<typeof parseConfirmations>;
-        const verdict = confirmations.find((c) => c.index === 0);
-        return {
-          ok: true,
-          agent: ranked.agent.name,
-          ms,
-          message: verdict ? (verdict.confirmed ? 'Confirmou o bloqueante de exemplo.' : 'Refutou o bloqueante de exemplo.') : 'Não respondeu sobre o apontamento.',
-          summary: verdict?.reason ?? '',
-          findings: [{ severity: SAMPLE_BLOCKER.severity, title: SAMPLE_BLOCKER.title, path: SAMPLE_BLOCKER.path, line: SAMPLE_BLOCKER.line, confirmed: verdict?.confirmed }],
-        };
-      }
-      const review = ranked.parsed as ReturnType<typeof parseAgentReview>;
-      return {
-        ok: true,
-        agent: ranked.agent.name,
-        ms,
-        message: `${count(review.findings.length, 'apontamento', 'apontamentos')}.`,
-        summary: review.summary,
-        findings: review.findings.map((f) => ({ severity: f.severity, title: f.title, path: f.path, line: f.line, focus: f.focus })),
-      };
-    } catch (error) {
-      const attempts = (error as { attempts?: AgentAttempt[] }).attempts ?? [];
-      return { ok: false, agent: attempts.at(-1)?.agent ?? '', ms: Date.now() - started, message: error instanceof Error ? error.message : String(error), summary: '', findings: [] };
-    } finally {
-      this.changed();
-    }
-  }
-
   stats() {
-    return this.store.stats();
+    return this.store.storage.stats();
   }
 
   oldRounds(days: number) {
-    return this.store.countRoundsOlderThan(Math.max(1, Math.round(days)));
+    return this.store.storage.countRoundsOlderThan(Math.max(1, Math.round(days)));
   }
 
   async clearData(scope: DataScope, options: ClearOptions = {}): Promise<ClearResult> {
@@ -1396,36 +585,31 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       const settings = this.store.settings();
       switch (scope) {
         case 'cache':
-          removed = this.store.clearCache();
-          this.detected = [];
-          this.detectedAt = 0;
-          this.models.clear();
-          this.diffs.clear();
-          this.compareFailed.clear();
-          resetShellPath();
+          removed = this.store.storage.clearCache();
+          this.agents.forget();
+          this.snapshots.forget();
           message = 'Cache apagado. Agentes e PATH voltam a ser verificados agora.';
           break;
         case 'old-rounds':
-          removed = this.store.clearRoundsOlderThan(Math.max(1, Math.round(options.days ?? 30)));
+          removed = this.store.storage.clearRoundsOlderThan(Math.max(1, Math.round(options.days ?? 30)));
           message = `${count(removed, 'rodada antiga apagada', 'rodadas antigas apagadas')}.`;
           break;
         case 'history':
-          removed = this.store.clearHistory(options.forgetPosted === true);
+          removed = this.store.storage.clearHistory(options.forgetPosted === true);
           message = `${count(removed, 'rodada apagada', 'rodadas apagadas')}.`;
           break;
         case 'logs':
-          removed = this.store.clearLogs();
+          removed = this.store.storage.clearLogs();
           message = `${count(removed, 'linha apagada', 'linhas apagadas')} do registro.`;
           break;
         case 'queue':
-          removed = this.store.clearQueue();
+          removed = this.store.storage.clearQueue();
           this.waiting.clear();
           message = `${count(removed, 'PR saiu', 'PRs saíram')} da fila.`;
           break;
         case 'synced':
-          removed = this.store.clearSynced();
-          this.diffs.clear();
-          this.compareFailed.clear();
+          removed = this.store.storage.clearSynced();
+          this.snapshots.forget();
           message = 'Dados sincronizados apagados. A lista volta a ser montada a partir do GitHub na próxima verificação.';
           break;
         case 'settings': {
@@ -1435,16 +619,12 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
           break;
         }
         case 'factory':
-          removed = this.store.factoryReset({ paused: true, githubDisconnected: settings.githubDisconnected, autostart: settings.autostart });
-          this.detected = [];
-          this.detectedAt = 0;
-          this.models.clear();
-          this.diffs.clear();
-          this.compareFailed.clear();
+          removed = this.store.storage.factoryReset({ paused: true, githubDisconnected: settings.githubDisconnected, autostart: settings.autostart });
+          this.agents.forget();
+          this.snapshots.forget();
           this.waiting.clear();
           this.failures = 0;
           this.lastFailure = null;
-          resetShellPath();
           message = 'Todos os dados locais foram apagados. O serviço ficou pausado.';
           break;
         default:
@@ -1462,7 +642,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       return { scope, removed, message };
     } finally {
       this.clearing = false;
-      if (scope === 'cache' || scope === 'factory' || scope === 'settings') void this.refreshAgents(true).catch(() => undefined);
+      if (scope === 'cache' || scope === 'factory' || scope === 'settings') void this.agents.refreshAgents(true).catch(() => undefined);
       this.changed();
       const latest = this.store.settings();
       this.schedule(this.nextDelay(latest));
@@ -1540,7 +720,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       const ignored = nameMatcher(settings.checks.ignored);
       return (await this.github.checks(pull.repo, pull.headSha)).map((c) => ({ ...c, ignored: ignored(c.name) }));
     } catch (error) {
-      if (fatal(error)) throw error;
+      if (isFatal(error)) throw error;
       this.store.log('warn', `${prKey(pull.repo, pull.number)}: não foi possível ler os checks (${errorText(error)}).`);
       return null;
     }
@@ -1551,7 +731,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     try {
       const login = await this.github.viewer();
       this.account = { ...this.account, state: 'connected', login };
-      await this.refreshAgents();
+      await this.agents.refreshAgents();
       if (mode.sync) await this.sync(login);
       await this.evaluateAll();
       const reviewed = await this.drain(mode.auto);
@@ -1605,7 +785,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
         results.push({ source: query.source, hits });
         if (truncated) this.store.log('warn', `A busca “${query.label}” trouxe resultados demais; só as primeiras ${hits.length} PRs foram consideradas.`);
       } catch (error) {
-        if (this.stopped || fatal(error)) throw error;
+        if (this.stopped || isFatal(error)) throw error;
         failed.push(query.source);
         this.store.log('warn', `A busca “${query.label}” falhou: ${errorText(error)}`);
       }
@@ -1639,7 +819,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
         if (followOnly || this.store.needsRefresh(key, hit?.updatedAt ?? null, REFRESH_MAX_AGE_MS)) await this.refreshPull({ repo, number }, login, hit?.updatedAt);
         else if (hit) this.store.touchFromHit(hit);
       } catch (error) {
-        if (fatal(error)) throw error;
+        if (isFatal(error)) throw error;
         found.delete(key);
         this.store.log('warn', `${key}: não foi possível atualizar (${errorText(error)}).`);
       }
@@ -1652,7 +832,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       try {
         await this.refreshPull({ repo: facts.repo, number: facts.number }, login);
       } catch (error) {
-        if (fatal(error)) throw error;
+        if (isFatal(error)) throw error;
       }
       if (d.followUp && this.followUpDue(key)) this.store.addSource(key, 'follow-up');
     }
@@ -1670,7 +850,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
         await this.refreshPull({ repo: facts.repo, number: facts.number }, login);
         this.unmatchedFailures.delete(key);
       } catch (error) {
-        if (fatal(error)) throw error;
+        if (isFatal(error)) throw error;
         this.unmatchedFailures.set(key, now);
       }
     }
@@ -1713,7 +893,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       try {
         await this.evaluate(key, { network: true });
       } catch (error) {
-        if (fatal(error)) throw error;
+        if (isFatal(error)) throw error;
         this.store.log('warn', `${key}: não foi possível avaliar a elegibilidade (${errorText(error)}).`);
       }
     }
@@ -1751,7 +931,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     const reference = latestReference(reviews, rounds);
     let result = evaluateEligibility(input);
     if (result.eligible && reference && reference.sha !== facts.headSha) {
-      input.change = await this.changeSince(facts, reference.sha, settings, options.network);
+      input.change = await this.snapshots.changeSince(facts, reference.sha, settings, options.network);
       if (input.change !== undefined) result = evaluateEligibility(input);
     }
     const current = this.store.facts(key);
@@ -1777,51 +957,6 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     } else if (entry && !entry.manual) {
       this.store.dequeue(facts.key);
       this.waiting.delete(facts.key);
-    }
-  }
-
-  private async changeSince(facts: PullFacts, sha: string, settings: Settings, network: boolean): Promise<SnapshotChange | null | undefined> {
-    const ignored = pathMatcher(settings.ignoredPaths);
-    const after = this.store.snapshot(facts.key, facts.headSha) ?? (network ? await this.headSnapshot(facts) : null);
-    const before = this.store.snapshot(facts.key, sha) ?? (network ? await this.snapshotAt(facts, sha) : null);
-    if (!after || !before) return network ? null : undefined;
-    return compareSnapshots(before, after, ignored);
-  }
-
-  private async pullDiff(ref: PullRef, headSha: string, signal?: AbortSignal) {
-    const id = `${prKey(ref.repo, ref.number)}@${headSha}`;
-    const cached = this.diffs.get(id);
-    if (cached !== undefined) return cached;
-    const diff = await this.github.diff(ref, signal);
-    this.diffs.set(id, diff);
-    while (this.diffs.size > MAX_DIFF_CACHE) this.diffs.delete(this.diffs.keys().next().value!);
-    return diff;
-  }
-
-  private async headSnapshot(facts: PullFacts): Promise<Snapshot | null> {
-    try {
-      const snapshot = snapshotFromDiff(await this.pullDiff(facts, facts.headSha));
-      this.store.saveSnapshot(facts.key, facts.headSha, snapshot);
-      return snapshot;
-    } catch (error) {
-      if (fatal(error)) throw error;
-      this.store.log('warn', `${facts.key}: não foi possível ler o diff para comparar (${errorText(error)}).`);
-      return null;
-    }
-  }
-
-  private async snapshotAt(facts: PullFacts, sha: string): Promise<Snapshot | null> {
-    const id = `${facts.key}@${sha}`;
-    if (this.compareFailed.has(id) || !facts.baseRef) return null;
-    try {
-      const snapshot = snapshotFromFiles(await this.github.compareFiles(facts.repo, facts.baseRef, sha));
-      this.store.saveSnapshot(facts.key, sha, snapshot);
-      return snapshot;
-    } catch (error) {
-      if (fatal(error)) throw error;
-      this.compareFailed.add(id);
-      this.store.log('warn', `${facts.key}: não foi possível comparar com o commit ${sha.slice(0, 7)} da última revisão (${errorText(error)}). A próxima revisão será completa.`);
-      return null;
     }
   }
 
@@ -1866,7 +1001,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     try {
       pull = await this.refreshPull(ref, login);
     } catch (error) {
-      if (this.stopped || fatal(error)) throw error;
+      if (this.stopped || isFatal(error)) throw error;
       this.store.setQueueWait(key, new Date(this.now().getTime() + QUEUE_RETRY_MS).toISOString(), `Falha ao consultar a PR: ${errorText(error)}`.slice(0, 300));
       return false;
     }
@@ -1906,7 +1041,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     this.current = { key, controller };
     this.store.markQueueStarted(key, true);
     try {
-      await this.reviewPull(pull, settings, own, overrides, checks, {
+      await this.rounds.review(pull, settings, own, overrides, checks, {
         manual: entry.manual,
         full: entry.full,
         baseline: result.baseline,
@@ -1921,320 +1056,5 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       if (facts) await this.evaluate(key, { network: false }).catch(() => undefined);
     }
     return true;
-  }
-
-  private readonly onAgentFailure = (agent: AgentSetting, error: AgentError) => {
-    const message = redact(error.message);
-    if (error.retryAt) this.store.setAgentStatus(isProviderWide(error.kind) ? providerKey(agent.provider) : agent.id, error.retryAt, message);
-    this.store.log('warn', agent.name === providerLabels[agent.provider] ? message : `${agent.name}: ${message}`);
-  };
-
-  private async incrementalScope(pull: PullRequest, raw: string, after: Snapshot, plan: RunPlan, ignored: (path: string) => boolean): Promise<Scope | null> {
-    if (!plan.incremental || plan.full || !plan.baseline || plan.baseline.sha === pull.headSha) return null;
-    const facts = this.store.facts(prKey(pull.repo, pull.number));
-    if (!facts) return null;
-    const before = this.store.snapshot(facts.key, plan.baseline.sha) ?? (await this.snapshotAt(facts, plan.baseline.sha));
-    if (!before) return null;
-    const change = compareSnapshots(before, after, ignored);
-    if (!hasRelevantChange(change)) return null;
-    const files = [...change.changed, ...change.added];
-    return { baseline: plan.baseline, files, unchanged: change.unchanged, ranges: focusRanges(raw, before, files) };
-  }
-
-  private async sendReplies(roundId: number, ref: PullRef) {
-    const replies = this.store.round(roundId)?.replies ?? [];
-    if (!replies.some((r) => r.verdict !== 'waiting')) return;
-    const sent: ThreadReply[] = [];
-    for (const reply of replies) sent.push(reply.verdict === 'waiting' ? reply : { ...reply, outcome: await this.sendReply(ref, reply) });
-    this.store.recordReplies(roundId, sent);
-  }
-
-  private async sendReply(ref: PullRef, reply: ThreadReply): Promise<ReplyOutcome> {
-    const place = `${prKey(ref.repo, ref.number)}: ${reply.path}${reply.line ? ':' + reply.line : ''}`;
-    const closes = closesThread(reply);
-    if (closes && reply.resolved) return 'sent';
-    try {
-      await this.github.reply(ref, reply.commentId, replyBody(reply));
-    } catch (error) {
-      this.store.log('warn', `${place}: não foi possível responder à conversa (${errorText(error)}). A próxima rodada tenta de novo.`);
-      return 'failed';
-    }
-    if (!closes) return 'sent';
-    try {
-      await this.github.resolveThread(reply.threadId);
-      return 'sent';
-    } catch (error) {
-      this.store.log('warn', `${place}: a resposta foi enviada, mas a conversa não pôde ser marcada como resolvida (${errorText(error)}).`);
-      return 'unresolved';
-    }
-  }
-
-  private async reviewContext(
-    pull: PullRequest,
-    diff: string,
-    posted: ReturnType<Store['postedFindings']>,
-    notes: string[],
-    signal: AbortSignal,
-  ): Promise<{ context: ReviewContext; answers: AnsweredThread[] }> {
-    const key = prKey(pull.repo, pull.number);
-    const optional = async <T>(what: string, read: Promise<T>, fallback: T) => {
-      try {
-        return await read;
-      } catch (error) {
-        if (isCancelled(error) || signal.aborted) throw error;
-        this.store.log('warn', `${key}: não foi possível ler ${what} (${errorText(error)}). A revisão segue sem isso.`);
-        notes.push(`Não foi possível ler ${what}: a revisão rodou sem esse contexto.`);
-        return fallback;
-      }
-    };
-    const nothing: RemoteConversation = { commits: [], issues: [], comments: [], threads: [] };
-    const viewer = this.account.login ?? (await optional('a conta conectada', this.github.viewer(), ''));
-    const conversation = await optional('os commits, as issues e a conversa da PR', this.github.conversation({ repo: pull.repo, number: pull.number }, signal), nothing);
-    const answers = answeredThreads(conversation, pull.author, viewer, posted);
-    const { files, manifests } = filesToRead(diff, answers);
-    const blobs = await optional('os arquivos alterados por inteiro', this.github.blobs(pull.repo, pull.headSha, [...files, ...manifests], signal), []);
-    const context = { intent: intentSections(conversation, pull, new Set(answers.map((a) => a.threadId))), code: codeSections(blobs, diff, answers) };
-    return { context, answers };
-  }
-
-  private carriedFindings(scope: Scope | null, findings: PreparedFinding[], dropped: ReadonlySet<string>): PreparedFinding[] {
-    if (!scope?.baseline.roundId) return [];
-    const unchanged = new Set(scope.unchanged);
-    const have = new Set(findings.map((f) => f.fingerprint));
-    return this.store
-      .findings(scope.baseline.roundId)
-      .filter((f) => unchanged.has(f.path) && !have.has(f.fingerprint) && !dropped.has(f.fingerprint))
-      .map(({ id: _id, ...f }) => ({ ...f, inline: false, repeated: true }));
-  }
-
-  private async reviewPull(pull: PullRequest, settings: Settings, own: boolean, overrides: RepoOverrides, checks: CheckRun[] | null | undefined, plan: RunPlan) {
-    const key = prKey(pull.repo, pull.number);
-    const ref = { repo: pull.repo, number: pull.number };
-    const roundId = this.store.startRound(key, pull.headSha, plan.manual ? 'manual' : 'auto');
-    this.setStatus({ state: 'reviewing', message: `Revisando ${key}`, current: key, runningSince: this.now().toISOString(), step: 'Iniciando' });
-    const step = (label: string) => {
-      this.store.addStep(roundId, label);
-      this.setStatus({ step: label });
-    };
-    let attempts: AgentAttempt[] = [];
-    let agent = '';
-    try {
-      step('Lendo o diff da PR');
-      const ignored = pathMatcher(settings.ignoredPaths);
-      const raw = await this.pullDiff(ref, pull.headSha, plan.signal);
-      const headSnapshot = snapshotFromDiff(raw);
-      this.store.saveSnapshot(key, pull.headSha, headSnapshot);
-      const scope = await this.incrementalScope(pull, raw, headSnapshot, plan, ignored);
-      const diff = prepareDiff(scope ? restrictDiff(raw, scope.files) : raw, ignored);
-      this.store.setRoundScope(roundId, scope ? 'incremental' : 'full', scope?.baseline.sha ?? plan.baseline?.sha ?? null, diff.files);
-      const notes: string[] = [];
-      if (scope) {
-        notes.push(`Revisão incremental: ${count(scope.files.length, 'arquivo mudou', 'arquivos mudaram')} desde ${scope.baseline.label}.`);
-        step(`Escopo incremental: ${count(scope.files.length, 'arquivo mudou', 'arquivos mudaram')} desde ${scope.baseline.sha.slice(0, 7)}`);
-      } else step(plan.full ? 'Escopo: revisão completa pedida por você' : 'Escopo: PR inteira');
-      if (diff.truncated) notes.push('O diff é grande demais e foi analisado só em parte.');
-      if (diff.skipped.length) notes.push(`Arquivos ignorados pela configuração: ${diff.skipped.slice(0, 10).join(', ')}${diff.skipped.length > 10 ? '…' : ''}.`);
-      if (own) notes.push('PR própria: a revisão só comenta.');
-      const posted = this.store.postedFindings(key);
-      const focusPlan = this.composeFocuses(overrides);
-      const promptIds: number[] = [];
-      if (settings.checks.enabled && checks === null) notes.push('Não foi possível consultar os checks da PR.');
-      let findings: PreparedFinding[] = [];
-      let replies: ThreadReply[] = [];
-      const dropped = new Set([...posted].filter(([, p]) => p.dismissed !== null).map(([print]) => print));
-      let summary = 'A PR só altera arquivos ignorados pela configuração.';
-      if (diff.files.length) {
-        step('Lendo as instruções do repositório');
-        const reviewPrompt = this.resolvePrompt('review', settings.reviewPrompt);
-        this.store.setRoundPrompt(roundId, reviewPrompt);
-        promptIds.push(reviewPrompt.id, ...focusPlan.promptIds);
-        const incremental: IncrementalScope | undefined = scope
-          ? { since: scope.baseline.label, files: scope.files.map((path) => ({ path, ranges: scope.ranges[path] ?? [] })), unchanged: scope.unchanged }
-          : undefined;
-        const repositoryInstructions = await this.github.instructions(pull.repo, pull.baseRef);
-        step('Lendo o contexto da PR');
-        const { context, answers } = await this.reviewContext(pull, diff.text, posted, notes, plan.signal);
-        step(contextSummary(context));
-        if (answers.length) step(`Avaliando ${count(answers.length, 'resposta a um apontamento', 'respostas a apontamentos')}`);
-        const underTalk = new Set(answers.map((a) => a.fingerprint));
-        const dismissed = [...posted.values()].flatMap((p) => (p.dismissed === null ? [] : [{ path: p.path, title: p.title, reason: p.dismissed }]));
-        const prompt = (candidate: AgentSetting) =>
-          promptForProvider(candidate.provider, context, (fitted) =>
-            buildPrompt(
-              {
-                pull,
-                diff: diff.text,
-                repositoryInstructions,
-                globalInstructions: settings.instructions,
-                previous: [...posted].filter(([print]) => !dropped.has(print) && !underTalk.has(print)).map(([, p]) => p),
-                focuses: focusPlan.sections,
-                allowNits: settings.allowNits,
-                checks: settings.checks.enabled ? checks : undefined,
-                incremental,
-                truncated: diff.truncated,
-                omitted: diff.skipped,
-                context: fitted,
-                answers,
-                dismissed,
-              },
-              reviewPrompt.body,
-            ),
-          );
-        const ranked = await runRanked({
-          order: settings.agents,
-          agents: this.agentInfos(),
-          role: 'review',
-          prompt,
-          schema: reviewSchemaFor(answers.length),
-          execute: this.execute,
-          parse: (value) => parseAgentReview(value, focusPlan.slugs),
-          onFailure: this.onAgentFailure,
-          now: this.now(),
-          signal: plan.signal,
-          onAttempt: (candidate) => step(`Analisando com ${candidate.name}`),
-        });
-        attempts = ranked.attempts;
-        agent = ranked.agent.name;
-        const review = ranked.parsed as ReturnType<typeof parseAgentReview>;
-        summary = review.summary;
-        replies = settleReplies(answers, review.replies);
-        for (const reply of replies) if (closesThread(reply)) dropped.add(reply.fingerprint);
-        findings = prepareFindings(review, {
-          lines: rightSideLines(diff.text),
-          files: diff.files,
-          ignored,
-          posted: new Set(posted.keys()),
-          dropped: new Set([...dropped, ...underTalk]),
-          settings: { ...settings, nits: settings.allowNits },
-        }).map((f) => {
-          const published = f.repeated ? this.store.publishedFinding(key, f.fingerprint) : null;
-          return published ? { ...f, missing: published.missing } : f;
-        });
-        const decisive = new Set(blockingFindings(findings, settings.blockOn));
-        const blocking = findings.flatMap((f, i) => (decisive.has(f) && !f.repeated ? [i] : []));
-        if (settings.secondOpinion && blocking.length) {
-          step('Pedindo segunda opinião');
-          const confirmPrompt = this.resolvePrompt('confirm', settings.confirmPrompt);
-          const toConfirm = blocking.map((i) => findings[i]!);
-          try {
-            const second = await runRanked({
-              order: confirmFirst(settings.agents, settings.confirmAgent),
-              agents: this.agentInfos(),
-              exclude: [ranked.agent.id],
-              role: 'second-opinion',
-              prompt: (candidate) =>
-                promptForProvider(candidate.provider, context, (fitted) =>
-                  buildConfirmPrompt({ pull, diff: diff.text, blocking: toConfirm, repositoryInstructions, context: fitted }, confirmPrompt.body),
-                ),
-              schema: confirmationJsonSchema,
-              execute: this.execute,
-              parse: parseConfirmations,
-              onFailure: this.onAgentFailure,
-              now: this.now(),
-              signal: plan.signal,
-            });
-            attempts = [...attempts, ...second.attempts];
-            promptIds.push(confirmPrompt.id);
-            const applied = applyConfirmations(findings, blocking, second.parsed as ReturnType<typeof parseConfirmations>);
-            findings = applied.findings;
-            notes.push(
-              applied.downgraded
-                ? `Segunda opinião (${second.agent.name}) não confirmou ${count(applied.downgraded, 'apontamento bloqueante, que virou importante', 'apontamentos bloqueantes, que viraram importantes')}.`
-                : `Segunda opinião (${second.agent.name}) confirmou os apontamentos bloqueantes.`,
-            );
-          } catch (error) {
-            if (isCancelled(error) || plan.signal.aborted) throw error;
-            attempts = [...attempts, ...((error as { attempts?: AgentAttempt[] }).attempts ?? [])];
-            notes.push('Segunda opinião indisponível: os bloqueantes não foram confirmados por outro agente.');
-          }
-        }
-        const kept = replies.filter((r) => !closesThread(r));
-        findings = [...findings, ...kept.map((r) => pendingFinding(r, this.store.publishedFinding(key, r.fingerprint)))];
-      } else notes.push('Nenhum arquivo analisável.');
-      if (plan.signal.aborted) throw new CancelledError();
-      const carried = this.carriedFindings(scope, findings, dropped);
-      if (carried.length) {
-        findings = [...findings, ...carried];
-        notes.push(`${count(carried.length, 'apontamento da revisão anterior continua valendo: o arquivo dele não mudou', 'apontamentos da revisão anterior continuam valendo: os arquivos deles não mudaram')}.`);
-      }
-      let decision = decide(findings, settings.blockOn, !diff.truncated && diff.files.length > 0);
-      if (settings.checks.enabled && checks) {
-        const summaryOfChecks = checkSummary(checks);
-        if (summaryOfChecks.failing.length) {
-          decision = applyChecks(decision, summaryOfChecks.failing.length, settings.checks.onFailure);
-          notes.push(`${count(summaryOfChecks.failing.length, 'check', 'checks')} falhando: ${summaryOfChecks.failing.map((c) => c.name).slice(0, 8).join(', ')}.`);
-        }
-        if (summaryOfChecks.pending.length) notes.push(`${count(summaryOfChecks.pending.length, 'check', 'checks')} ainda em andamento quando a revisão rodou.`);
-      }
-      decision = applyDecisionMode(decision, settings.decisionMode, own);
-      if (scope && scope.baseline.kind === 'github' && scope.baseline.roundId === null && scope.baseline.state === 'CHANGES_REQUESTED' && decision === 'APPROVE') {
-        decision = 'COMMENT';
-        notes.push('Sua última revisão manual pediu mudanças: numa revisão incremental o app não aprova por cima dela.');
-      }
-      step('Montando a revisão');
-      const payload = buildPayload({ summary, findings, decision, notes, footer: settings.footer, focusNames: focusPlan.names, checks: settings.checks.enabled ? checks : undefined, replies: replies.filter(worthListing) });
-      let status: 'simulated' | 'pending' | 'published' = settings.publishMode === 'review' ? 'pending' : 'simulated';
-      let githubUrl: string | undefined;
-      let githubReviewId: number | undefined;
-      let sent = payload;
-      if (plan.signal.aborted) throw new CancelledError();
-      if (settings.publishMode === 'auto') {
-        step('Publicando no GitHub');
-        const result = await this.submit(ref, payload);
-        status = 'published';
-        githubUrl = result.url;
-        githubReviewId = result.id;
-        sent = result.payload;
-        this.store.addGithubReview(key, { id: result.id, state: REVIEW_STATE[sent.event], commitId: pull.headSha, submittedAt: this.now().toISOString(), hasBody: true });
-      }
-      this.store.finishRound(roundId, {
-        status,
-        decision,
-        summary,
-        body: sent.body,
-        payload: JSON.stringify(sent),
-        agent,
-        attempts,
-        notes,
-        findings,
-        githubUrl,
-        githubReviewId,
-        checks: checks ?? [],
-        focuses: focusPlan.focuses,
-        promptIds,
-        replies,
-      });
-      if (status === 'published') await this.sendReplies(roundId, ref);
-      this.store.addStep(roundId, status === 'published' ? 'Publicada no GitHub' : status === 'pending' ? 'Aguardando sua publicação' : 'Simulação concluída: nada foi publicado');
-      this.store.log('info', `${key}: ${decision} (${status}) com ${agent || 'nenhum agente'}${scope ? ', revisão incremental' : ''}`);
-    } catch (error) {
-      attempts = [...attempts, ...((error as { attempts?: AgentAttempt[] }).attempts ?? [])];
-      if (isCancelled(error) || plan.signal.aborted) {
-        const reason = typeof plan.signal.reason === 'string' ? plan.signal.reason : 'Cancelada.';
-        this.store.cancelRound(roundId, reason, attempts, agent);
-        this.store.log('info', `${key}: ${reason}`);
-      } else {
-        const text = redact(errorText(error));
-        this.store.addStep(roundId, 'Falhou');
-        this.store.failRound(roundId, text, attempts, agent, checks ?? []);
-        this.store.log('error', `${key}: ${text}`);
-        if (fatal(error)) throw error;
-      }
-    } finally {
-      this.status = { ...this.status, step: null, runningSince: null, current: null };
-      const done = this.store.round(roundId);
-      if (done) this.emit('round', done);
-      this.changed();
-    }
-  }
-
-  private async submit(ref: PullRef, payload: ReviewPayload) {
-    try {
-      return { ...(await this.github.submit(ref, payload)), payload };
-    } catch (error) {
-      if (!(error instanceof GitHubError) || error.code !== 'UNPROCESSABLE' || !payload.comments.length) throw error;
-      const fallback = payloadWithoutInline(payload);
-      return { ...(await this.github.submit(ref, fallback)), payload: fallback };
-    }
   }
 }
