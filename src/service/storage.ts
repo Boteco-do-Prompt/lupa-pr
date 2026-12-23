@@ -144,7 +144,7 @@ export class Storage {
       this.base.run('delete from github_reviews');
       this.base.run('delete from snapshots');
       const pulls = this.dropOrphanPulls(false);
-      this.base.run(`update prs set seen_updated_at = null, synced_at = null, sources = '[]', matched_at = null`);
+      this.base.run(`update prs set seen_updated_at = null, synced_at = null, sources = '[]', matched_at = null, provisional = 0, follow_checked_at = null, idle_followups = 0`);
       const repos = Number(
         this.base.run(`delete from repos where enabled is null and overrides = '{}' and not exists (select 1 from prs p where p.repo = repos.name collate nocase)`).changes,
       );

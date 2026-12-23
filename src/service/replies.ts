@@ -1,4 +1,5 @@
-import { isRelevantComment, type RemoteConversation, type RemoteThread } from './context.ts';
+import { createHash } from 'node:crypto';
+import { isRelevantComment, type RemoteComment, type RemoteConversation, type RemoteThread } from './context.ts';
 import { fingerprint, isAutomaticComment, severityLabel } from './review.ts';
 import { count } from './text.ts';
 import { severities, type AgentReply, type PreparedFinding, type ReplyVerdict, type Severity, type ThreadReply } from './types.ts';
@@ -24,6 +25,8 @@ export type AnsweredThread = {
 const MAX_ANSWERED_THREADS = 15;
 const MAX_EXCHANGE = 6;
 const MAX_REBUTTALS = 2;
+
+export const answerHash = (text: string) => createHash('sha256').update(text).digest('hex');
 
 export const replyLabel: Record<Exclude<ReplyVerdict, 'waiting'>, string> = {
   accepted: '✅ Motivo aceito: apontamento desconsiderado',
@@ -60,14 +63,19 @@ function publishedFinding(thread: RemoteThread, body: string, posted: ReadonlyMa
   };
 }
 
+export function threadExchange(thread: RemoteThread, pullAuthor: string, viewer: string) {
+  const automatic = (c: RemoteComment) => c.author.toLowerCase() === viewer.toLowerCase() && isAutomaticReply(c.body);
+  const exchange = thread.comments.slice(1).filter((c) => automatic(c) || isRelevantComment(c, pullAuthor));
+  return { exchange, automatic };
+}
+
 export function answeredThreads(conversation: RemoteConversation, pullAuthor: string, viewer: string, posted: ReadonlyMap<string, PostedFinding>): AnsweredThread[] {
   const mine = (author: string) => author.toLowerCase() === viewer.toLowerCase();
   return conversation.threads
     .flatMap((thread) => {
-      const [first, ...others] = thread.comments;
+      const [first] = thread.comments;
       if (!first || !mine(first.author) || !isAutomaticComment(first.body)) return [];
-      const automatic = (c: { author: string; body: string }) => mine(c.author) && isAutomaticReply(c.body);
-      const exchange = others.filter((c) => automatic(c) || isRelevantComment(c, pullAuthor));
+      const { exchange, automatic } = threadExchange(thread, pullAuthor, viewer);
       const last = exchange.at(-1);
       if (!last || automatic(last)) return [];
       const published = publishedFinding(thread, first.body, posted);
@@ -126,6 +134,7 @@ export function settleReplies(answers: readonly AnsweredThread[], replies: reado
       author: last.author,
       answer: last.body.trim().slice(0, 2000),
       answerId: answer.answerId,
+      answerHash: answerHash(last.body),
       verdict: silent ? 'waiting' : verdict,
       message: silent || verdict === 'waiting' ? '' : reply!.message,
       stalled,
@@ -136,6 +145,13 @@ export function settleReplies(answers: readonly AnsweredThread[], replies: reado
 
 export function worthListing(reply: ThreadReply) {
   return reply.verdict !== 'waiting' && !(reply.verdict === 'fixed' && reply.resolved);
+}
+
+export function keepReplyEdits(replies: readonly ThreadReply[], drafted: readonly ThreadReply[]) {
+  return replies.map((reply): ThreadReply => {
+    const known = drafted.find((d) => d.edited && d.threadId === reply.threadId && d.answerId === reply.answerId);
+    return known && reply.verdict !== 'fixed' ? { ...reply, verdict: known.verdict, message: known.message, edited: true } : reply;
+  });
 }
 
 export function pendingFinding(reply: ThreadReply, published: PreparedFinding | null): PreparedFinding {

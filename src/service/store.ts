@@ -1,8 +1,8 @@
 import type { SQLInputValue } from 'node:sqlite';
 import { Database, filterValue, filterValues, json, marks, MAX_FACET_VALUES, orderBy, REVIEWED, searchClause, str, type Clause, type Row } from './database.ts';
-import type { Snapshot } from './diff.ts';
+import type { Coverage, Snapshot } from './diff.ts';
 import type { SearchHit } from './discovery.ts';
-import { isFormalReview, type RoundFact } from './eligibility.ts';
+import { isFormalReview, REVIEWED_STATUSES, type RoundFact } from './eligibility.ts';
 import { Outcomes } from './outcomes.ts';
 import { PromptStore } from './prompt-store.ts';
 import type { PostedFinding } from './replies.ts';
@@ -11,9 +11,11 @@ import { Storage } from './storage.ts';
 import {
   hiddenSituations,
   pullSituations,
+  REPLACED_NOTE,
   type AgentAttempt,
   type CheckRun,
   type Decision,
+  type DeliveryState,
   type DiscoverySource,
   type Eligibility,
   type EligibilityCode,
@@ -47,6 +49,12 @@ import {
 } from './types.ts';
 
 const MAX_SNAPSHOTS_PER_PULL = 10;
+export const MAX_DELIVERY_RETRIES = 4;
+export type Removal = { fingerprint: string; path: string; title: string; severity: Severity; focus: string | null };
+
+const toScope = (value: unknown): RoundScope => (value === 'incremental' || value === 'replies' ? value : 'full');
+
+export const WAITING_FOR_AGENT = 'Aguardando agente disponível.';
 
 const PR_JOINS = `
   from prs p
@@ -104,13 +112,25 @@ export type PullFacts = {
   skipSha: string | null;
   settledSha: string | null;
   sources: DiscoverySource[];
+  provisional: boolean;
   eligibility: EligibilityCode | null;
   updatedAt: string | null;
+  syncedAt: string | null;
   answeredAt: string | null;
   answersCheckedAt: string | null;
 };
 
 export type BaselineRecord = { kind: 'github' | 'app'; sha: string; at: string; state: string | null; roundId: number | null };
+
+export type Delivery = {
+  token: string;
+  phase: DeliveryState['phase'];
+  automatic: boolean;
+  fallback: boolean;
+  checkedMissing?: boolean;
+  retries: number;
+  retryAt: string | null;
+};
 
 export type QueueEntry = {
   key: string;
@@ -125,6 +145,7 @@ export type QueueEntry = {
   note: string | null;
   startedAt: string | null;
   checksSince: string | null;
+  waitingAgent: boolean;
 };
 
 export function prKey(repo: string, number: number) {
@@ -132,7 +153,6 @@ export function prKey(repo: string, number: number) {
 }
 
 export class Store extends Database {
-
   readonly prompts = new PromptStore(this);
   readonly storage = new Storage(this);
   readonly outcomes = new Outcomes(this);
@@ -141,6 +161,11 @@ export class Store extends Database {
     super(file, now);
     this.run(`update rounds set status = 'cancelled', error = 'Interrompida ao fechar o aplicativo.', finished_at = ? where status = 'running'`, this.iso());
     this.run('update queue set started_at = null where started_at is not null');
+    this.run(
+      `update rounds set delivery = case when json_extract(delivery, '$.automatic') = 1 then json_set(delivery, '$.retryAt', ?) end
+       where json_extract(delivery, '$.phase') = 'checking' and json_extract(delivery, '$.retryAt') is null`,
+      this.iso(),
+    );
   }
 
   settings(): Settings {
@@ -208,20 +233,39 @@ export class Store extends Database {
     this.run('update prs set open = ?, merged = ?, synced_at = ? where key = ?', open ? 1 : 0, merged ? 1 : 0, this.iso(), key);
   }
 
-  setSources(found: Map<string, DiscoverySource[]>) {
+  setSources(found: Map<string, DiscoverySource[]>, provisional = new Set<string>()) {
     const lost: string[] = [];
-    const update = this.db.prepare('update prs set sources = ?, matched_at = ? where key = ?');
+    const update = this.db.prepare('update prs set sources = ?, matched_at = ?, provisional = ? where key = ?');
     this.transaction(() => {
       for (const row of this.all(`select key from prs where sources != '[]'`)) {
         const key = String(row.key);
         if (!found.has(key)) {
           lost.push(key);
-          update.run('[]', null, key);
+          update.run('[]', null, 0, key);
         }
       }
-      for (const [key, sources] of found) update.run(JSON.stringify(sources), this.iso(), key);
+      for (const [key, sources] of found) update.run(JSON.stringify(sources), this.iso(), Number(provisional.has(key)), key);
     });
     return lost;
+  }
+
+  followUpsDue(keys: ReadonlySet<string>, limit: number) {
+    const now = this.now().getTime();
+    return new Set(
+      this.all(`select key, follow_checked_at, idle_followups from prs where open = 1
+        order by follow_checked_at, answered_at is null, priority desc, key`)
+        .filter((r) => {
+          if (!keys.has(String(r.key))) return false;
+          const idle = Number(r.idle_followups);
+          return !idle || !r.follow_checked_at || now - Date.parse(String(r.follow_checked_at)) >= Math.min(30, 2 ** idle) * 60_000;
+        })
+        .slice(0, limit)
+        .map((r) => String(r.key)),
+    );
+  }
+
+  recordFollowUp(key: string, unchanged: boolean) {
+    this.run('update prs set follow_checked_at = ?, idle_followups = case when ? then min(5, idle_followups + 1) else 0 end where key = ?', this.iso(), Number(unchanged), key);
   }
 
   addSource(key: string, source: DiscoverySource) {
@@ -251,8 +295,10 @@ export class Store extends Database {
       skipSha: str(row.skip_sha),
       settledSha: str(row.settled_sha),
       sources: json(row.sources, []),
+      provisional: row.provisional === 1,
       eligibility: (str(row.eligibility) as EligibilityCode | null) ?? null,
       updatedAt: str(row.remote_updated_at),
+      syncedAt: str(row.synced_at),
       answeredAt: str(row.answered_at),
       answersCheckedAt: str(row.answers_checked_at),
     };
@@ -295,7 +341,10 @@ export class Store extends Database {
 
   evaluatedAnswers(key: string) {
     return new Set(
-      this.all(`select json_extract(value, '$.answerId') as id from rounds r, json_each(r.replies) where r.pr_key = ? and r.status in ${REVIEWED}`, key).map((r) => Number(r.id)),
+      this.all(
+        `select json_extract(a.value, '$.answerId') as id from rounds r, json_each(r.replies) a where r.pr_key = ? and r.status in ${REVIEWED}
+         and not exists (select 1 from json_each(r.notes) n where n.value = ?)`, key, REPLACED_NOTE,
+      ).map((r) => Number(r.id)),
     );
   }
 
@@ -316,7 +365,7 @@ export class Store extends Database {
 
   roundFacts(key: string): RoundFact[] {
     return this.all(
-      `select r.id, r.head_sha, r.status, r.decision, r.started_at, r.finished_at, r.published_at, r.github_review_id,
+      `select r.id, r.head_sha, r.status, r.decision, r.trigger, r.scope, r.started_at, r.finished_at, r.published_at, r.github_review_id,
          (select count(*) from rounds x where x.pr_key = r.pr_key and x.id <= r.id) as seq
        from rounds r where r.pr_key = ? order by r.id`,
       key,
@@ -330,14 +379,35 @@ export class Store extends Database {
       finishedAt: str(r.finished_at),
       publishedAt: str(r.published_at),
       githubReviewId: r.github_review_id === null || r.github_review_id === undefined ? null : Number(r.github_review_id),
+      trigger: r.trigger === 'manual' ? 'manual' : 'auto',
+      scope: toScope(r.scope),
     }));
   }
 
+  draft(key: string): RoundDetail | null {
+    const last = this.roundFacts(key).findLast((r) => REVIEWED_STATUSES.includes(r.status));
+    if (last?.status !== 'pending' && last?.status !== 'simulated') return null;
+    const round = this.round(last.id)!;
+    return round.delivery && round.delivery.phase !== 'checking' ? null : round;
+  }
+
+  removals(id: number) {
+    return json<Removal[]>(this.get('select removals from rounds where id = ?', id)?.removals, []);
+  }
+
+  inheritEdits(id: number, removals: readonly Removal[], edited: boolean) {
+    this.run('update rounds set removals = ?, edited = ? where id = ?', JSON.stringify(removals), Number(edited), id);
+  }
+
+  moveRound(id: number, headSha: string, findings: readonly FindingRow[]) {
+    this.run('update rounds set head_sha = ? where id = ?', headSha, id);
+    for (const f of findings) this.run('update findings set line = ?, inline = ? where id = ?', f.line, Number(f.inline), f.id);
+  }
+
   replaceGithubReviews(key: string, reviews: GithubReview[]) {
-    const insert = this.db.prepare('insert or replace into github_reviews(id, pr_key, state, commit_id, submitted_at, has_body) values (?, ?, ?, ?, ?, ?)');
     this.transaction(() => {
       this.run('delete from github_reviews where pr_key = ?', key);
-      for (const r of reviews) insert.run(r.id, key, r.state, r.commitId, r.submittedAt, r.hasBody ? 1 : 0);
+      for (const review of reviews) this.addGithubReview(key, review);
     });
   }
 
@@ -348,6 +418,7 @@ export class Store extends Database {
       commitId: str(r.commit_id),
       submittedAt: str(r.submitted_at),
       hasBody: r.has_body === 1,
+      byApp: r.by_app === 1,
     }));
   }
 
@@ -386,24 +457,25 @@ export class Store extends Database {
     return row ? json<Snapshot | null>(row.files, null) : null;
   }
 
-  enqueue(key: string, headSha: string, options: { manual?: boolean; full?: boolean; notBefore?: string | null; note?: string | null } = {}) {
+  enqueue(key: string, headSha: string, options: { manual?: boolean; full?: boolean; notBefore?: string | null; note?: string | null; waitingAgent?: boolean } = {}) {
     this.run(
-      `insert into queue(pr_key, head_sha, manual, full, enqueued_at, not_before, note) values (?, ?, ?, ?, ?, ?, ?)
+      `insert into queue(pr_key, head_sha, manual, full, enqueued_at, not_before, note, waiting_agent) values (?, ?, ?, ?, ?, ?, ?, ?)
        on conflict(pr_key) do update set
+         waiting_agent = excluded.waiting_agent,
          checks_since = case when queue.started_at is null and queue.head_sha != excluded.head_sha then null else queue.checks_since end,
-         note = case when queue.started_at is not null then queue.note when queue.head_sha = excluded.head_sha then coalesce(excluded.note, queue.note) else excluded.note end,
+         note = case when queue.started_at is not null then queue.note when queue.head_sha = excluded.head_sha and queue.waiting_agent = excluded.waiting_agent then coalesce(excluded.note, queue.note) else excluded.note end,
          head_sha = case when queue.started_at is null then excluded.head_sha else queue.head_sha end,
          manual = max(queue.manual, excluded.manual),
          full = max(queue.full, excluded.full),
          not_before = case when queue.started_at is null then excluded.not_before else queue.not_before end`,
-      key, headSha, options.manual ? 1 : 0, options.full ? 1 : 0, this.iso(), options.notBefore ?? null, options.note ?? null,
+      key, headSha, options.manual ? 1 : 0, options.full ? 1 : 0, this.iso(), options.notBefore ?? null, options.note ?? null, Number(!!options.waitingAgent),
     );
   }
 
   addGithubReview(key: string, review: GithubReview) {
     this.run(
-      'insert or replace into github_reviews(id, pr_key, state, commit_id, submitted_at, has_body) values (?, ?, ?, ?, ?, ?)',
-      review.id, key, review.state, review.commitId, review.submittedAt, review.hasBody ? 1 : 0,
+      'insert or replace into github_reviews(id, pr_key, state, commit_id, submitted_at, has_body, by_app) values (?, ?, ?, ?, ?, ?, ?)',
+      review.id, key, review.state, review.commitId, review.submittedAt, review.hasBody ? 1 : 0, review.byApp ? 1 : 0,
     );
   }
 
@@ -425,6 +497,7 @@ export class Store extends Database {
       note: str(r.note),
       startedAt: str(r.started_at),
       checksSince: str(r.checks_since),
+      waitingAgent: r.waiting_agent === 1,
     };
   }
 
@@ -443,6 +516,21 @@ export class Store extends Database {
 
   markQueueStarted(key: string, started: boolean) {
     this.run('update queue set started_at = ? where pr_key = ?', started ? this.iso() : null, key);
+  }
+
+  waitForAgent(key: string, until: Date, reason: string) {
+    this.run(
+      'update queue set started_at = null, waiting_agent = 1, not_before = ?, note = ? where pr_key = ?',
+      until.toISOString(), `${WAITING_FOR_AGENT} ${reason}`, key,
+    );
+  }
+
+  hasWaitingAgents() {
+    return !!this.get('select 1 from queue where waiting_agent = 1 and started_at is null limit 1');
+  }
+
+  wakeAgents() {
+    return this.run('update queue set waiting_agent = 0, not_before = null, note = null where waiting_agent = 1 and started_at is null').changes;
   }
 
   setQueueWait(key: string, notBefore: string | null, note: string | null, checksSince?: string | null) {
@@ -517,11 +605,13 @@ export class Store extends Database {
   }
 
   recordReplies(roundId: number, replies: ThreadReply[]) {
-    const key = String(this.get('select pr_key from rounds where id = ?', roundId)!.pr_key);
     this.transaction(() => {
+      const row = this.get('select pr_key, replies from rounds where id = ?', roundId)!;
+      const key = String(row.pr_key);
+      const confirmed = new Set(json<ThreadReply[]>(row.replies, []).filter((r) => r.outcome === 'sent' || r.outcome === 'unresolved').map((r) => r.threadId));
       this.run('update rounds set replies = ? where id = ?', JSON.stringify(replies), roundId);
       for (const r of replies) {
-        if (!r.outcome || r.outcome === 'failed') continue;
+        if (!r.outcome || r.outcome === 'failed' || confirmed.has(r.threadId)) continue;
         this.outcomes.answered(key, r);
         if (r.verdict === 'fixed') this.run('delete from posted where pr_key = ? and fingerprint = ?', key, r.fingerprint);
         if (r.verdict === 'insisted') this.run('update posted set dismissed = null where pr_key = ? and fingerprint = ?', key, r.fingerprint);
@@ -544,12 +634,26 @@ export class Store extends Database {
     this.outcomes.published(roundId);
   }
 
-  startRound(key: string, headSha: string, trigger: 'auto' | 'manual' = 'auto') {
+  startRound(key: string, headSha: string, trigger: 'auto' | 'manual' = 'auto', login: string | null = null) {
     const at = this.iso();
+    const label = trigger === 'manual' ? 'Pedido manual iniciado' : 'Revisão iniciada';
+    const waiting = this.get(
+      `select id from rounds where id = (select max(id) from rounds where pr_key = ?) and head_sha = ? and status = 'cancelled' and error = ?`,
+      key, headSha, WAITING_FOR_AGENT,
+    );
+    if (waiting) {
+      const id = Number(waiting.id);
+      this.run(
+        `update rounds set status = 'running', error = null, started_at = ?, finished_at = null, duration_ms = null, trigger = ?, reviewer_login = ? where id = ?`,
+        at, trigger, login, id,
+      );
+      this.addStep(id, label);
+      return id;
+    }
     return Number(
       this.run(
-        `insert into rounds(pr_key, head_sha, status, started_at, trigger, steps) values (?, ?, 'running', ?, ?, ?)`,
-        key, headSha, at, trigger, JSON.stringify([{ at, label: trigger === 'manual' ? 'Pedido manual iniciado' : 'Revisão iniciada' }]),
+        `insert into rounds(pr_key, head_sha, status, started_at, trigger, reviewer_login, steps) values (?, ?, 'running', ?, ?, ?, ?)`,
+        key, headSha, at, trigger, login, JSON.stringify([{ at, label }]),
       ).lastInsertRowid,
     );
   }
@@ -558,8 +662,12 @@ export class Store extends Database {
     this.run(`update rounds set steps = json_insert(steps, '$[#]', json_object('at', ?, 'label', ?)) where id = ?`, this.iso(), label.slice(0, 300), id);
   }
 
-  setRoundScope(id: number, scope: RoundScope, baseSha: string | null, files: string[]) {
-    this.run('update rounds set scope = ?, base_sha = ?, scope_files = ? where id = ?', scope, baseSha, JSON.stringify(files.slice(0, 500)), id);
+  setRoundScope(id: number, scope: RoundScope, baseSha: string | null, files: string[], coverage?: Coverage | null) {
+    this.run('update rounds set scope = ?, base_sha = ?, scope_files = ?, coverage = ? where id = ?', scope, baseSha, JSON.stringify(files), coverage ? JSON.stringify(coverage) : null, id);
+  }
+
+  coverage(id: number) {
+    return json<Coverage | null>(this.get('select coverage from rounds where id = ?', id)?.coverage, null);
   }
 
   cancelRound(id: number, reason: string, attempts: AgentAttempt[] = [], agent = '') {
@@ -609,12 +717,19 @@ export class Store extends Database {
         finished, Date.parse(finished) - Date.parse(started), data.status === 'published' ? finished : null, data.githubUrl ?? null, data.githubReviewId ?? null,
         JSON.stringify(data.checks ?? []), JSON.stringify(data.focuses ?? []), JSON.stringify(data.promptIds ?? []), JSON.stringify(data.replies ?? []), id,
       );
-      if (current)
+      if (current) {
         this.run(
-          `update rounds set status = 'discarded', notes = json_insert(notes, '$[#]', ?) where pr_key = ? and id < ? and status = 'pending'`,
-          'Descartada automaticamente: uma rodada mais nova desta PR terminou.', String(current.pr_key), id,
+          `update rounds set status = 'discarded', delivery = null, notes = json_insert(notes, '$[#]', ?)
+           where pr_key = ? and id < ? and status = 'pending' and (delivery is null or json_extract(delivery, '$.phase') = 'checking')`,
+          REPLACED_NOTE, String(current.pr_key), id,
         );
-      if (current) this.run('update prs set answered_at = null where key = ?', String(current.pr_key));
+        this.run(
+          `update rounds set status = 'published', delivery = null, steps = json_insert(steps, '$[#]', json_object('at', ?, 'label', ?))
+           where pr_key = ? and id < ? and json_extract(delivery, '$.phase') = 'replies'`,
+          this.iso(), 'As ações restantes foram interrompidas porque uma rodada mais recente terminou.', String(current.pr_key), id,
+        );
+        this.run('update prs set answered_at = null where key = ?', String(current.pr_key));
+      }
       this.addFindings(id, data.findings);
       if (data.status === 'published') this.recordPosted(id);
       this.db.exec('commit');
@@ -630,10 +745,10 @@ export class Store extends Database {
 
   addFindings(roundId: number, findings: readonly PreparedFinding[]) {
     const insert = this.db.prepare(
-      'insert into findings(round_id, fingerprint, path, line, severity, title, body, suggestion, confidence, inline, repeated, focus, missing) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'insert into findings(round_id, fingerprint, path, line, severity, title, body, suggestion, confidence, inline, repeated, focus, missing, edited) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     );
     for (const f of findings)
-      insert.run(roundId, f.fingerprint, f.path, f.line, f.severity, f.title, f.body, f.suggestion, f.confidence, f.inline ? 1 : 0, f.repeated ? 1 : 0, f.focus, f.missing);
+      insert.run(roundId, f.fingerprint, f.path, f.line, f.severity, f.title, f.body, f.suggestion, f.confidence, f.inline ? 1 : 0, f.repeated ? 1 : 0, f.focus, f.missing, f.edited ? 1 : 0);
   }
 
   setRoundPrompt(id: number, prompt: { id: number; name: string; hash: string }) {
@@ -649,10 +764,59 @@ export class Store extends Database {
     );
   }
 
-  markPublished(id: number, githubUrl: string, body: string, payload: string, reviewId: number | null = null) {
+  publication(id: number) {
+    const row = this.get('select reviewer_login, delivery, decision_manual from rounds where id = ?', id);
+    return { login: str(row?.reviewer_login), delivery: json<Delivery | null>(row?.delivery, null), manualDecision: row?.decision_manual === 1 };
+  }
+
+  reserve(id: number, delivery: Delivery) {
+    return !!this.run(
+      `update rounds set delivery = ? where id = ? and status in ('pending', 'simulated') and delivery is null
+       and not exists (select 1 from rounds x where x.pr_key = rounds.pr_key and x.head_sha = rounds.head_sha and x.id != rounds.id and x.delivery is not null)`,
+      JSON.stringify(delivery), id,
+    ).changes;
+  }
+
+  setDelivery(id: number, delivery: Delivery | null) {
+    this.run('update rounds set delivery = ? where id = ?', delivery ? JSON.stringify(delivery) : null, id);
+  }
+
+  requireApproval(applies: (key: string) => boolean = () => true) {
+    const pending = this.all(`select id, pr_key from rounds where delivery is not null and json_extract(delivery, '$.automatic') = 1`);
+    this.transaction(() => {
+      for (const row of pending) {
+        if (!applies(String(row.pr_key))) continue;
+        this.run(
+          `update rounds set delivery = case when json_extract(delivery, '$.phase') != 'checking' then json_set(delivery, '$.automatic', json('false')) end,
+             status = case when json_extract(delivery, '$.phase') = 'replies' then 'pending' else status end where id = ?`,
+          Number(row.id),
+        );
+        this.addStep(Number(row.id), 'A autorização mudou. Confira a rodada antes de concluir os envios.');
+      }
+    });
+  }
+
+  deliveriesDue() {
+    return this.all(
+      `select id from rounds where delivery is not null
+        and (json_extract(delivery, '$.phase') != 'checking' or json_extract(delivery, '$.retryAt') is not null)
+        and coalesce(json_extract(delivery, '$.retryAt'), '') <= ? and json_extract(delivery, '$.retries') < ?
+        and (json_extract(delivery, '$.phase') = 'posting' or json_extract(delivery, '$.automatic') = 1)
+        order by coalesce(json_extract(delivery, '$.retryAt'), ''), id limit 10`, this.iso(), MAX_DELIVERY_RETRIES,
+    ).map((r) => Number(r.id));
+  }
+
+  superseded(id: number) {
+    return !!this.get(
+      `select 1 from rounds newer join rounds r on newer.pr_key = r.pr_key
+       where r.id = ? and newer.id > r.id and newer.status not in ('cancelled', 'failed', 'discarded')`, id,
+    );
+  }
+
+  markPublished(id: number, githubUrl: string, body: string, payload: string, reviewId: number | null = null, submittedAt = this.iso()) {
     this.run(
       `update rounds set status = 'published', published_at = ?, github_url = ?, github_review_id = ?, body = ?, payload = ? where id = ?`,
-      this.iso(), githubUrl, reviewId, body, payload, id,
+      submittedAt, githubUrl, reviewId, body, payload, id,
     );
     this.addStep(id, 'Publicada no GitHub');
     this.recordPosted(id);
@@ -663,38 +827,41 @@ export class Store extends Database {
   }
 
   applyEdits(id: number, edits: RoundEdits) {
-    this.db.exec('begin');
-    try {
-      if (edits.summary !== undefined) this.run('update rounds set summary = ? where id = ?', edits.summary.slice(0, 6000), id);
-      if (edits.decision !== undefined) this.run('update rounds set decision = ? where id = ?', edits.decision, id);
-      for (const f of edits.findings ?? []) {
-        if (f.remove) {
-          this.outcomes.removed(f.id, id);
-          this.run('delete from findings where id = ? and round_id = ?', f.id, id);
-          continue;
-        }
-        const current = this.get('select severity, title, body, suggestion, missing from findings where id = ? and round_id = ?', f.id, id);
-        if (!current) continue;
-        this.run(
-          'update findings set severity = ?, title = ?, body = ?, suggestion = ?, missing = ?, edited = 1 where id = ?',
-          f.severity ?? String(current.severity), (f.title ?? String(current.title)).slice(0, 300), (f.body ?? String(current.body)).slice(0, 6000),
-          f.suggestion === undefined ? str(current.suggestion) : f.suggestion, f.missing === undefined ? str(current.missing) : f.missing?.trim().slice(0, 400) || null, f.id,
-        );
+    if (edits.summary !== undefined) this.run('update rounds set summary = ? where id = ?', edits.summary.slice(0, 6000), id);
+    if (edits.decision !== undefined) this.run('update rounds set decision = ?, decision_manual = 1 where id = ?', edits.decision, id);
+    for (const f of edits.findings ?? []) {
+      if (f.remove) {
+        this.outcomes.stageRemoval(f.id, id);
+        this.run('delete from findings where id = ? and round_id = ?', f.id, id);
+        continue;
       }
-      if (edits.replies?.length) {
-        const changes = new Map(edits.replies.map((r) => [r.threadId, r]));
-        const replies = json<ThreadReply[]>(this.get('select replies from rounds where id = ?', id)?.replies, []).map((r): ThreadReply => {
-          const { verdict = r.verdict, message = r.message } = changes.get(r.threadId) ?? {};
-          return { ...r, verdict, message: verdict === 'waiting' ? '' : message.trim().slice(0, 3000) };
-        });
-        this.run('update rounds set replies = ? where id = ?', JSON.stringify(replies), id);
-      }
-      this.run('update rounds set edited = 1 where id = ?', id);
-      this.db.exec('commit');
-    } catch (error) {
-      this.db.exec('rollback');
-      throw error;
+      const current = this.get('select severity, title, body, suggestion, missing from findings where id = ? and round_id = ?', f.id, id);
+      if (!current) continue;
+      this.run(
+        'update findings set severity = ?, title = ?, body = ?, suggestion = ?, missing = ?, edited = 1 where id = ?',
+        f.severity ?? String(current.severity), (f.title ?? String(current.title)).slice(0, 300), (f.body ?? String(current.body)).slice(0, 6000),
+        f.suggestion === undefined ? str(current.suggestion) : f.suggestion, f.missing === undefined ? str(current.missing) : f.missing?.trim().slice(0, 400) || null, f.id,
+      );
     }
+    if (edits.replies?.length) {
+      const changes = new Map(edits.replies.map((r) => [r.threadId, r]));
+      const replies = json<ThreadReply[]>(this.get('select replies from rounds where id = ?', id)?.replies, []).map((r): ThreadReply => {
+        const change = changes.get(r.threadId);
+        if (!change) return r;
+        const { verdict = r.verdict, message = r.message } = change;
+        return { ...r, edited: true, verdict, message: verdict === 'waiting' ? '' : message.trim().slice(0, 3000) };
+      });
+      this.run('update rounds set replies = ? where id = ?', JSON.stringify(replies), id);
+    }
+    this.run('update rounds set edited = 1 where id = ?', id);
+  }
+
+  suggestDecision(id: number, decision: Decision) {
+    this.run('update rounds set decision = ? where id = ? and decision_manual = 0', decision, id);
+  }
+
+  setRoundChecks(id: number, checks: CheckRun[]) {
+    this.run('update rounds set checks = ? where id = ?', JSON.stringify(checks), id);
   }
 
   setRoundContent(id: number, body: string, payload: string) {
@@ -725,13 +892,22 @@ export class Store extends Database {
       promptId: row.prompt_id === null || row.prompt_id === undefined ? null : Number(row.prompt_id),
       promptName: str(row.prompt_name),
       trigger: row.trigger === 'manual' ? 'manual' : 'auto',
-      scope: row.scope === 'incremental' || row.scope === 'replies' ? row.scope : 'full',
+      scope: toScope(row.scope),
       outdated: (row.status === 'pending' || row.status === 'simulated') && String(row.head_sha) !== String(row.current_sha),
       closed: row.pr_open === 0,
+      updating: (row.status !== 'pending' && row.status !== 'simulated') || row.queue_running === null ? null : row.queue_running ? 'running' : 'queued',
+      delivery: this.deliveryState(json<Delivery | null>(row.delivery, null)),
     };
   }
 
+  private deliveryState(delivery: Delivery | null): DeliveryState | null {
+    if (!delivery) return null;
+    const { phase, automatic, retryAt, checkedMissing = false } = delivery;
+    return { phase, automatic, retryAt, checkedMissing };
+  }
+
   private roundSelect = `select r.*, p.repo, p.number, p.title, p.author, p.url, p.head_sha as current_sha, p.open as pr_open, p.eligibility_note,
+      (select q.started_at is not null from queue q where q.pr_key = r.pr_key) as queue_running,
       (select count(*) from rounds x where x.pr_key = r.pr_key and x.id <= r.id) as seq,
       (select count(*) from findings f where f.round_id = r.id) as finding_count
     from rounds r join prs p on p.key = r.pr_key`;
@@ -779,6 +955,7 @@ export class Store extends Database {
       confidence: Number(f.confidence),
       inline: f.inline === 1,
       repeated: f.repeated === 1,
+      edited: f.edited === 1,
       focus: str(f.focus),
       missing: str(f.missing),
     };

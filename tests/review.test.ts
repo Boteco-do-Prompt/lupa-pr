@@ -42,6 +42,7 @@ test('a resposta do agente aceita JSON cercado e descarta apontamentos inválido
   const review = parseAgentReview('Aqui está:\n```json\n{"summary":"ok","findings":[{"path":"a.ts","line":1,"severity":"major","title":"x","body":"y","suggestion":null,"confidence":0.8},{"nada":1}]}\n```');
   assert.equal(review.summary, 'ok');
   assert.equal(review.findings.length, 1);
+  assert.equal(review.invalid, 1);
   assert.throws(() => parseAgentReview('sem json'));
 });
 
@@ -360,4 +361,43 @@ test('o schema pede o raciocínio antes do veredito: apontamentos antes do resum
   assert.ok(fields.indexOf('body') < fields.indexOf('severity') && fields.indexOf('body') < fields.indexOf('confidence'));
   assert.deepEqual([...reviewJsonSchema.properties.findings.items.required].sort(), [...fields].sort());
   assert.deepEqual(Object.keys(confirmationJsonSchema.properties.confirmations.items.properties), ['index', 'reason', 'confirmed']);
+});
+
+test('apontamentos fora do contrato não se confundem com baixa confiança ou preferência de severidade', () => {
+  const invalid = [
+    { title: ' ' },
+    { title: 7 },
+    { path: '' },
+    { severity: 'unknown' },
+    { missing: true },
+  ];
+  const review = parseAgentReview({
+    summary: 'ok',
+    findings: [...invalid.map((override) => ({ ...finding(), ...override })), finding({ confidence: 0.1 }), finding({ severity: 'nit' })],
+  });
+  assert.equal(review.invalid, invalid.length);
+  assert.equal(review.findings.length, 2);
+});
+
+test('um apontamento só com caminho, severidade e título continua valendo', () => {
+  const review = parseAgentReview({ summary: 'ok', findings: [{ path: 'src/price.ts', severity: 'blocker', title: 'Soma no lugar de multiplicação' }] });
+  assert.equal(review.invalid, 0);
+  const { line, body, suggestion, confidence, focus, missing } = review.findings[0]!;
+  assert.deepEqual([line, body, suggestion, confidence, focus, missing], [null, '', null, 1, null, null]);
+});
+
+test('um campo secundário fora do formato é corrigido sem descartar o apontamento', () => {
+  const read = (over: object) => {
+    const review = parseAgentReview({ summary: 'ok', findings: [{ ...finding(), ...over }] });
+    assert.equal(review.invalid, 0);
+    return review.findings[0]!;
+  };
+  for (const line of [0, -1, 2.5, '2', undefined]) assert.equal(read({ line }).line, null);
+  assert.equal(read({ line: 2 }).line, 2);
+  assert.deepEqual([0.3, 95, undefined, 'alta', 1.1, -1].map((confidence) => read({ confidence }).confidence), [0.3, 0.95, 1, 1, 1, 1]);
+  assert.equal(read({ body: 'x'.repeat(6001) }).body.length, 6000);
+  assert.equal(read({ body: undefined }).body, '');
+  assert.equal(read({ title: 'x'.repeat(301) }).title.length, 300);
+  assert.equal(read({ suggestion: false }).suggestion, null);
+  assert.equal(read({ suggestion: 'x'.repeat(4001) }).suggestion, null);
 });

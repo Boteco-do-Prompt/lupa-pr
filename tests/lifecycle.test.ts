@@ -177,8 +177,8 @@ test('cenários 4 e 6: sem alteração efetiva (rebase, commit vazio, merge da b
     await t.cycle();
     assert.equal(t.rounds().length, 1, 'rebase que só muda contexto e números de linha não conta');
     const pull = t.store.pull(KEY)!;
-    assert.equal(pull.eligibility.code, 'no-changes');
-    assert.match(pull.eligibility.message, /sem alteração efetiva/);
+    assert.equal(pull.eligibility.code, 'analyzed');
+    assert.deepEqual([t.lastRound().status, t.lastRound().headSha, t.lastRound().outdated], ['pending', SHA2, false], 'a rodada pendente acompanha o commit');
     t.hub.pulls[0]!.head = SHA3;
     t.hub.diffs[SHA3] = sampleDiff;
     await t.cycle();
@@ -296,6 +296,9 @@ test('cenários 10 e 11: critérios de descoberta são respeitados e PR achada p
 
     t.store.saveSettings({ paused: true });
     t.service.updateSettings({ discovery: { ...discovery, team: true, direct: false, mentioned: false, assigned: false } });
+    await t.sync();
+    assert.deepEqual(t.store.pull(KEY)!.sources, ['follow-up'], 'com uma rodada esperando aprovação, a PR continua acompanhada');
+    t.service.rounds.discard(t.lastRound().id);
     await t.sync();
     assert.deepEqual(t.store.pull('time/app#8')!.sources, ['team'], 'só pedido à equipe');
     assert.deepEqual(t.store.pull(KEY)!.sources, [], 'pedido direto não conta como pedido à equipe');

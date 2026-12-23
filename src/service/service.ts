@@ -1,11 +1,12 @@
 import { EventEmitter } from 'node:events';
 import { AgentRegistry } from './agent-registry.ts';
-import { createExecutor, detectProviders, redact, type AgentExecutor, type Fetch } from './agents.ts';
+import { AgentsUnavailable, createExecutor, detectProviders, redact, type AgentExecutor, type Fetch } from './agents.ts';
+import { hasRelevantChange } from './diff.ts';
 import { authorAllowed, discoveryQueries, discoverySummary, excludedBy, FOLLOW_UP_DAYS, mergeHits, type SearchHit } from './discovery.ts';
-import { awaitsAnswers, evaluateEligibility, latestBaseline, latestReference, needsFollowUp, type Baseline, type EligibilityInput, type EligibilityResult } from './eligibility.ts';
+import { awaitingApproval, awaitsAnswers, evaluateEligibility, latestBaseline, latestReference, needsFollowUp, type Baseline, type EligibilityInput, type EligibilityResult, type Reference } from './eligibility.ts';
 import { checkRepo, GitHub, GitHubError, isFatal, parsePullUrl, type PullRef } from './github.ts';
 import { startGithubLogin, type LoginFlow } from './login.ts';
-import { loadShellPath, type Runner } from './process.ts';
+import { isCancelled, loadShellPath, type Runner } from './process.ts';
 import { PromptLibrary } from './prompt-library.ts';
 import { checkSummary } from './review.ts';
 import { Reviewer } from './reviewer.ts';
@@ -47,8 +48,10 @@ import {
 const MAX_SUGGESTION_REPOS = 12;
 const SUGGESTION_BATCH = 4;
 const REFRESH_MAX_AGE_MS = 30 * 60_000;
+const DRAFT_FRESH_MS = 60_000;
 const UNMATCHED_MAX_AGE_MS = 3 * 3_600_000;
 const UNMATCHED_PER_CYCLE = 10;
+const FOLLOW_UP_PER_CYCLE = 10;
 const CHECKS_RETRY_MS = 60_000;
 const INTERRUPTED_BY_QUIT = 'Interrompida ao fechar o aplicativo.';
 const QUEUE_RETRY_MS = 5 * 60_000;
@@ -81,9 +84,13 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
   private timer: NodeJS.Timeout | undefined;
   private busy: Promise<void> | undefined;
   private stopped = true;
+  private shutdown = new AbortController();
+  private readonly permissions = new Map<string, number>();
   private readonly unmatchedFailures = new Map<string, number>();
+  private preparing: { key: string; controller: AbortController } | undefined;
   private current: { key: string; controller: AbortController } | undefined;
   private clearing = false;
+  private wiping = false;
   private syncRequested = false;
   private readonly waiting = new Map<string, string[]>();
   private flow: LoginFlow | undefined;
@@ -91,6 +98,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
   private lastUiError: { message: string; at: number } | null = null;
   private failures = 0;
   private lastFailure: string | null = null;
+  private lastCycleCalls: number | null = null;
   account: GithubStatus = { state: 'unknown', login: null, loginFlow: null };
   status: ServiceStatus = {
     state: 'idle',
@@ -119,7 +127,11 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       run,
       fetchImpl,
       now,
-      changed,
+      changed: () => {
+        if (!store.db.isOpen) return;
+        if (store.hasWaitingAgents() && this.agents.agentInfos().some((a) => a.available) && store.wakeAgents()) this.kick();
+        changed();
+      },
       detect:
         deps.detect ??
         (async (providers) => {
@@ -141,6 +153,8 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       now,
       host: {
         login: () => this.account.login,
+        generation: (key) => this.generation(key),
+        clearing: () => this.wiping,
         setStatus: (patch) => this.setStatus(patch),
         changed,
         evaluate: (key) => this.evaluate(key, { network: false }),
@@ -149,6 +163,10 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
           const done = this.store.round(roundId);
           if (done) this.emit('round', done);
           this.changed();
+        },
+        announce: (roundId) => {
+          const done = this.store.round(roundId);
+          if (done) this.emit('round', done);
         },
       },
     });
@@ -159,8 +177,31 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     this.emit('changed');
   }
 
+  private generation(key: string) {
+    return this.permissions.get(key) ?? 0;
+  }
+
+  private interrupt(applies: (key: string) => boolean = () => true) {
+    const running = new Set([this.preparing?.key, this.current?.key, ...this.rounds.publication.activeKeys()]);
+    for (const key of running) if (key && applies(key)) this.permissions.set(key, this.generation(key) + 1);
+  }
+
+  private revoke(applies: (key: string) => boolean) {
+    this.interrupt(applies);
+    this.store.requireApproval(applies);
+  }
+
+  private authorization(settings: Settings, key: string) {
+    const repo = key.slice(0, key.lastIndexOf('#'));
+    const { publishMode, decisionMode } = effectiveSettings(settings, this.store.repoOverrides(repo));
+    const { githubDisconnected, blockOn, checks, paused, discovery } = settings;
+    const automation = this.store.queueEntry(key)?.manual ? null : { paused, discovery };
+    return { publishMode, rules: JSON.stringify([githubDisconnected, publishMode, decisionMode, blockOn, checks, this.store.repoEnabled(repo, settings.repoScope), automation]) };
+  }
+
   start() {
     this.stopped = false;
+    if (this.shutdown.signal.aborted) this.shutdown = new AbortController();
     void this.agents.refreshAgents().catch(() => undefined);
     void this.refreshAccount().catch(() => undefined);
     this.schedule(0);
@@ -168,16 +209,19 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
 
   stop() {
     this.stopped = true;
+    this.shutdown.abort();
+    this.interrupt();
     clearTimeout(this.timer);
     this.flow?.cancel();
+    this.preparing?.controller.abort(INTERRUPTED_BY_QUIT);
     this.current?.controller.abort(INTERRUPTED_BY_QUIT);
-    return this.busy ?? Promise.resolve();
+    return Promise.all([this.busy, this.rounds.publication.idle()]).then(() => undefined);
   }
 
   private waitingList() {
     return this.store
       .queueEntries()
-      .filter((e) => e.checksSince && !e.startedAt)
+      .filter((e) => e.checksSince && !e.startedAt && !e.waitingAgent)
       .map((e) => ({ key: e.key, since: e.checksSince!, pending: this.waiting.get(e.key) ?? [] }));
   }
 
@@ -273,6 +317,63 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     return this.store.round(id);
   }
 
+  async publish(id: number) {
+    try {
+      await this.rounds.publish(id);
+    } catch (error) {
+      const round = this.store.round(id);
+      if (!round?.outdated || round.closed || round.delivery) throw error;
+      await this.publishUpdated(round);
+    }
+  }
+
+  private async publishUpdated(round: RoundDetail) {
+    const carried = await this.keepDraftCurrent(round.prKey);
+    if (carried?.adjusted) throw new Error('A PR mudou, e a rodada foi ajustada ao commit atual. Confira os apontamentos e publique de novo.');
+    if (carried) return this.rounds.publish(round.id);
+    if (this.current?.key !== round.prKey) await this.requestManual({ repo: round.repo, number: round.number }, false);
+    throw new Error('A PR recebeu commits novos, e nada foi publicado. O app está atualizando esta revisão: confira a versão nova antes de publicar.');
+  }
+
+  async freshen(id: number) {
+    const round = this.store.round(id);
+    const facts = round && this.store.facts(round.prKey);
+    if (!facts?.open || this.store.draft(facts.key)?.id !== id) return;
+    const { key } = facts;
+    if (this.stopped || this.clearing || this.store.settings().githubDisconnected) return;
+    if (this.current?.key === key || this.preparing?.key === key || this.rounds.publication.busy(key)) return;
+    if (facts.syncedAt && this.now().getTime() - Date.parse(facts.syncedAt) < DRAFT_FRESH_MS) return;
+    try {
+      await this.refreshPull(facts, await this.viewerLogin());
+      await this.evaluate(key, { network: true });
+    } catch (error) {
+      this.store.log('warn', `${key}: não foi possível conferir se a rodada pendente está atual (${errorText(error)}).`);
+      return;
+    }
+    this.changed();
+    if (this.store.queueEntry(key)) this.kick();
+  }
+
+  private async keepDraftCurrent(key: string, signal?: AbortSignal) {
+    const facts = this.store.facts(key);
+    const draft = facts?.open ? this.store.draft(key) : null;
+    if (!facts || !draft || draft.headSha === facts.headSha || this.current?.key === key || this.rounds.publication.busy(key)) return null;
+    const settings = effectiveSettings(this.store.settings(), this.store.repoOverrides(facts.repo));
+    try {
+      const change = await this.snapshots.changeSince(facts, draft.headSha, settings, true, signal);
+      return change && !hasRelevantChange(change) ? await this.rounds.carry(draft.id, facts, change.removed, signal) : null;
+    } catch (error) {
+      if (isCancelled(error)) return null;
+      throw error;
+    }
+  }
+
+  private draftToUpdate(key: string, headSha: string, manual: boolean, reference: Reference | null) {
+    const draft = this.store.draft(key);
+    if (draft?.status !== 'pending' || reference?.roundId !== draft.id) return null;
+    return draft.headSha !== headSha || !manual ? draft : null;
+  }
+
   repoOverrides(name: string) {
     return this.store.repoOverrides(name);
   }
@@ -280,6 +381,9 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
   updateSettings(patch: Partial<Settings>) {
     const before = this.store.settings();
     const settings = this.store.saveSettings(patch);
+    const withdrawn = (settings.githubDisconnected && !before.githubDisconnected) || (before.answerReplies && !settings.answerReplies);
+    this.interrupt((key) => withdrawn || this.authorization(before, key).rules !== this.authorization(settings, key).rules);
+    this.store.requireApproval((key) => withdrawn || this.authorization(before, key).publishMode !== this.authorization(settings, key).publishMode);
     if (before.paused !== settings.paused)
       this.setStatus(settings.paused ? { state: 'paused', message: 'Pausado' } : { state: 'idle', message: 'Retomando…' });
     if (settings.githubDisconnected) this.setStatus({ state: 'disconnected', message: 'GitHub desconectado do app' });
@@ -338,12 +442,12 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
   }
 
   async disconnectGithub(logout: boolean) {
+    this.updateSettings({ githubDisconnected: true });
     if (logout) {
       const login = this.account.login ?? (await this.github.viewer().catch(() => null));
       if (login) await this.github.logout(login);
       this.store.log('warn', 'Sessão do gh encerrada nesta máquina.');
     }
-    this.updateSettings({ githubDisconnected: true });
     return this.refreshAccount();
   }
 
@@ -412,8 +516,10 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       case 'cancel':
         return this.cancel(key);
       case 'ignore':
+        this.cancelPreparation(key);
         if (this.current?.key === key) this.current.controller.abort('Cancelada porque você ignorou a PR.');
         this.store.setIgnored(key, true);
+        this.store.requireApproval((pr) => pr === key);
         this.store.log('info', `${key}: ignorada no app (nada muda no GitHub).`);
         message = 'Ignorada: não entra mais na fila.';
         break;
@@ -423,7 +529,9 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
         message = 'Restaurada.';
         break;
       case 'disable':
+        if (!this.store.queueEntry(key)?.manual) this.cancelPreparation(key);
         this.store.setDisabled(key, true);
+        this.revoke((pr) => pr === key);
         this.store.log('info', `${key}: revisão automática desabilitada.`);
         message = 'Revisão automática desabilitada.';
         break;
@@ -458,7 +566,9 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     if (!facts) throw new Error('PR não encontrada no GitHub.');
     if (!facts.open) throw new Error('A PR está fechada ou mesclada: não há o que revisar.');
     if (facts.ignored) throw new Error('PR ignorada. Restaure-a antes de pedir uma revisão.');
+    if (this.rounds.publication.busy(facts.key)) throw new Error('Aguarde a publicação desta PR terminar.');
     if (this.current?.key === facts.key) throw new Error('Esta PR já está em revisão.');
+    this.cancelPreparation(facts.key);
     this.store.setSkipSha(facts.key, null);
     this.store.enqueue(facts.key, facts.headSha, { manual: true, full, note: full ? 'Pedido manual: revisão completa' : 'Pedido manual' });
     await this.evaluate(facts.key, { network: false, manual: true });
@@ -469,16 +579,21 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     return position > 1 ? `Na fila (posição ${position}).` : 'Na fila: é a próxima.';
   }
 
+  private cancelPreparation(key: string) {
+    if (this.preparing?.key === key) this.preparing.controller.abort();
+  }
+
   cancel(key: string) {
     if (this.current?.key === key) {
       const facts = this.store.facts(key);
       if (facts) this.store.setSkipSha(key, facts.headSha);
       this.current.controller.abort('Cancelada por você.');
       this.store.log('info', `${key}: cancelamento da revisão em andamento pedido.`);
-      return 'Cancelando a revisão em andamento…';
+      return this.rounds.publication.inFlight(key) ? 'Há um envio em andamento. Confira o resultado no GitHub. As próximas ações foram interrompidas.' : 'Cancelando a revisão em andamento…';
     }
     const entry = this.store.queueEntry(key);
     if (!entry) throw new Error('Esta PR não está na fila.');
+    this.cancelPreparation(key);
     this.store.dequeue(key);
     this.store.setSkipSha(key, entry.headSha);
     this.waiting.delete(key);
@@ -514,12 +629,12 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     const results: { source: DiscoverySource; hits: SearchHit[] }[] = [];
     for (const q of discoveryQueries(d, this.now())) {
       try {
-        const { hits } = await this.github.searchPulls(q.query);
-        queries.push({ ...q, count: hits.length, error: null });
+        const { hits, truncated } = await this.github.searchPulls(q.query);
+        queries.push({ ...q, count: hits.length, partial: truncated, error: null });
         results.push({ source: q.source, hits });
       } catch (error) {
         if (error instanceof GitHubError && (error.code === 'AUTH' || error.code === 'MISSING_GH')) throw error;
-        queries.push({ ...q, count: 0, error: errorText(error) });
+        queries.push({ ...q, count: 0, partial: false, error: errorText(error) });
       }
     }
     const pulls = [...mergeHits(d, results)].map(([key, { hit, sources }]) => {
@@ -533,7 +648,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     return {
       queries,
       pulls: pulls.slice(0, 300),
-      followUp: d.followUp ? this.followUpKeys().length : 0,
+      followUp: this.followUpKeys(d).length,
       summary: discoverySummary(d, settings.repoScope),
     };
   }
@@ -548,6 +663,10 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
 
   setReposEnabled(names: string[], enabled: boolean) {
     this.store.setReposEnabled(names.map(checkRepo), enabled);
+    if (!enabled) {
+      const repos = new Set(names.map((name) => name.toLowerCase()));
+      this.revoke((key) => repos.has(key.slice(0, key.indexOf('#')).toLowerCase()));
+    }
     if (enabled) this.status = { ...this.status, unselectedPending: this.status.unselectedPending.filter((u) => !names.includes(u.repo)) };
     this.requestSync();
     this.changed();
@@ -555,12 +674,16 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
 
   setOwnerEnabled(owner: string, enabled: boolean) {
     this.store.setOwnerEnabled(owner, enabled);
+    if (!enabled) this.revoke((key) => key.toLowerCase().startsWith(owner.toLowerCase() + '/'));
     this.requestSync();
     this.changed();
   }
 
   setRepoOverrides(name: string, overrides: RepoOverrides) {
+    const before = this.store.repoOverrides(name);
     this.store.setRepoOverrides(checkRepo(name), overrides);
+    const after = this.store.repoOverrides(name);
+    if (before.publishMode !== after.publishMode || before.decisionMode !== after.decisionMode) this.revoke((key) => key.toLowerCase().startsWith(name.toLowerCase() + '#'));
     this.changed();
   }
 
@@ -581,9 +704,13 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     this.clearing = true;
     clearTimeout(this.timer);
     const cancelsRunning = scope === 'history' || scope === 'factory';
+    this.wiping = cancelsRunning || scope === 'settings';
     try {
+      if (cancelsRunning || scope === 'queue') this.preparing?.controller.abort();
       if (cancelsRunning) this.current?.controller.abort('Cancelada pela limpeza de dados.');
       await this.busy?.catch(() => undefined);
+      await this.rounds.publication.idle();
+      this.wiping = true;
       let removed = 0;
       let message: string;
       const settings = this.store.settings();
@@ -646,6 +773,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       return { scope, removed, message };
     } finally {
       this.clearing = false;
+      this.wiping = false;
       if (scope === 'cache' || scope === 'factory' || scope === 'settings') void this.agents.refreshAgents(true).catch(() => undefined);
       this.changed();
       const latest = this.store.settings();
@@ -719,11 +847,12 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     this.schedule(this.nextDelay(this.store.settings()));
   }
 
-  private async loadChecks(pull: PullRequest, settings: Settings): Promise<CheckRun[] | null> {
+  private async loadChecks(pull: PullRequest, settings: Settings, signal?: AbortSignal): Promise<CheckRun[] | null> {
     try {
       const ignored = nameMatcher(settings.checks.ignored);
-      return (await this.github.checks(pull.repo, pull.headSha)).map((c) => ({ ...c, ignored: ignored(c.name) }));
+      return (await this.github.checks(pull.repo, pull.headSha, signal)).map((c) => ({ ...c, ignored: ignored(c.name) }));
     } catch (error) {
+      if (signal?.aborted) return null;
       if (isFatal(error)) throw error;
       this.store.log('warn', `${prKey(pull.repo, pull.number)}: não foi possível ler os checks (${errorText(error)}).`);
       return null;
@@ -731,16 +860,25 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
   }
 
   private async cycle(mode: { sync: boolean; auto: boolean }) {
+    const before = this.github.calls;
     this.setStatus({ state: 'checking', message: mode.sync ? 'Procurando PRs para revisar…' : 'Processando pedidos manuais…', current: null });
     try {
       const login = await this.github.viewer();
       this.account = { ...this.account, state: 'connected', login };
-      await this.agents.refreshAgents();
+      const agents = await this.agents.refreshAgents();
+      if (agents.some((a) => a.available) && this.store.hasWaitingAgents()) this.store.wakeAgents();
+      let reviewed = this.store.hasManualReady(this.now()) ? await this.drain(false) : 0;
       if (mode.sync) await this.sync(login);
+      if (mode.auto) await this.rounds.publication.recover(this.shutdown.signal);
       await this.evaluateAll();
-      const reviewed = await this.drain(mode.auto);
+      reviewed += await this.drain(mode.auto);
       const settings = this.store.settings();
       const paused = settings.paused;
+      const calls = this.github.calls - before;
+      if (calls !== this.lastCycleCalls || reviewed) {
+        this.store.log('info', `Ciclo concluído com ${count(calls, 'chamada ao GitHub', 'chamadas ao GitHub')}.`);
+        this.lastCycleCalls = calls;
+      }
       const limited = this.status.limitUntil && Date.parse(this.status.limitUntil) > this.now().getTime();
       this.setStatus({
         state: paused ? 'paused' : 'idle',
@@ -787,7 +925,10 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       try {
         const { hits, truncated } = await this.github.searchPulls(query.query);
         results.push({ source: query.source, hits });
-        if (truncated) this.store.log('warn', `A busca “${query.label}” trouxe resultados demais; só as primeiras ${hits.length} PRs foram consideradas.`);
+        if (truncated) {
+          failed.push(query.source);
+          this.store.log('warn', `A busca “${query.label}” veio incompleta. As origens anteriores aguardam confirmação.`);
+        }
       } catch (error) {
         if (this.stopped || isFatal(error)) throw error;
         failed.push(query.source);
@@ -808,29 +949,49 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       found.set(key, new Set(sources));
       hits.set(key, hit);
     }
+    const provisional = new Set<string>();
+    if (failed.includes('direct') && !d.direct) {
+      for (const [key, sources] of found) if (sources.size === 1 && sources.has('team')) provisional.add(key);
+    }
     for (const source of failed)
       for (const key of this.store.evaluationKeys()) {
         const facts = this.store.facts(key);
-        if (facts?.sources.includes(source)) found.set(key, new Set([...(found.get(key) ?? []), source]));
+        if (!facts?.sources.includes(source) || (source === 'direct' && !d.direct)) continue;
+        if (!found.has(key)) provisional.add(key);
+        found.set(key, new Set([...(found.get(key) ?? []), source]));
       }
-    if (d.followUp) for (const key of this.followUpKeys()) found.set(key, new Set([...(found.get(key) ?? []), 'follow-up']));
+    const followed = new Set<string>();
+    for (const key of this.followUpKeys(d)) {
+      provisional.delete(key);
+      if (!hits.has(key)) followed.add(key);
+      found.set(key, new Set([...(found.get(key) ?? []), 'follow-up']));
+    }
+    const due = this.store.followUpsDue(followed, FOLLOW_UP_PER_CYCLE);
     for (const [key, sources] of found) {
       if (this.stopped || this.clearing) return;
       const hit = hits.get(key);
       const [repo, number] = [key.slice(0, key.lastIndexOf('#')), Number(key.slice(key.lastIndexOf('#') + 1))];
       const followOnly = !hit && sources.has('follow-up');
+      if (followOnly && (!due.has(key) || this.store.hasManualReady(this.now()))) {
+        if (this.store.facts(key)?.provisional) provisional.add(key);
+        continue;
+      }
       try {
-        if (followOnly || this.store.needsRefresh(key, hit?.updatedAt ?? null, REFRESH_MAX_AGE_MS)) await this.refreshPull({ repo, number }, login, hit?.updatedAt);
-        else if (hit) this.store.touchFromHit(hit);
+        if (followOnly || provisional.has(key) || this.store.needsRefresh(key, hit?.updatedAt ?? null, REFRESH_MAX_AGE_MS) || this.store.facts(key)?.provisional) {
+          const before = this.store.facts(key);
+          const pull = await this.refreshPull({ repo, number }, login, hit?.updatedAt);
+          if (followOnly) this.store.recordFollowUp(key, !!pull && before?.headSha === pull.headSha && before.updatedAt === pull.updatedAt);
+        } else if (hit) this.store.touchFromHit(hit);
         if (settings.answerReplies) await this.noticeAnswers(key);
       } catch (error) {
         if (isFatal(error)) throw error;
-        found.delete(key);
+        if (followOnly) this.store.recordFollowUp(key, true);
+        provisional.add(key);
         this.store.log('warn', `${key}: não foi possível atualizar (${errorText(error)}).`);
       }
     }
     const known = new Map([...found].filter(([key]) => this.store.facts(key)).map(([key, sources]) => [key, [...sources]] as [string, DiscoverySource[]]));
-    const lost = this.store.setSources(known);
+    const lost = this.store.setSources(known, provisional);
     for (const key of lost) {
       const facts = this.store.facts(key);
       if (!facts?.open || this.stopped || this.clearing) continue;
@@ -839,7 +1000,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       } catch (error) {
         if (isFatal(error)) throw error;
       }
-      if (d.followUp && this.followUpDue(key)) this.store.addSource(key, 'follow-up');
+      if (this.followUpDue(key, d)) this.store.addSource(key, 'follow-up');
     }
     await this.recheckUnmatched(login);
     this.status = { ...this.status, unselectedPending: [...unselected].map(([repo, count]) => ({ repo, count })) };
@@ -873,23 +1034,26 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     }
   }
 
-  private followUpDue(key: string) {
+  private followUpDue(key: string, discovery: DiscoverySettings) {
     const facts = this.store.facts(key);
     if (!facts?.open || facts.ignored) return false;
+    if (awaitingApproval(this.store.roundFacts(key))) return true;
+    if (!discovery.followUp) return false;
     const since = new Date(this.now().getTime() - FOLLOW_UP_DAYS * 86_400_000);
     return needsFollowUp(latestBaseline(this.store.githubReviews(key), this.store.roundFacts(key)), since);
   }
 
-  private followUpKeys() {
-    return this.store.evaluationKeys().filter((key) => this.followUpDue(key));
+  private followUpKeys(discovery: DiscoverySettings) {
+    return this.store.evaluationKeys().filter((key) => this.followUpDue(key, discovery));
   }
 
-  private async refreshPull(ref: PullRef, login: string, seen?: string | null) {
+  private async refreshPull(ref: PullRef, login: string, seen?: string | null, signal?: AbortSignal) {
     const key = prKey(ref.repo, ref.number);
     let pull: PullRequest;
     try {
-      pull = await this.github.pull(ref);
+      pull = await this.github.pull(ref, signal);
     } catch (error) {
+      if (signal?.aborted) return null;
       if (error instanceof GitHubError && error.code === 'NOT_FOUND' && this.store.facts(key)) {
         this.store.setPullOpen(key, false);
         this.store.dequeue(key);
@@ -897,9 +1061,10 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       }
       throw error;
     }
+    if (signal?.aborted) return null;
     const realKey = prKey(pull.repo, pull.number);
     this.store.upsertPull(pull, seen ?? null);
-    if (pull.open) this.store.replaceGithubReviews(realKey, await this.github.reviews({ repo: pull.repo, number: pull.number }, login));
+    if (pull.open) this.store.replaceGithubReviews(realKey, await this.github.reviews({ repo: pull.repo, number: pull.number }, login, signal));
     else this.store.dequeue(realKey);
     return pull;
   }
@@ -920,9 +1085,10 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     return baseline ? { kind: baseline.kind, sha: baseline.sha, at: baseline.at, state: baseline.state, roundId: baseline.roundId } : null;
   }
 
-  private async evaluate(key: string, options: { network: boolean; manual?: boolean }): Promise<EligibilityResult | null> {
+  private async evaluate(key: string, options: { network: boolean; manual?: boolean; signal?: AbortSignal }): Promise<EligibilityResult | null> {
     const facts = this.store.facts(key);
     if (!facts) return null;
+    if (options.network) await this.keepDraftCurrent(key, options.signal);
     const global = this.store.settings();
     const settings = effectiveSettings(global, this.store.repoOverrides(facts.repo));
     const entry = this.store.queueEntry(key);
@@ -949,11 +1115,12 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     const reference = latestReference(reviews, rounds);
     let result = evaluateEligibility(input);
     if (result.eligible && reference && reference.sha !== facts.headSha) {
-      input.change = await this.snapshots.changeSince(facts, reference.sha, settings, options.network);
+      input.change = await this.snapshots.changeSince(facts, reference.sha, settings, options.network, options.signal);
       if (input.change !== undefined) result = evaluateEligibility(input);
     }
     const current = this.store.facts(key);
-    if (!current || current.headSha !== facts.headSha) return result;
+    if (options.signal?.aborted || !current || current.headSha !== facts.headSha || current.skipSha !== facts.skipSha || current.ignored !== facts.ignored || current.disabled !== facts.disabled) return null;
+    if (current.provisional && !manual && result.eligible) result = { ...result, message: 'Aguardando confirmação de uma busca incompleta do GitHub.' };
     this.store.setEligibility(key, result, this.baselineRecord(baseline));
     this.syncQueue(current, result, this.store.queueEntry(key));
     return result;
@@ -969,7 +1136,8 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       this.store.enqueue(facts.key, facts.headSha, {
         manual: entry?.manual,
         full: entry?.full,
-        notBefore: entry?.manual ? entry.notBefore : result.retryAt,
+        waitingAgent: entry?.waitingAgent,
+        notBefore: entry?.manual || entry?.waitingAgent ? entry.notBefore : result.retryAt,
         note: result.retryAt && !entry?.manual ? (result.answers ? 'Resposta nova: esperando a conversa parar' : 'Nova tentativa depois de uma falha') : undefined,
       });
     } else if (entry && !entry.manual) {
@@ -990,6 +1158,11 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
         .queueEntries()
         .find((e) => !e.startedAt && !tried.has(e.key) && (e.manual || autoAllowed) && (!e.notBefore || Date.parse(e.notBefore) <= now));
       if (!entry) break;
+      if (settings.githubDisconnected) break;
+      if (this.rounds.publication.busy(entry.key) || (!entry.manual && this.store.facts(entry.key)?.provisional)) {
+        tried.add(entry.key);
+        continue;
+      }
       if (!entry.manual) {
         if (settings.paused || settings.githubDisconnected || !withinSchedule(settings.schedule, this.now())) {
           autoAllowed = false;
@@ -1012,32 +1185,72 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
   }
 
   private async runEntry(entry: QueueEntry) {
+    const controller = new AbortController();
+    this.preparing = { key: entry.key, controller };
+    try {
+      return await this.prepareEntry(entry, controller);
+    } finally {
+      this.preparing = undefined;
+    }
+  }
+
+  private waitForAgent(key: string) {
+    const retry = this.now().getTime() + QUEUE_RETRY_MS;
+    const agents = this.agents.agentInfos().filter((a) => a.enabled);
+    const cooldowns = agents.flatMap((a) => (a.cooldownUntil ? [Date.parse(a.cooldownUntil)] : []));
+    const allPaused = agents.length > 0 && cooldowns.length === agents.length;
+    const until = Math.min(...cooldowns, ...(allPaused ? [] : [retry]));
+    const reason = !agents.length ? 'Nenhum agente ativo.'
+      : cooldowns.length ? 'Agentes em pausa temporária.'
+      : agents.some((a) => a.status === 'unauthenticated') ? 'É preciso entrar na conta de um agente.'
+      : 'Verifique a instalação e o modelo em Agentes.';
+    this.waiting.delete(key);
+    this.store.waitForAgent(key, new Date(until), reason);
+    this.changed();
+  }
+
+  private async prepareEntry(entry: QueueEntry, controller: AbortController) {
     const key = entry.key;
     const ref = { repo: entry.repo, number: entry.number };
+    const { signal } = controller;
+    const generation = this.generation(key);
+    const cancelled = () => signal.aborted || this.stopped || this.clearing || this.store.settings().githubDisconnected || !this.store.queueEntry(key);
     const login = this.account.login ?? (await this.github.viewer());
+    if (cancelled()) return false;
     let pull: PullRequest | null;
     try {
-      pull = await this.refreshPull(ref, login);
+      pull = await this.refreshPull(ref, login, undefined, signal);
     } catch (error) {
-      if (this.stopped || isFatal(error)) throw error;
+      if (cancelled()) return false;
+      if (isFatal(error)) throw error;
       this.store.setQueueWait(key, new Date(this.now().getTime() + QUEUE_RETRY_MS).toISOString(), `Falha ao consultar a PR: ${errorText(error)}`.slice(0, 300));
       return false;
     }
-    if (!pull) return false;
-    const result = await this.evaluate(key, { network: true, manual: entry.manual });
-    if (!result?.eligible) {
+    if (!pull || cancelled()) return false;
+    const result = await this.evaluate(key, { network: true, manual: entry.manual, signal });
+    if (cancelled()) return false;
+    if (!result) {
+      this.store.log('info', `${key}: a PR mudou durante a preparação. O pedido continua na fila para o commit atual.`);
+      return false;
+    }
+    if (!result.eligible) {
       this.store.dequeue(key);
       this.waiting.delete(key);
-      if (result) this.store.log('info', `${key}: saiu da fila antes de começar (${result.message})`);
+      this.store.log('info', `${key}: saiu da fila antes de começar (${result.message})`);
       return false;
     }
     if (!entry.manual && result.retryAt && Date.parse(result.retryAt) > this.now().getTime()) return false;
     const facts = this.store.facts(key)!;
     const overrides = this.store.repoOverrides(pull.repo);
     const settings = effectiveSettings(this.store.settings(), overrides);
+    if (!this.agents.agentInfos().some((a) => a.available && settings.agents.some((s) => s.id === a.id && s.enabled))) {
+      this.waitForAgent(key);
+      return false;
+    }
     let checks: CheckRun[] | null | undefined;
     if (settings.checks.enabled) {
-      checks = await this.loadChecks(pull, settings);
+      checks = await this.loadChecks(pull, settings, signal);
+      if (cancelled()) return false;
       const pending = checks ? checkSummary(checks).pending : [];
       if (!entry.manual && !result.answers && settings.checks.waitPending && pending.length) {
         const now = this.now().getTime();
@@ -1052,23 +1265,34 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
         }
       }
     }
-    if (this.stopped) return false;
+    if (cancelled()) return false;
+    const latest = this.store.settings();
+    if (!entry.manual && (latest.paused || !withinSchedule(latest.schedule, this.now()) || !this.store.repoEnabled(pull.repo, latest.repoScope))) return false;
     this.waiting.delete(key);
     const own = pull.author.toLowerCase() === login.toLowerCase();
-    const controller = new AbortController();
+    this.preparing = undefined;
     this.current = { key, controller };
     this.store.markQueueStarted(key, true);
+    let waitingAgent = false;
+    let kept = false;
     try {
-      const plan = { manual: entry.manual, full: entry.full, baseline: result.baseline, incremental: result.incremental && !entry.full, signal: controller.signal };
-      if (result.answers) await this.rounds.evaluateAnswers(pull, settings, own, checks, plan);
+      const draft = entry.full ? null : this.draftToUpdate(key, pull.headSha, entry.manual, result.reference);
+      const manual = entry.manual || draft?.trigger === 'manual';
+      const plan = { manual, full: entry.full, baseline: result.baseline, incremental: result.incremental && !entry.full, draft, signal, login, generation };
+      if (result.answers === 'only') await this.rounds.evaluateAnswers(pull, settings, own, checks, plan);
       else await this.rounds.review(pull, settings, own, overrides, checks, plan);
+    } catch (error) {
+      if (!(error instanceof AgentsUnavailable)) throw error;
+      waitingAgent = true;
     } finally {
       this.current = undefined;
-      const interrupted = controller.signal.reason === INTERRUPTED_BY_QUIT && this.store.roundFacts(key).at(-1)?.status === 'cancelled';
-      if (interrupted) this.store.markQueueStarted(key, false);
+      const cancelledRound = this.store.roundFacts(key).at(-1)?.status === 'cancelled';
+      kept = !waitingAgent && cancelledRound && (!signal.aborted || signal.reason === INTERRUPTED_BY_QUIT);
+      if (waitingAgent) this.waitForAgent(key);
+      else if (kept) this.store.markQueueStarted(key, false);
       else this.store.dequeue(key, true);
       if (facts) await this.evaluate(key, { network: false }).catch(() => undefined);
     }
-    return true;
+    return !waitingAgent && !kept;
   }
 }

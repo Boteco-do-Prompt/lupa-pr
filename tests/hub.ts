@@ -11,7 +11,12 @@ import { Store } from '../src/service/store.ts';
 import { providerIds, type AgentUsage, type ProviderId, type ProviderProbe } from '../src/service/types.ts';
 import { sampleDiff } from './fixtures.ts';
 
-export const UNDO_NEW_COLUMNS =
+export const UNDO_DELIVERY_COLUMNS =
+  'alter table github_reviews drop column by_app; ' +
+  'alter table queue drop column waiting_agent; alter table prs drop column provisional; alter table prs drop column follow_checked_at; alter table prs drop column idle_followups; ' +
+  'alter table rounds drop column reviewer_login; alter table rounds drop column coverage; alter table rounds drop column delivery; alter table rounds drop column decision_manual; alter table rounds drop column removals; ';
+
+export const UNDO_NEW_COLUMNS = UNDO_DELIVERY_COLUMNS +
   'alter table findings drop column missing; alter table findings drop column edited; alter table rounds drop column replies; alter table posted drop column dismissed; drop table outcomes; alter table prs drop column answered_at; alter table prs drop column answers_checked_at; ';
 
 export const SHA1 = 'a'.repeat(40);
@@ -23,6 +28,7 @@ export type FakePull = { repo: string; number: number; head: string; author: str
 export type FakeReview = { id: number; user: string; state: string; commit: string; at: string; body: string };
 
 export type FakeHub = {
+  login: string;
   pulls: FakePull[];
   requested: string[];
   team: string[];
@@ -33,7 +39,7 @@ export type FakeHub = {
   commented: string[];
   reviews: Record<string, FakeReview[]>;
   diffs: Record<string, string>;
-  submitted: { key: string; body: { event: string; comments: { path: string; line: number }[]; body: string } }[];
+  submitted: { key: string; body: { commit_id: string; event: string; comments: { path: string; line: number }[]; body: string } }[];
   rejectInline: boolean;
   queries: string[];
   calls: string[];
@@ -108,6 +114,10 @@ export function fakeGh(hub: FakeHub, clock: () => Date): Runner {
         const failure = hub.failApi('resolve');
         if (failure) throw new CommandError('EXIT_1', failure);
         hub.resolved.push(String(request.variables.id));
+        for (const thread of hub.conversation.reviewThreads ?? []) {
+          const item = thread as { id: string; isResolved: boolean };
+          if (item.id === request.variables.id) item.isResolved = true;
+        }
         hub.events.push('resolve');
         return JSON.stringify({ data: { resolveReviewThread: { thread: { isResolved: true } } } });
       }
@@ -130,10 +140,19 @@ export function fakeGh(hub: FakeHub, clock: () => Date): Runner {
       if (hub.failReply) throw new CommandError('EXIT_1', 'gh: Forbidden (HTTP 403)');
       hub.replied.push({ comment: Number(replyMatch[1]), body: JSON.parse(options?.input ?? '{}').body });
       hub.events.push('reply');
-      return JSON.stringify({ id: 1 });
+      const id = 2000 + hub.replied.length;
+      for (const thread of hub.conversation.reviewThreads ?? []) {
+        const item = thread as { opening: { nodes: { fullDatabaseId: string }[] }; comments: { nodes: unknown[] } };
+        if (item.opening.nodes[0]?.fullDatabaseId === replyMatch[1])
+          item.comments.nodes.push({
+            fullDatabaseId: String(id), author: { login: hub.login, __typename: 'User' }, authorAssociation: 'MEMBER',
+            body: hub.replied.at(-1)!.body, createdAt: clock().toISOString(), isMinimized: false,
+          });
+      }
+      return JSON.stringify({ id });
     }
     if (/\/git\/trees\/[0-9a-f]{40}\?recursive=1$/.test(path)) return Object.entries(hub.blobs).map(([name, text]) => `${text.length}\t${name}\n`).join('');
-    if (path === 'user') return JSON.stringify({ login: 'eu' });
+    if (path === 'user') return JSON.stringify({ login: hub.login });
     if (path === 'rate_limit')
       return JSON.stringify({ resources: { core: { limit: 5000, remaining: 4990, reset: 1_800_000_000 }, search: { limit: 30, remaining: 28, reset: 1_800_000_000 } } });
     if (path.startsWith('search/issues')) {
@@ -203,7 +222,7 @@ export function fakeGh(hub: FakeHub, clock: () => Date): Runner {
     if (reviewMatch && reviewMatch[3]) {
       assert.ok(paginated(args, '.[]'));
       const key = `${reviewMatch[1]}#${reviewMatch[2]}`;
-      return lines((hub.reviews[key] ?? []).map((r) => ({ id: r.id, user: { login: r.user }, state: r.state, body: r.body, commit_id: r.commit, submitted_at: r.at })));
+      return lines((hub.reviews[key] ?? []).map((r) => ({ id: r.id, html_url: `https://github.com/${reviewMatch[1]}/pull/${reviewMatch[2]}#pullrequestreview-${r.id}`, user: { login: r.user }, state: r.state, body: r.body, commit_id: r.commit, submitted_at: r.at })));
     }
     if (reviewMatch) {
       const body = JSON.parse(options?.input ?? '{}');
@@ -211,10 +230,15 @@ export function fakeGh(hub: FakeHub, clock: () => Date): Runner {
       const key = `${reviewMatch[1]}#${reviewMatch[2]}`;
       hub.submitted.push({ key, body });
       hub.events.push('review');
-      const id = 1000 + hub.submitted.length;
+      const id = 1001 + Object.values(hub.reviews).flat().length;
       const p = hub.pulls.find((x) => `${x.repo}#${x.number}` === key)!;
-      (hub.reviews[key] ??= []).push({ id, user: 'eu', state: REVIEW_STATE[body.event] ?? 'COMMENTED', commit: p.head, at: clock().toISOString(), body: body.body });
-      return JSON.stringify({ id, html_url: `https://github.com/${reviewMatch[1]}/pull/${reviewMatch[2]}#pullrequestreview-${id}` });
+      const commit = body.commit_id ?? p.head;
+      const state = REVIEW_STATE[body.event] ?? 'COMMENTED';
+      (hub.reviews[key] ??= []).push({ id, user: hub.login, state, commit, at: clock().toISOString(), body: body.body });
+      return JSON.stringify({
+        id, user: { login: hub.login }, state, commit_id: commit, submitted_at: clock().toISOString(),
+        html_url: `https://github.com/${reviewMatch[1]}/pull/${reviewMatch[2]}#pullrequestreview-${id}`,
+      });
     }
     const compareMatch = /^repos\/([\w.-]+\/[\w.-]+)\/compare\/(.+)\.\.\.([0-9a-f]{40})\?per_page=100$/.exec(path);
     if (compareMatch) {
@@ -252,6 +276,7 @@ export type Behavior = { findings: unknown[]; replies: unknown[]; usage: AgentUs
 export function setup(over: Partial<FakeHub> = {}, executor?: AgentExecutor) {
   const dir = mkdtempSync(join(tmpdir(), 'reviewer-test-'));
   const hub: FakeHub = {
+    login: 'eu',
     pulls: [{ repo: 'time/app', number: 7, head: SHA1, author: 'outra', state: 'open', labels: [] }],
     requested: ['time/app#7'],
     team: [],

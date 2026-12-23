@@ -28,16 +28,30 @@ Abra a revisão por **Pendentes de você** ou pelo botão **Conferir e publicar*
 - **Resumo:** o texto que abre a revisão no GitHub. Edite à vontade.
 - **Apontamentos:** cada um vira um comentário na linha indicada. No menu **...** de cada linha, use **Editar** ou **Remover**.
 - **Falta:** aparece no apontamento quando a PR descumpre uma regra da issue ou deixa de validar algo. Esses sempre pedem mudanças e abrem a revisão na lista **O que falta**. Se não concordar, apague o campo em **Editar**.
-- **Texto que vai para o GitHub**, no fim da página, mostra o corpo exato da revisão.
+- **Texto que vai para o GitHub** mostra a última versão salva. Salve as edições para conferir o texto atualizado.
 
 Depois, escolha:
 
 - **Publicar:** envia a revisão na sua conta, depois de uma confirmação.
-- **Descartar:** nada vai para o GitHub. A PR só volta à fila quando o código mudar, ou se você pedir.
+- **Descartar** encerra o rascunho. Se a revisão já chegou ao GitHub e faltaram respostas, o descarte interrompe só o que ainda falta enviar.
 
-Um apontamento que você remove não volta nas próximas revisões da mesma PR.
+Um apontamento removido deixa de aparecer nas próximas revisões da mesma PR quando você publica a rodada. Se descartar o rascunho, ele pode voltar. Remover o último bloqueio muda a sugestão para comentar. Uma decisão que você escolheu é mantida.
 
-Em **Pendentes de você** também dá para marcar várias e publicar ou descartar todas de uma vez.
+Em **Pendentes de você** também dá para marcar várias e publicar ou descartar todas de uma vez. A publicação em lote pula rodadas com alterações sem salvar e informa o motivo. Para publicar uma delas, abra a rodada e use **Salvar e publicar**.
+
+### A revisão se atualiza enquanto espera
+
+Commits podem chegar antes da sua aprovação. Para você aprovar sempre a versão atual, o app confere a PR a cada verificação, quando você abre a revisão e quando você clica em **Publicar**:
+
+| O que mudou na PR | O que o app faz |
+| --- | --- |
+| Nada no código (rebase, merge da base) | Passa a mesma revisão para o commit atual, sem gastar o agente |
+| O código | Confere se os apontamentos ainda valem, revisa o que mudou e troca a revisão pela nova |
+| Alguém respondeu a um apontamento | Avalia a resposta e atualiza a revisão |
+
+Os apontamentos que você removeu continuam fora, e os que você editou mantêm o seu texto. A decisão e o resumo são refeitos, então confira os dois. Se você clicar em **Publicar** e o código tiver mudado, nada é enviado: o app avisa e prepara a versão nova.
+
+Cada atualização por mudança no código ou por resposta usa o agente e conta para o limite por hora. Com o serviço pausado ou fora do horário, use **Atualizar agora**.
 
 ### As severidades
 
@@ -71,12 +85,13 @@ O autor respondeu ao comentário em vez de mudar o código? O app espera 10 minu
 | **Ainda vale** | Responde com um contra-argumento, e o apontamento continua pendente |
 | **Sem resposta** | Não comenta nada. É o caso de "vou corrigir", que não traz um motivo |
 
-Tudo aparece em **Respostas aos apontamentos**, na tela da rodada. Em **Editar**, você troca a avaliação e o texto antes de publicar. Confira a **Decisão** depois: ela não muda sozinha.
+Tudo aparece em **Respostas aos apontamentos**, na tela da rodada. Em **Editar**, você troca a avaliação e o texto antes de publicar. Se voltar a aguardar uma correção, o apontamento volta a contar. Confira a **Decisão** e as etapas da rodada antes de publicar.
 
 - Se um motivo aceito muda a decisão, o app publica também uma revisão nova, como uma aprovação. Senão, envia só as respostas.
 - Prefere que as respostas esperem o próximo commit? Desligue **Avaliar respostas sem esperar um commit** em **Automação › Regras de revisão**.
 - O app contra-argumenta no máximo duas vezes por conversa. Depois, a decisão é sua.
-- Com **Publicar direto**, as respostas também vão sem você ver.
+- Com **Publicar direto**, as respostas também podem ser enviadas automaticamente. Se a conversa mudou, faça uma nova revisão.
+- Se a revisão chegou e faltou uma resposta ou uma resolução, use **Enviar o que falta** na rodada pendente.
 
 ## A lista de PRs
 
@@ -138,7 +153,7 @@ O app faz uma revisão por vez: primeiro o que você pediu, depois por prioridad
 
 ![Fila com uma revisão em andamento, dois pedidos manuais e uma PR esperando os checks](imagens/fila.png)
 
-A coluna **Espera** diz por que cada PR ainda não rodou. A fila sobrevive a reinícios do app.
+A coluna **Espera** diz por que cada PR ainda não rodou. Se faltarem agentes disponíveis, o pedido aguarda sem consumir tentativas e volta a andar quando o app detectar um agente. A fila sobrevive a reinícios do app.
 
 ## A bandeja
 

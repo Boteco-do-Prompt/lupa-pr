@@ -1,6 +1,6 @@
 import { hasRelevantChange, type SnapshotChange } from './diff.ts';
 import { authorAllowed, excludedBy } from './discovery.ts';
-import { MAX_FAILED_ATTEMPTS, type Decision, type DiscoverySettings, type DiscoverySource, type Eligibility, type EligibilityCode, type GithubReview, type RoundStatus } from './types.ts';
+import { MAX_FAILED_ATTEMPTS, type Decision, type DiscoverySettings, type DiscoverySource, type Eligibility, type EligibilityCode, type GithubReview, type RoundScope, type RoundStatus } from './types.ts';
 
 export const RETRY_BASE_MS = 5 * 60_000;
 export const ANSWER_QUIET_MS = 10 * 60_000;
@@ -15,9 +15,11 @@ export type RoundFact = {
   finishedAt: string | null;
   publishedAt: string | null;
   githubReviewId: number | null;
+  trigger: 'auto' | 'manual';
+  scope: RoundScope;
 };
 
-export type Baseline = { kind: 'github' | 'app'; sha: string; at: string; label: string; roundId: number | null; state: string | null };
+export type Baseline = { kind: 'github' | 'app'; sha: string; at: string; label: string; roundId: number | null; state: string | null; untracked?: boolean };
 
 export type EligibilityInput = {
   now: Date;
@@ -36,11 +38,11 @@ export type EligibilityInput = {
   answeredAt: string | null;
 };
 
-export type EligibilityResult = Eligibility & { baseline: Baseline | null; reference: Reference | null; incremental: boolean; answers: boolean; retryAt: string | null };
+export type EligibilityResult = Eligibility & { baseline: Baseline | null; reference: Reference | null; incremental: boolean; answers: 'only' | 'update' | null; retryAt: string | null };
 
-export type Reference = { sha: string; label: string; at: string };
+export type Reference = { sha: string; label: string; at: string; roundId: number | null };
 
-const REVIEWED_STATUSES: RoundStatus[] = ['pending', 'simulated', 'published', 'discarded'];
+export const REVIEWED_STATUSES: RoundStatus[] = ['pending', 'simulated', 'published', 'discarded'];
 
 export const reviewStateText: Record<string, string> = {
   APPROVED: 'aprovou',
@@ -73,13 +75,19 @@ export function latestBaseline(reviews: readonly GithubReview[], rounds: readonl
   const roundAt = round ? (round.publishedAt ?? round.finishedAt ?? round.startedAt) : null;
   if (review && (!round || byTime(review.submittedAt, roundAt) >= 0)) {
     const fromApp = rounds.find((r) => r.githubReviewId === review.id);
+    const untracked = !fromApp && !!review.byApp;
     return {
       kind: 'github',
       sha: review.commitId!,
       at: review.submittedAt!,
-      label: fromApp ? `a rodada #${fromApp.seq}, publicada em ${when(review.submittedAt)}` : `sua revisão no GitHub de ${when(review.submittedAt)}`,
+      label: fromApp
+        ? `a rodada #${fromApp.seq}, publicada em ${when(review.submittedAt)}`
+        : untracked
+          ? `a revisão do app publicada em ${when(review.submittedAt)}`
+          : `sua revisão no GitHub de ${when(review.submittedAt)}`,
       roundId: fromApp?.id ?? null,
       state: review.state,
+      untracked,
     };
   }
   if (round && roundAt) return { kind: 'app', sha: round.headSha, at: roundAt, label: `a rodada #${round.seq}, publicada em ${when(roundAt)}`, roundId: round.id, state: round.decision };
@@ -102,12 +110,12 @@ export function latestReference(reviews: readonly GithubReview[], rounds: readon
     .at(-1);
   const analyzedAt = analyzed ? (analyzed.finishedAt ?? analyzed.startedAt) : null;
   if (analyzed && analyzedAt && (!baseline || byTime(analyzedAt, baseline.at) > 0))
-    return { sha: analyzed.headSha, at: analyzedAt, label: `a rodada #${analyzed.seq} (${statusLabel[analyzed.status] ?? analyzed.status}) de ${when(analyzedAt)}` };
-  return baseline ? { sha: baseline.sha, at: baseline.at, label: baseline.label } : null;
+    return { sha: analyzed.headSha, at: analyzedAt, roundId: analyzed.id, label: `a rodada #${analyzed.seq} (${statusLabel[analyzed.status] ?? analyzed.status}) de ${when(analyzedAt)}` };
+  return baseline ? { sha: baseline.sha, at: baseline.at, label: baseline.label, roundId: baseline.roundId } : null;
 }
 
 function result(code: EligibilityCode, eligible: boolean, message: string, now: Date, extra: Partial<EligibilityResult> = {}): EligibilityResult {
-  return { code, eligible, message, checkedAt: now.toISOString(), baseline: null, reference: null, incremental: false, answers: false, retryAt: null, ...extra };
+  return { code, eligible, message, checkedAt: now.toISOString(), baseline: null, reference: null, incremental: false, answers: null, retryAt: null, ...extra };
 }
 
 const roundText: Partial<Record<RoundStatus, (seq: number) => string>> = {
@@ -119,7 +127,7 @@ const roundText: Partial<Record<RoundStatus, (seq: number) => string>> = {
 
 function scopeOf(input: EligibilityInput, baseline: Baseline | null, reference: Reference | null) {
   const head = input.pull.headSha;
-  const incremental = !!baseline && baseline.sha !== head && input.incrementalEnabled;
+  const incremental = !!baseline && !baseline.untracked && baseline.sha !== head && input.incrementalEnabled;
   return { incremental, baseline: baseline && baseline.sha !== head ? baseline : null, reference };
 }
 
@@ -132,9 +140,14 @@ export function lastReviewedAt(headSha: string, rounds: readonly RoundFact[]) {
   return rounds.findLast((r) => r.headSha === headSha && REVIEWED_STATUSES.includes(r.status));
 }
 
+export function awaitingApproval(rounds: readonly RoundFact[]) {
+  const last = rounds.findLast((r) => REVIEWED_STATUSES.includes(r.status));
+  return last?.status === 'pending' ? last : null;
+}
+
 export function awaitsAnswers(headSha: string, rounds: readonly RoundFact[]) {
   const last = lastReviewedAt(headSha, rounds);
-  return last?.status === 'published' || (last?.status === 'discarded' && rounds.some((r) => r.headSha === headSha && r.status === 'published'));
+  return last?.status === 'published' || last?.status === 'pending' || (last?.status === 'discarded' && rounds.some((r) => r.headSha === headSha && r.status === 'published'));
 }
 
 function doneAtHead({ rounds, reviews, pull }: EligibilityInput): Pick<Eligibility, 'code' | 'message'> | null {
@@ -170,12 +183,14 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityResult 
   const answeredAt = awaitsAnswers(head, input.rounds) ? input.answeredAt : null;
   if (done && !answeredAt) return result(done.code, false, done.message, now);
   if (!input.repoEnabled) return result('out-of-scope', false, `O repositório ${pull.repo} está desligado em Repositórios.`, now);
-  const excluded = excludedBy(pull, discovery);
+  const pending = awaitingApproval(input.rounds);
+  const requested = pending?.trigger === 'manual';
+  const excluded = requested ? null : excludedBy(pull, discovery);
   if (excluded) return result(pull.draft && !discovery.drafts ? 'draft' : 'filtered', false, excluded, now);
   const own = pull.author.toLowerCase() === input.viewer.toLowerCase();
-  if (!authorAllowed(pull.author, own, discovery)) return result('filtered', false, `O autor ${pull.author} não está entre os autores escolhidos em Descoberta de PRs.`, now);
+  if (!requested && !authorAllowed(pull.author, own, discovery)) return result('filtered', false, `O autor ${pull.author} não está entre os autores escolhidos em Descoberta de PRs.`, now);
   if (!input.sources.length) return result('not-matched', false, unmatchedText(baseline), now);
-  if (own && !discovery.authored) return result('own', false, 'O critério “Abertas por você” está desligado em Descoberta de PRs.', now);
+  if (!requested && own && !discovery.authored) return result('own', false, 'O critério “Abertas por você” está desligado em Descoberta de PRs.', now);
   if (prefs.skipSha && prefs.skipSha === head) return result('cancelled', false, 'Execução cancelada por você neste commit. Volta à fila com um novo commit ou com “Revisar agora”.', now);
   if (prefs.settledSha && prefs.settledSha === head && !answeredAt)
     return result('analyzed', false, 'Este commit já tinha sido analisado antes da limpeza do histórico. Revisa de novo com um novo commit ou com “Revisar agora”.', now);
@@ -195,14 +210,18 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityResult 
   if (answeredAt) {
     const quietAt = new Date(Date.parse(answeredAt) + ANSWER_QUIET_MS);
     const waiting = quietAt.getTime() > now.getTime();
-    return result('eligible', true, `Há resposta a um apontamento. O app avalia só a resposta, sem refazer a revisão${waiting ? `, a partir de ${when(quietAt.toISOString())}` : ''}.`, now, {
-      baseline,
+    const update = reviewed?.status === 'pending' && reviewed.scope !== 'replies';
+    const action = update ? 'O app atualiza a rodada pendente' : 'O app avalia só a resposta, sem refazer a revisão';
+    return result('eligible', true, `Há resposta a um apontamento. ${action}${waiting ? `, a partir de ${when(quietAt.toISOString())}` : ''}.`, now, {
+      ...(update ? scope : { baseline }),
       reference,
-      answers: true,
+      answers: update ? 'update' : 'only',
       retryAt: waiting ? quietAt.toISOString() : null,
     });
   }
-  const focus = scope.incremental ? ` A revisão foca no que mudou desde ${scope.baseline!.label}.` : '';
+  const focus = pending && pending.headSha !== head
+    ? ' O app confere se a rodada pendente ainda vale e a atualiza.'
+    : scope.incremental ? ` A revisão foca no que mudou desde ${scope.baseline!.label}.` : '';
   if (reference && reference.sha !== head)
     return result(
       'eligible',

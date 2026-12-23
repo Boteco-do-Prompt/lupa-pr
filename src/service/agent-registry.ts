@@ -1,4 +1,4 @@
-import { AgentError, emptyProbe, installUrls, isProviderWide, loginCommands, providerCapabilities, redact, type Fetch } from './agents.ts';
+import { AgentError, emptyProbe, installUrls, isProviderWide, isUnavailable, loginCommands, providerCapabilities, redact, type Fetch } from './agents.ts';
 import { claudeAliases, listModels } from './models.ts';
 import { checkExecutable, resetShellPath, searchDirs, shellPathState, type Runner } from './process.ts';
 import { MAX_AGENT_NAME, MAX_AGENTS, MODEL_NAME, reconcileAgents, slugify } from './settings.ts';
@@ -33,6 +33,7 @@ const hasModel = (models: readonly string[], model: string) => models.includes(m
 export const confirmFirst = (agents: AgentSetting[], id: string) => [...agents.filter((a) => a.id === id), ...agents.filter((a) => a.id !== id)];
 
 const AGENT_CACHE_MS = 5 * 60_000;
+const MAX_PAUSE_MS = 6 * 3_600_000;
 
 const MODEL_CACHE_MS = 10 * 60_000;
 
@@ -58,6 +59,7 @@ export class AgentRegistry {
   private detectedAt = 0;
   private detecting: Promise<void> | undefined;
   private readonly models = new Map<ProviderId, { at: number; list: ModelList }>();
+  private readonly failuresInARow = new Map<string, number>();
 
   constructor(deps: AgentRegistryDeps) {
     this.store = deps.store;
@@ -76,7 +78,13 @@ export class AgentRegistry {
     this.detected = [];
     this.detectedAt = 0;
     this.models.clear();
+    this.failuresInARow.clear();
     resetShellPath();
+  }
+
+  clearPauses(...keys: string[]) {
+    for (const key of keys) this.failuresInARow.delete(key);
+    this.store.clearAgentStatus(...keys);
   }
 
   private activeCooldown(entry: { until: string | null; error: string | null } | undefined) {
@@ -165,12 +173,12 @@ export class AgentRegistry {
   }
 
   async refreshAgents(force = false) {
-    if (!force && this.detected.length && Date.now() - this.detectedAt < AGENT_CACHE_MS) return this.agentInfos();
+    if (!force && this.detected.length && this.now().getTime() - this.detectedAt < AGENT_CACHE_MS) return this.agentInfos();
     if (force && this.detecting) await this.detecting.catch(() => undefined);
     this.detecting ??= (async () => {
       try {
         this.detected = await this.detect(this.store.settings().providers);
-        this.detectedAt = Date.now();
+        this.detectedAt = this.now().getTime();
         this.reconcile();
       } finally {
         this.detecting = undefined;
@@ -192,9 +200,12 @@ export class AgentRegistry {
   async rediscoverAgents() {
     resetShellPath();
     this.models.clear();
+    this.failuresInARow.clear();
     this.store.log('info', 'Agentes: nova busca pedida (PATH do shell, pastas conhecidas e caminhos manuais).');
     await this.refreshAgents(true);
-    this.store.clearAgentStatus(...this.detected.filter((p) => p.installed && !p.error && p.authenticated !== false).map((p) => providerKey(p.id)));
+    const usable = new Set(this.detected.filter((p) => p.installed && !p.error && p.authenticated !== false).map((p) => p.id));
+    const agents = this.store.settings().agents.filter((a) => usable.has(a.provider));
+    this.clearPauses(...[...usable].map(providerKey), ...agents.map((a) => a.id));
     this.changed();
     return this.agentInfos();
   }
@@ -259,7 +270,7 @@ export class AgentRegistry {
     const current = agents.find((a) => a.id === id);
     if (!current) throw new Error('Agente não encontrado.');
     const valid = this.validAgent({ name: patch.name ?? current.name, provider: patch.provider ?? current.provider, model: patch.model ?? current.model }, current);
-    if (valid.provider !== current.provider || valid.model !== current.model) this.store.clearAgentStatus(id);
+    if (valid.provider !== current.provider || valid.model !== current.model) this.clearPauses(id);
     this.store.saveSettings({ agents: agents.map((a) => (a.id === id ? { ...a, ...valid, enabled: patch.enabled ?? a.enabled } : a)) });
     this.changed();
     return this.agentInfos();
@@ -340,9 +351,22 @@ export class AgentRegistry {
     };
   }
 
+  private growingPause(key: string) {
+    const failures = this.failuresInARow.get(key) ?? 0;
+    this.failuresInARow.set(key, failures + 1);
+    return new Date(this.now().getTime() + Math.min(MAX_PAUSE_MS, AGENT_CACHE_MS * 2 ** failures));
+  }
+
+  readonly onAgentSuccess = (agent: AgentSetting) => {
+    this.failuresInARow.delete(agent.id);
+    this.failuresInARow.delete(providerKey(agent.provider));
+  };
+
   readonly onAgentFailure = (agent: AgentSetting, error: AgentError) => {
     const message = redact(error.message);
-    if (error.retryAt) this.store.setAgentStatus(isProviderWide(error.kind) ? providerKey(agent.provider) : agent.id, error.retryAt, message);
+    const key = isProviderWide(error.kind) ? providerKey(agent.provider) : agent.id;
+    const until = error.retryAt ?? (isUnavailable(error.kind) ? this.growingPause(key) : null);
+    if (until) this.store.setAgentStatus(key, until, message);
     this.store.log('warn', agent.name === providerLabels[agent.provider] ? message : `${agent.name}: ${message}`);
   };
 }

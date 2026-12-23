@@ -44,7 +44,7 @@ export class Trials {
     );
     try {
       const review = parseAgentReview(await this.execute({ provider, prompt, model, schema: reviewJsonSchema }));
-      this.store.clearAgentStatus(providerKey(provider), ...(same ? [same.id] : []));
+      this.agents.clearPauses(providerKey(provider), ...(same ? [same.id] : []));
       return { ok: true, ms: Date.now() - started, message: `${count(review.findings.length, 'apontamento', 'apontamentos')}: ${review.findings[0]?.title ?? review.summary}`.slice(0, 300) };
     } catch (error) {
       const message = redact(errorText(error));
@@ -73,6 +73,7 @@ export class Trials {
         execute: this.execute,
         parse: confirm ? parseConfirmations : (value) => parseAgentReview(value, sample.slugs),
         onFailure: this.agents.onAgentFailure,
+        onSuccess: this.agents.onAgentSuccess,
         now: this.now(),
       });
       const ms = Date.now() - started;
@@ -99,7 +100,7 @@ export class Trials {
       };
     } catch (error) {
       const attempts = (error as { attempts?: AgentAttempt[] }).attempts ?? [];
-      return { ok: false, agent: attempts.at(-1)?.agent ?? '', ms: Date.now() - started, message: error instanceof Error ? error.message : String(error), summary: '', findings: [] };
+      return { ok: false, agent: attempts.at(-1)?.agent ?? '', ms: Date.now() - started, message: attempts.at(-1)?.error ?? errorText(error), summary: '', findings: [] };
     } finally {
       this.changed();
     }

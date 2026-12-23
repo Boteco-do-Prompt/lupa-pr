@@ -24,6 +24,17 @@ export function pathMatcher(patterns: readonly string[]) {
 }
 
 type FileSection = { path: string; text: string };
+export type Coverage = { partial: string[]; omitted: string[]; invalid: number };
+
+export type PreparedDiff = {
+  text: string;
+  truncated: boolean;
+  files: string[];
+  complete: string[];
+  skipped: string[];
+  coverage: Coverage;
+  resize: (limit: number) => PreparedDiff;
+};
 
 export function splitDiff(diff: string): FileSection[] {
   const sections: FileSection[] = [];
@@ -36,18 +47,29 @@ export function splitDiff(diff: string): FileSection[] {
   return sections;
 }
 
-export function prepareDiff(diff: string, ignored: (path: string) => boolean) {
+export function prepareDiff(diff: string, ignored: (path: string) => boolean): PreparedDiff {
   const sections = splitDiff(diff);
   const kept = sections.filter((s) => !ignored(s.path));
   const skipped = sections.filter((s) => ignored(s.path)).map((s) => s.path);
-  const text = kept.map((s) => s.text).join('');
-  const truncated = text.length > MAX_DIFF_CHARS;
-  return {
-    text: truncated ? text.slice(0, MAX_DIFF_CHARS) : text,
-    truncated,
-    files: kept.map((s) => s.path),
-    skipped,
+  const resize = (limit: number): PreparedDiff => {
+    const complete: string[] = [];
+    const coverage: Coverage = { partial: [], omitted: [], invalid: 0 };
+    let text = '';
+    for (const section of kept) {
+      const available = limit - text.length;
+      if (available <= 0) coverage.omitted.push(section.path);
+      else if (section.text.length > available) {
+        coverage.partial.push(section.path);
+        text += section.text.slice(0, available);
+      } else {
+        complete.push(section.path);
+        text += section.text;
+      }
+    }
+    const truncated = !!(coverage.partial.length || coverage.omitted.length);
+    return { text, truncated, files: [...complete, ...coverage.partial], complete, skipped, coverage, resize };
   };
+  return resize(MAX_DIFF_CHARS);
 }
 
 export function rightSideLines(diff: string): Set<string> {
@@ -130,6 +152,52 @@ export function numberedDiff(diff: string) {
     out.push(entry);
   }
   return out.join('\n');
+}
+
+type PatchEntry = { sign: string; text: string; line: number | null; hunk: number };
+
+function patchEntries(patch: string) {
+  const entries: PatchEntry[] = [];
+  let hunk = 0;
+  let oldLeft = 0;
+  let newLeft = 0;
+  let line = 0;
+  for (const row of patch.split('\n')) {
+    if (oldLeft > 0 || newLeft > 0) {
+      const sign = row[0] ?? ' ';
+      if (sign === '\\') continue;
+      if (sign !== '+') oldLeft--;
+      if (sign !== '-') newLeft--;
+      entries.push({ sign, text: row.slice(1), line: sign === '-' ? null : line++, hunk });
+      continue;
+    }
+    const header = HUNK_HEADER.exec(row);
+    if (!header) continue;
+    hunk++;
+    oldLeft = Number(header[1] ?? 1);
+    line = Number(header[2]);
+    newLeft = Number(header[3] ?? 1);
+  }
+  return entries;
+}
+
+const changesOf = (entries: readonly PatchEntry[]) => entries.flatMap((e, i) => (e.sign === ' ' ? [] : [i]));
+
+export function lineMover(before: string, after: string) {
+  const [old, now] = [patchEntries(before), patchEntries(after)];
+  const [from, to] = [changesOf(old), changesOf(now)];
+  const same = from.length === to.length && from.every((at, i) => old[at]!.sign === now[to[i]!]!.sign && old[at]!.text === now[to[i]!]!.text);
+  return (line: number) => {
+    const at = same ? old.findIndex((e) => e.line === line) : -1;
+    if (at < 0) return null;
+    const entry = old[at]!;
+    const near = from.flatMap((change, i) => (old[change]!.hunk === entry.hunk ? [{ i, distance: at - change }] : []));
+    const anchor = near.sort((a, b) => Math.abs(a.distance) - Math.abs(b.distance))[0];
+    if (!anchor) return null;
+    const start = to[anchor.i]!;
+    const target = now[start + anchor.distance];
+    return target && target.hunk === now[start]!.hunk && target.sign === entry.sign && target.text === entry.text ? target.line : null;
+  };
 }
 
 export type FileSnapshot = { sig: string; hunks: string[] };
@@ -242,9 +310,10 @@ export function focusRanges(diff: string, before: Snapshot, files: readonly stri
 }
 
 export function restrictDiff(diff: string, files: readonly string[]) {
-  const wanted = new Set(files);
+  const wanted = new Map(files.map((path, index) => [path, index]));
   return splitDiff(diff)
     .filter((s) => wanted.has(s.path))
+    .sort((a, b) => wanted.get(a.path)! - wanted.get(b.path)!)
     .map((s) => s.text)
     .join('');
 }

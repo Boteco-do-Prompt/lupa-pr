@@ -300,7 +300,7 @@ export function effectiveSettings(settings: Settings, overrides: RepoOverrides):
   return {
     ...settings,
     decisionMode: overrides.decisionMode ?? settings.decisionMode,
-    publishMode: overrides.publishMode ?? settings.publishMode,
+    publishMode: settings.publishMode === 'simulate' ? 'simulate' : overrides.publishMode ?? settings.publishMode,
     agents,
     instructions: [settings.instructions, overrides.instructions].filter((s) => s && s.trim()).join('\n\n'),
     ignoredPaths: overrides.ignoredPaths ? [...new Set([...settings.ignoredPaths, ...overrides.ignoredPaths])] : settings.ignoredPaths,

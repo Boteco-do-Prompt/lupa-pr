@@ -25,19 +25,28 @@ export class Outcomes {
     );
     this.base.run(
       `update outcomes set outcome = 'fixed' where outcome = 'open' and pr_key = (select pr_key from rounds where id = ?)
-         and path in (select value from rounds r, json_each(r.scope_files) where r.id = ?)
+         and path in (select value from rounds r, json_each(r.scope_files) where r.id = ? and coalesce(json_extract(r.coverage, '$.invalid'), 0) = 0)
          and fingerprint not in (select fingerprint from findings where round_id = ?)
          and fingerprint not in (select json_extract(value, '$.fingerprint') from rounds r, json_each(r.replies) where r.id = ?)`,
       roundId, roundId, roundId, roundId,
     );
-  }
-
-  removed(findingId: number, roundId: number) {
     this.base.run(
       `insert into outcomes(pr_key, fingerprint, path, title, severity, focus, outcome, edited, created_at)
-       select r.pr_key, f.fingerprint, f.path, f.title, f.severity, f.focus, 'removed', 0, ? from findings f join rounds r on r.id = f.round_id where f.id = ? and r.id = ?
+       select r.pr_key, json_extract(m.value, '$.fingerprint'), json_extract(m.value, '$.path'), json_extract(m.value, '$.title'),
+         json_extract(m.value, '$.severity'), json_extract(m.value, '$.focus'), 'removed', 0, ?
+       from rounds r, json_each(r.removals) m where r.id = ?
+         and not exists (select 1 from findings f where f.round_id = r.id and f.fingerprint = json_extract(m.value, '$.fingerprint'))
        on conflict(pr_key, fingerprint) do update set outcome = 'removed'`,
-      this.base.iso(), findingId, roundId,
+      this.base.iso(), roundId,
+    );
+  }
+
+  stageRemoval(findingId: number, roundId: number) {
+    this.base.run(
+      `update rounds set removals = json_insert(removals, '$[#]', json_object(
+         'fingerprint', f.fingerprint, 'path', f.path, 'title', f.title, 'severity', f.severity, 'focus', f.focus))
+       from findings f where rounds.id = f.round_id and f.id = ? and rounds.id = ?`,
+      findingId, roundId,
     );
   }
 

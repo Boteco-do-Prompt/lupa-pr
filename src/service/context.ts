@@ -26,6 +26,10 @@ const LINES_AROUND_CHANGE = 60;
 const HOSTED_CONTEXT_CHARS = 100_000;
 const OLLAMA_PROMPT_CHARS = 64_000;
 
+export function promptLimit(provider: ProviderId) {
+  return provider === 'ollama' ? OLLAMA_PROMPT_CHARS : 512_000;
+}
+
 const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR']);
 
 export function contextBudget(provider: ProviderId, promptLength: number) {

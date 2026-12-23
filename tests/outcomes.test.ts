@@ -22,7 +22,7 @@ test('o desfecho acompanha o apontamento: publicado, editado, removido e corrigi
     const first = t.lastRound();
     const [a, b] = t.store.findings(first.id);
     t.service.rounds.editRound(first.id, { findings: [{ id: b!.id, remove: true }, { id: a!.id, title: 'Soma no lugar de multiplicação', body: 'Editado.' }] });
-    assert.deepEqual(counts(t.service.results(30)), { total: 1, fixed: 0, open: 0, dismissed: 0, removed: 1, edited: 0 }, 'o que não foi publicado ainda não conta');
+    assert.deepEqual(counts(t.service.results(30)), { total: 0, fixed: 0, open: 0, dismissed: 0, removed: 0, edited: 0 }, 'edições ainda não publicadas não mudam a memória da PR');
     await t.service.rounds.publish(first.id);
     assert.deepEqual(counts(t.service.results(30)), { total: 2, fixed: 0, open: 1, dismissed: 0, removed: 1, edited: 1 });
 
@@ -100,6 +100,68 @@ test('o consumo vem de cada provedor e aparece por agente', async () => {
     await t.cycle();
     assert.deepEqual(t.lastRound().attempts[0]!.usage, { total: 20_000, output: 1_000 });
     assert.deepEqual(t.service.results(30).agents, [{ agent: 'Claude Code', model: '', calls: 1, failures: 0, measured: 1, tokens: 20_000, output: 1_000 }]);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('remover o único bloqueio sugere comentar e o descarte não apaga o problema da próxima revisão', async () => {
+  const t = setup();
+  try {
+    await t.cycle();
+    const { id, prKey } = t.lastRound();
+    const original = t.store.findings(id)[0]!;
+    t.service.rounds.editRound(id, { findings: [{ id: original.id, remove: true }] });
+    assert.equal(t.lastRound().decision, 'COMMENT');
+    assert.equal(JSON.parse(t.store.payload(id)!).event, 'COMMENT');
+    assert.deepEqual(t.store.outcomes.removedIn(prKey), []);
+    t.restart();
+    t.service.rounds.discard(id);
+    push(t, SHA2);
+    await t.cycle();
+    assert.equal(t.lastRound().decision, 'REQUEST_CHANGES');
+    assert.deepEqual(t.store.findings(t.lastRound().id).map((f) => f.fingerprint), [original.fingerprint]);
+    assert.equal(t.service.results(0).removed, 0);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('a decisão escolhida pela pessoa sobrevive às edições e à reinicialização, com aviso quando diverge', async () => {
+  const t = setup();
+  try {
+    await t.cycle();
+    const { id } = t.lastRound();
+    t.service.rounds.editRound(id, { decision: 'REQUEST_CHANGES' });
+    t.restart();
+    t.service.rounds.editRound(id, { findings: [{ id: t.store.findings(id)[0]!.id, remove: true }] });
+    assert.match(t.lastRound().steps.at(-1)!.label, /Decisão manual mantida/);
+    assert.equal(t.lastRound().decision, 'REQUEST_CHANGES');
+    await t.service.rounds.publish(id);
+    assert.equal(t.hub.submitted[0]!.body.event, 'REQUEST_CHANGES');
+    assert.doesNotMatch(t.hub.submitted[0]!.body.body, /Decisão manual/);
+    assert.equal(t.service.results(0).removed, 1);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('uma falha de reconstrução reverte texto, decisão, remoções e apontamentos na mesma transação', async () => {
+  const t = setup();
+  try {
+    await t.cycle();
+    const original = t.lastRound();
+    const { id } = original;
+    const findings = t.store.findings(id);
+    const rebuild = t.store.setRoundContent.bind(t.store);
+    t.store.setRoundContent = () => { throw Error('Falha de gravação'); };
+    assert.throws(() => t.service.rounds.editRound(id, { decision: 'COMMENT', summary: 'Outra', findings: [{ id: findings[0]!.id, remove: true }] }), /gravação/);
+    t.store.setRoundContent = rebuild;
+    assert.deepEqual(t.lastRound(), original);
+    assert.deepEqual(t.store.findings(id), findings);
+    assert.equal(t.store.publication(id).manualDecision, false);
+    await t.service.rounds.publish(id);
+    assert.equal(t.service.results(0).removed, 0);
   } finally {
     t.cleanup();
   }

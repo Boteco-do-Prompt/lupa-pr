@@ -123,9 +123,9 @@ Para acontecer menos: tenha um segundo agente, escolha um modelo mais econômico
 
 ![Painel com o aviso de que nenhum agente está disponível](imagens/sem-agente.png)
 
-Todos estão sem login, sem cota ou desligados. **Pause o app** se for demorar: enquanto isso, cada tentativa falha, e com três falhas no mesmo commit a PR não volta sozinha.
+A fila preserva seus pedidos enquanto nenhum agente estiver disponível. Essa espera não conta como falha da PR.
 
-Quando um agente voltar, clique em **Retomar**. Se alguma PR ficou em **Falhou**, filtre a lista por essa situação, marque todas e clique em **Revisar agora**.
+Confira o login, a cota e os modelos em **Agentes**. Os pedidos aguardam na fila, e o app os retoma quando detecta um agente disponível. Se o mesmo erro se repete, a espera entre as tentativas aumenta, até 6 horas. Depois de corrigir, use **Verificar de novo** ou **Testar** em **Agentes** para não esperar. Se você pausou o app, use **Retomar** para liberar as revisões automáticas.
 
 ---
 
@@ -180,7 +180,7 @@ Resolvido o motivo, clique em **Tentar de novo** ou **Revisar agora**.
 
 ![Revisão que não pode mais ser publicada porque a PR recebeu commits](imagens/pr-mudou.png)
 
-O autor enviou commits enquanto a revisão esperava por você. O app não publica comentários sobre um código que já mudou. Clique em **Revisar de novo**. Com o app ativo, em geral a nova rodada começa sozinha e substitui a antiga.
+O autor enviou commits enquanto a revisão esperava por você. O app não publica comentários sobre um código que já mudou. Com o serviço ativo, ele [atualiza a revisão sozinho](uso-diario.md#a-revisão-se-atualiza-enquanto-espera), e a nova substitui a antiga. A tela mostra se a atualização está em andamento, na fila ou por que não começou. Para não esperar, clique em **Atualizar agora**.
 
 ### O app só comenta, nunca aprova
 
@@ -188,11 +188,17 @@ Um destes motivos se aplica, e as notas abaixo do resumo da revisão ajudam a de
 
 - Há um check falhando ou cancelado. É o padrão de **Se algum check falhar**. Para um check opcional, use **Checks ignorados**.
 - A PR é sua.
-- O diff passou de 200 mil caracteres e foi lido só em parte.
+- O agente recebeu apenas parte do diff ou devolveu apontamentos inválidos. A rodada registra a limitação.
 - **O que o app pode decidir** não permite aprovar, nas regras gerais ou nas do repositório.
 - Você pediu mudanças à mão no GitHub. O app não aprova por cima disso em uma revisão incremental.
 
-Você sempre pode trocar a decisão antes de publicar.
+Você pode editar a decisão. As regras da conta, do repositório e dos checks continuam valendo ao publicar.
+
+### O envio ficou sem confirmação
+
+Confira a PR no GitHub. Use **Conferir envio** na mesma rodada para procurar o comprovante, mesmo que a PR já tenha commits novos. Enquanto o resultado for incerto, o app evita repetir o envio. Se nada for encontrado, a rodada mostra **Descartar**. Se a revisão já chegou, ele tenta só as respostas e resoluções que faltam, desde que a conversa continue igual.
+
+Se o app informar que faltam os dados da conta de origem de uma rodada antiga, faça uma nova revisão. Se a conta mudou, reconecte a conta usada na análise ou revise novamente com a conta atual.
 
 ### Comentários demais, ou errados
 

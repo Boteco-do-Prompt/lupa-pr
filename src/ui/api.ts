@@ -40,6 +40,7 @@ import type {
   RoundEdits,
   Settings,
 } from '../service/types.ts';
+import { hasUnsavedRound } from './drafts.ts';
 
 type Bridge = {
   call: (method: string, ...args: unknown[]) => Promise<unknown>;
@@ -96,7 +97,11 @@ export const api = {
   previewDiscovery: (draft?: Partial<DiscoverySettings>) => call<DiscoveryPreview>('previewDiscovery', draft),
   githubDetails: () => call<GithubDetails>('githubDetails'),
   editRound: (id: number, edits: RoundEdits) => call<RoundDetail>('editRound', id, edits),
-  publish: (id: number) => call('publish', id),
+  freshen: (id: number) => call<void>('freshen', id),
+  publish: async (id: number) => {
+    if (hasUnsavedRound(id)) throw Error('Há alterações não salvas. Abra a rodada e salve ou descarte as alterações antes de publicar.');
+    return call('publish', id);
+  },
   discard: (id: number) => call('discard', id),
   loadRepositories: () => call<number>('loadRepositories'),
   setReposEnabled: (names: string[], enabled: boolean) => call('setReposEnabled', names, enabled),

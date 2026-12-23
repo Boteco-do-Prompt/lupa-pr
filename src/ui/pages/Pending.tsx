@@ -2,7 +2,7 @@ import { RefreshCw, Send, XCircle } from 'lucide-react';
 import { useState } from 'react';
 import type { Decision, RoundRow } from '../../service/types.ts';
 import { api } from '../api.ts';
-import { Button, ConfirmDialog, PageHeader, useBusy } from '../components.tsx';
+import { Button, ConfirmDialog, PageHeader, summarizeResults, useBusy } from '../components.tsx';
 import { DataTable, type Filter } from '../DataTable.tsx';
 import { count, decisionText, options, relative, time } from '../format.ts';
 import { PrCell } from '../PrCell.tsx';
@@ -17,7 +17,20 @@ const filters: Filter[] = [
   { key: 'agent', label: 'Agente' },
 ];
 
-const publishable = (r: RoundRow) => !r.outdated && !r.closed;
+const unconfirmed = (r: RoundRow) => r.delivery?.phase === 'posting';
+const publishable = (r: RoundRow) => unconfirmed(r) || (!r.outdated && !r.closed);
+
+function outdatedText({ updating }: RoundRow) {
+  if (updating === 'running') return 'atualizando agora';
+  return updating ? 'tem commits novos, atualização na fila' : 'tem commits novos';
+}
+
+function progressText({ delivery }: RoundRow) {
+  if (!delivery) return null;
+  if (delivery.phase === 'posting') return 'envio sem confirmação';
+  if (delivery.phase === 'replies') return 'faltam respostas';
+  return 'o app tenta publicar sozinho';
+}
 
 export function PendingPage() {
   const [bulk, setBulk] = useState<Bulk | null>(null);
@@ -71,16 +84,17 @@ export function PendingPage() {
                   disabled={busy}
                   onClick={() =>
                     run(async () => {
-                      await api.pullAction(
+                      const results = await api.pullAction(
                         stale.map((r) => r.prKey),
                         'review',
                       );
                       clear();
-                    }, `${count(stale.length, 'PR adicionada', 'PRs adicionadas')} à fila.`)
+                      setMessage({ text: summarizeResults(results, 'Adicionadas à fila'), error: results.every((r) => !r.ok) });
+                    })
                   }
                 >
                   <RefreshCw className="size-4" />
-                  Revisar de novo {stale.length < rows.length ? stale.length : ''}
+                  Atualizar {stale.length < rows.length ? stale.length : ''}
                 </Button>
               )}
               <Button size="sm" variant="danger" disabled={busy} onClick={() => setBulk({ action: 'discard', rows, clear })}>
@@ -111,7 +125,8 @@ export function PendingPage() {
             render: (r) => (
               <div className="flex flex-col items-start gap-0.5">
                 <DecisionBadge decision={r.decision} />
-                {r.closed ? <span className="text-xs text-muted">PR encerrada</span> : r.outdated && <span className="text-xs text-warn">tem commits novos</span>}
+                {r.closed ? <span className="text-xs text-muted">PR encerrada</span> : r.outdated && <span className="text-xs text-warn">{outdatedText(r)}</span>}
+                {r.delivery && <span className={`text-xs ${unconfirmed(r) ? 'text-warn' : 'text-muted'}`}>{progressText(r)}</span>}
               </div>
             ),
           },

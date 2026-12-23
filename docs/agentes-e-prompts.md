@@ -63,7 +63,7 @@ A tela **Resultados** mostra, por foco, o que aconteceu com cada apontamento:
 - **Corrigidos:** o arquivo mudou e o apontamento deixou de aparecer.
 - **Sem desfecho:** publicado, ainda sem mudança nem resposta.
 - **Motivo aceito:** o autor explicou e a explicação convenceu.
-- **Removidos:** você tirou antes de publicar.
+- **Removidos** são os apontamentos que você retirou de uma rodada que chegou a publicar. Descartar o rascunho não entra nessa contagem.
 
 O **aproveitamento** é a parte que não foi removida nem dispensada. Aparece a partir de 5 apontamentos. Se um foco ficar baixo, ajuste o prompt dele ou desligue-o.
 

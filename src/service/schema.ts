@@ -158,6 +158,20 @@ export const MIGRATIONS: string[] = [
   alter table prs add column answered_at text;
   alter table prs add column answers_checked_at text;
   `,
+  `
+  alter table queue add column waiting_agent integer not null default 0;
+  alter table prs add column provisional integer not null default 0;
+  alter table prs add column follow_checked_at text;
+  alter table prs add column idle_followups integer not null default 0;
+  alter table rounds add column reviewer_login text;
+  alter table rounds add column coverage text;
+  alter table rounds add column delivery text;
+  alter table rounds add column decision_manual integer not null default 0;
+  alter table rounds add column removals text not null default '[]';
+  `,
+  `
+  alter table github_reviews add column by_app integer not null default 0;
+  `,
 ];
 
 export const RESEED_SQL = `

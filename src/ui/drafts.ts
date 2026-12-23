@@ -24,6 +24,10 @@ function withoutEqual<T extends object>(patch: Partial<T>, saved: T) {
 
 const unsaved = () => [...drafts].flatMap(([key, entry]) => (entry.settled ? [] : [key])).join(' ');
 
+export function hasUnsavedRound(id: number) {
+  return drafts.get('round-' + id)?.settled === false;
+}
+
 export function useUnsaved() {
   const keys = useSyncExternalStore(subscribe, unsaved);
   return (prefix: string) => keys !== '' && keys.split(' ').some((key) => key.startsWith(prefix));

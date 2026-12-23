@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
+import { promptLimit } from './context.ts';
 import { CancelledError, checkExecutable, CommandError, isCancelled, locateExecutable, pathWith, type Located, type Runner } from './process.ts';
 import { count } from './text.ts';
 import { providerIds, providerLabels, type AgentAttempt, type AgentInfo, type AgentSetting, type AgentUsage, type ProviderId, type ProviderProbe, type ProviderSetting } from './types.ts';
@@ -60,6 +61,12 @@ export class AgentError extends Error {
     readonly retryAt: Date | null = null,
   ) {
     super(message);
+  }
+}
+
+export class AgentsUnavailable extends AgentError {
+  constructor(readonly attempts: AgentAttempt[]) {
+    super('missing', 'Nenhum agente de IA disponível. Confira a ordem e os provedores em Agentes.');
   }
 }
 
@@ -153,6 +160,7 @@ export function commandFor(provider: ProviderId, resolve: CommandResolver) {
 
 export function createExecutor(run: Runner, fetchImpl: Fetch = fetch, resolve: CommandResolver = () => null): AgentExecutor {
   return async ({ provider, prompt, model, schema, signal, onUsage }) => {
+    if (prompt.length > promptLimit(provider)) throw new AgentError('other', 'O prompt excede o limite do agente. Reduza as instruções ou os focos.');
     const label = providerLabels[provider];
     if (signal?.aborted) throw new CancelledError();
     const workdir = mkdtempSync(join(tmpdir(), 'lupa-pr-'));
@@ -382,6 +390,12 @@ export function isProviderWide(kind: FailureKind) {
   return PROVIDER_WIDE.includes(kind);
 }
 
+const UNAVAILABLE: readonly FailureKind[] = ['quota', 'missing', 'auth', 'model'];
+
+export function isUnavailable(kind: FailureKind) {
+  return UNAVAILABLE.includes(kind);
+}
+
 export async function runRanked(input: {
   order: AgentSetting[];
   agents: AgentInfo[];
@@ -392,6 +406,7 @@ export async function runRanked(input: {
   execute: AgentExecutor;
   parse: (value: unknown) => unknown;
   onFailure: (agent: AgentSetting, error: AgentError) => void;
+  onSuccess?: (agent: AgentSetting) => void;
   now: Date;
   signal?: AbortSignal;
   onAttempt?: (agent: AgentSetting) => void;
@@ -402,8 +417,9 @@ export async function runRanked(input: {
     const info = input.agents.find((i) => i.id === a.id);
     return !!info?.available;
   });
-  if (!candidates.length) throw new AgentError('missing', 'Nenhum agente de IA disponível. Confira a ordem e os provedores em Agentes.');
+  if (!candidates.length) throw new AgentsUnavailable([]);
   const blocked = new Set<ProviderId>();
+  let unavailable = true;
   let last: Error | undefined;
   for (const candidate of candidates) {
     if (input.signal?.aborted) throw Object.assign(new CancelledError(), { attempts });
@@ -420,15 +436,18 @@ export async function runRanked(input: {
         throw new AgentError('invalid', `${candidate.name} devolveu uma resposta fora do formato.`);
       }
       attempts.push({ ...attempt, ok: true });
+      input.onSuccess?.(candidate);
       return { value, parsed, agent: candidate, attempts };
     } catch (error) {
       if (isCancelled(error) || input.signal?.aborted) throw Object.assign(new CancelledError(), { attempts });
       const agentError = error instanceof AgentError ? error : new AgentError('other', redact(error instanceof Error ? error.message : String(error)));
+      if (!isUnavailable(agentError.kind)) unavailable = false;
       attempts.push({ ...attempt, ok: false, error: agentError.message });
       if (isProviderWide(agentError.kind)) blocked.add(candidate.provider);
       input.onFailure(candidate, agentError);
       last = agentError;
     }
   }
+  if (unavailable) throw new AgentsUnavailable(attempts);
   throw Object.assign(last ?? Error('Falha nos agentes.'), { attempts });
 }

@@ -356,6 +356,7 @@ function PreviewResult({ data }: { data: DiscoveryPreview }) {
   }, [data]);
   const entering = data.pulls.filter((p) => !p.excluded).length;
   const failed = data.queries.filter((q) => q.error);
+  const partial = data.queries.filter((q) => q.partial);
   const nothing = failed.length > 0 && failed.length === data.queries.length;
   return (
     <div ref={ref} className="flex flex-col gap-3">
@@ -370,6 +371,11 @@ function PreviewResult({ data }: { data: DiscoveryPreview }) {
           }
         >
           {failed.map((q) => `${q.label}: ${q.error}`).join(' · ')}
+        </Notice>
+      )}
+      {partial.length > 0 && (
+        <Notice tone="warn" icon={<TriangleAlert className="size-4" />} title={`${count(partial.length, 'busca veio incompleta', 'buscas vieram incompletas')} do GitHub`}>
+          Algumas PRs podem faltar no teste: {partial.map((q) => q.label).join(' · ')}.
         </Notice>
       )}
       {!nothing && (

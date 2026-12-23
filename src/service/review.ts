@@ -74,14 +74,26 @@ const replySchema = z.object({
   verdict: z.enum(replyVerdicts),
 });
 
+const MAX_TITLE_CHARS = 300;
+const MAX_BODY_CHARS = 6000;
+const MAX_SUGGESTION_CHARS = 4000;
+
+const usableLine = (value: unknown) => (typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : null);
+
+function usableConfidence(value: unknown) {
+  if (typeof value !== 'number' || !(value >= 0)) return 1;
+  if (value <= 1) return value;
+  return value >= 10 && value <= 100 ? value / 100 : 1;
+}
+
 const findingSchema = z.object({
   path: z.string().trim().min(1).max(500),
-  line: z.number().int().positive().nullable().catch(null),
-  severity: z.enum(severities).catch('minor'),
-  title: z.string().trim().min(1).max(300),
-  body: z.string().trim().max(6000).catch(''),
-  suggestion: z.string().max(4000).nullable().optional().transform((v) => v ?? null),
-  confidence: z.number().min(0).max(1).catch(0.5),
+  line: z.unknown().optional().transform(usableLine),
+  severity: z.enum(severities),
+  title: z.string().trim().min(1).transform((v) => v.slice(0, MAX_TITLE_CHARS).trimEnd()),
+  body: z.unknown().optional().transform((v) => (typeof v === 'string' ? v.trim().slice(0, MAX_BODY_CHARS) : '')),
+  suggestion: z.unknown().optional().transform((v) => (typeof v === 'string' && v.length <= MAX_SUGGESTION_CHARS ? v : null)),
+  confidence: z.unknown().optional().transform(usableConfidence),
   focus: z
     .string()
     .transform((v) => v.trim().replace(/^`|`$/g, '').toLowerCase())
@@ -93,7 +105,6 @@ const findingSchema = z.object({
     .string()
     .nullable()
     .optional()
-    .catch(null)
     .transform((v) => v?.replace(/\s+/g, ' ').trim().slice(0, 400) || null),
 });
 
@@ -103,7 +114,7 @@ const agentReviewSchema = z.object({
   replies: z.array(z.unknown()).max(100).optional().catch([]),
 });
 
-export function parseAgentReview(value: unknown, focusSlugs?: readonly string[]): AgentReview {
+export function parseAgentReview(value: unknown, focusSlugs?: readonly string[]): AgentReview & { invalid: number } {
   const data = typeof value === 'string' ? JSON.parse(extractJson(value)) : value;
   const parsed = agentReviewSchema.parse(data);
   const findings = parsed.findings.flatMap((item) => {
@@ -112,7 +123,7 @@ export function parseAgentReview(value: unknown, focusSlugs?: readonly string[])
     const focus = result.data.focus && (!focusSlugs || focusSlugs.includes(result.data.focus)) ? result.data.focus : null;
     return [{ ...result.data, focus }];
   });
-  return { summary: parsed.summary, findings, replies: validReplies(parsed.replies ?? []) };
+  return { summary: parsed.summary, findings, invalid: parsed.findings.length - findings.length, replies: validReplies(parsed.replies ?? []) };
 }
 
 function validReplies(items: readonly unknown[]): AgentReply[] {
@@ -157,6 +168,15 @@ export type PrepareOptions = {
   settings: Pick<Settings, 'minConfidence' | 'maxComments'> & { nits: boolean };
 };
 
+type Ranked = Pick<PreparedFinding, 'missing' | 'severity' | 'confidence'>;
+
+const bySeverity = (a: Ranked, b: Ranked) => Number(!!b.missing) - Number(!!a.missing) || rank[b.severity] - rank[a.severity] || b.confidence - a.confidence;
+
+export function limitFindings(findings: readonly PreparedFinding[], max: number) {
+  const fresh = findings.filter((f) => !f.repeated).sort(bySeverity);
+  return [...fresh.slice(0, Math.max(0, max)), ...findings.filter((f) => f.repeated)];
+}
+
 export function prepareFindings(review: Pick<AgentReview, 'findings'>, options: PrepareOptions): PreparedFinding[] {
   const files = new Set(options.files);
   const seen = new Set<string>();
@@ -166,7 +186,7 @@ export function prepareFindings(review: Pick<AgentReview, 'findings'>, options: 
     .filter((f) => f.confidence >= options.settings.minConfidence)
     .map((f) => (f.missing && rank[f.severity] < rank.major ? { ...f, severity: 'major' as const } : f))
     .filter((f) => options.settings.nits || f.severity !== 'nit')
-    .sort((a, b) => Number(!!b.missing) - Number(!!a.missing) || rank[b.severity] - rank[a.severity] || b.confidence - a.confidence);
+    .sort(bySeverity);
   const result: PreparedFinding[] = [];
   for (const f of ordered) {
     const key = fingerprint(f.path, f.title);

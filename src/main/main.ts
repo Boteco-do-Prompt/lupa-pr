@@ -272,7 +272,8 @@ function registerIpc(service: ReviewService, paths: Paths) {
     previewDiscovery: (value?: unknown) => service.previewDiscovery(draft(value)),
     githubDetails: () => service.githubDetails(),
     editRound: (id: number, edits: RoundEdits) => service.rounds.editRound(num(id), edits),
-    publish: (id: number) => service.rounds.publish(num(id)),
+    publish: (id: number) => service.publish(num(id)),
+    freshen: (id: number) => service.freshen(num(id)),
     discard: (id: number) => service.rounds.discard(num(id)),
     loadRepositories: () => service.loadRepositories(),
     setReposEnabled: (names: string[], enabled: boolean) => service.setReposEnabled(strings(names), enabled === true),
@@ -366,7 +367,7 @@ function registerIpc(service: ReviewService, paths: Paths) {
 }
 
 function shouldNotify(mode: NotificationMode, round: RoundDetail) {
-  if (mode === 'none' || round.status === 'cancelled') return false;
+  if (mode === 'none' || round.status === 'cancelled' || round.delivery?.phase === 'checking') return false;
   if (mode === 'all') return true;
   if (round.status === 'failed') return true;
   return mode === 'important' && (round.status === 'pending' || round.decision === 'REQUEST_CHANGES');

@@ -5,7 +5,7 @@ import type { SearchHit } from './discovery.ts';
 import { CommandError, type Runner } from './process.ts';
 import type { CheckBucket, CheckRun, GithubDetails, GithubReview, PullRequest } from './types.ts';
 import type { TreeFile } from './usages.ts';
-import type { ReviewPayload } from './review.ts';
+import { isAutomaticReview, type ReviewPayload } from './review.ts';
 
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const INSTRUCTION_FILES = ['AGENTS.md', 'CLAUDE.md', '.lupa.md', '.github/copilot-instructions.md'];
@@ -58,6 +58,17 @@ const searchSchema = z.object({
   ),
 });
 
+const receiptSchema = z.object({
+  id: z.number().int().positive(),
+  html_url: z.string(),
+  commit_id: z.string().regex(SHA),
+  submitted_at: z.string().nullable().optional(),
+  state: z.string(),
+  user: z.object({ login: z.string() }),
+});
+
+export type ReviewReceipt = z.infer<typeof receiptSchema>;
+
 const reviewsSchema = z.array(
   z.object({
     id: z.number(),
@@ -66,6 +77,7 @@ const reviewsSchema = z.array(
     body: z.string().nullable().optional(),
     commit_id: z.string().nullable().optional(),
     submitted_at: z.string().nullable().optional(),
+    html_url: z.string().optional(),
   }),
 );
 
@@ -197,13 +209,20 @@ export type PullRef = { repo: string; number: number };
 const BLOBS_PER_QUERY = 50;
 
 export class GitHub {
+  private requests = 0;
+
   constructor(private readonly run: Runner) {}
+
+  get calls() {
+    return this.requests;
+  }
 
   private env() {
     return { ...process.env, GH_PROMPT_DISABLED: '1', GH_PAGER: 'cat', NO_COLOR: '1', GH_NO_UPDATE_NOTIFIER: '1' };
   }
 
   private async api(path: string, extra: string[] = [], input?: string, signal?: AbortSignal) {
+    this.requests++;
     try {
       return await this.run('gh', ['api', ...extra, path], { env: this.env(), input, timeoutMs: 60_000, signal });
     } catch (error) {
@@ -216,13 +235,13 @@ export class GitHub {
     return z.object({ data: schema }).parse(JSON.parse(out)).data;
   }
 
-  private async list(path: string, items = '.[]'): Promise<unknown[]> {
-    const out = await this.api(path, ['--paginate', '--jq', items]);
+  private async list(path: string, items = '.[]', signal?: AbortSignal): Promise<unknown[]> {
+    const out = await this.api(path, ['--paginate', '--jq', items], undefined, signal);
     return out.split('\n').filter((line) => line.trim()).map((line) => JSON.parse(line));
   }
 
-  async viewer(): Promise<string> {
-    const data = z.object({ login: z.string() }).parse(JSON.parse(await this.api('user')));
+  async viewer(signal?: AbortSignal): Promise<string> {
+    const data = z.object({ login: z.string() }).parse(JSON.parse(await this.api('user', [], undefined, signal)));
     return data.login;
   }
 
@@ -246,20 +265,23 @@ export class GitHub {
           url: item.html_url,
         });
       }
-      truncated = !!data.incomplete_results;
+      truncated ||= !!data.incomplete_results;
       const total = data.total_count ?? hits.length;
-      if (data.items.length < SEARCH_PAGE || hits.length >= total) break;
+      if (data.items.length < SEARCH_PAGE || hits.length >= total) {
+        truncated ||= hits.length < total;
+        break;
+      }
       if (page === MAX_SEARCH_PAGES) truncated = true;
     }
     return { hits, truncated };
   }
 
-  async checks(repo: string, sha: string): Promise<Omit<CheckRun, 'ignored'>[]> {
+  async checks(repo: string, sha: string, signal?: AbortSignal): Promise<Omit<CheckRun, 'ignored'>[]> {
     checkRepo(repo);
     if (!/^[0-9a-f]{40}$/.test(sha)) throw Error('INVALID_SHA');
     const [checkRuns, statusOut] = await Promise.all([
-      this.list(`repos/${repo}/commits/${sha}/check-runs?per_page=100`, '.check_runs[]'),
-      this.api(`repos/${repo}/commits/${sha}/status`),
+      this.list(`repos/${repo}/commits/${sha}/check-runs?per_page=100`, '.check_runs[]', signal),
+      this.api(`repos/${repo}/commits/${sha}/status`, [], undefined, signal),
     ]);
     const latest = new Map<string, { id: number; name: string; status: string; conclusion?: string | null; html_url?: string | null }>();
     for (const run of checkRunsSchema.parse(checkRuns)) {
@@ -271,9 +293,9 @@ export class GitHub {
     return [...runs, ...statuses].sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  async reviews(ref: PullRef, login: string): Promise<GithubReview[]> {
+  async reviews(ref: PullRef, login: string, signal?: AbortSignal): Promise<GithubReview[]> {
     const repo = checkRepo(ref.repo);
-    const reviews = reviewsSchema.parse((await this.list(`repos/${repo}/pulls/${ref.number}/reviews?per_page=100`)).slice(0, MAX_REVIEWS));
+    const reviews = reviewsSchema.parse((await this.list(`repos/${repo}/pulls/${ref.number}/reviews?per_page=100`, '.[]', signal)).slice(-MAX_REVIEWS));
     const wanted = login.toLowerCase();
     return reviews
       .filter((r) => r.user?.login.toLowerCase() === wanted && r.state !== 'PENDING')
@@ -283,14 +305,15 @@ export class GitHub {
         commitId: r.commit_id && SHA.test(r.commit_id) ? r.commit_id : null,
         submittedAt: r.submitted_at ?? null,
         hasBody: !!r.body?.trim(),
+        byApp: isAutomaticReview(r.body ?? ''),
       }));
   }
 
-  async compareFiles(repo: string, base: string, head: string): Promise<RemoteFile[]> {
+  async compareFiles(repo: string, base: string, head: string, signal?: AbortSignal): Promise<RemoteFile[]> {
     checkRepo(repo);
     if (!SHA.test(head)) throw Error('INVALID_SHA');
     if (!/^[\w./-]+$/.test(base) || base.includes('..')) throw Error('INVALID_REF');
-    const out = await this.api(`repos/${repo}/compare/${encodeURIComponent(base)}...${head}?per_page=100`);
+    const out = await this.api(`repos/${repo}/compare/${encodeURIComponent(base)}...${head}?per_page=100`, [], undefined, signal);
     return compareSchema.parse(JSON.parse(out)).files;
   }
 
@@ -366,9 +389,9 @@ export class GitHub {
     }
   }
 
-  async pull(ref: PullRef): Promise<PullRequest> {
+  async pull(ref: PullRef, signal?: AbortSignal): Promise<PullRequest> {
     const repo = checkRepo(ref.repo);
-    const data = pullSchema.parse(JSON.parse(await this.api(`repos/${repo}/pulls/${ref.number}`)));
+    const data = pullSchema.parse(JSON.parse(await this.api(`repos/${repo}/pulls/${ref.number}`, [], undefined, signal)));
     return {
       repo: data.base.repo.full_name,
       number: data.number,
@@ -395,6 +418,7 @@ export class GitHub {
 
   async diff(ref: PullRef, signal?: AbortSignal): Promise<string> {
     const repo = checkRepo(ref.repo);
+    this.requests++;
     try {
       return await this.run('gh', ['pr', 'diff', String(ref.number), '--repo', repo, '--color', 'never'], {
         env: this.env(),
@@ -451,7 +475,7 @@ export class GitHub {
     return (await Promise.all(batches.map((batch) => this.blobs(repo, sha, batch, signal)))).flat();
   }
 
-  async instructions(repo: string, ref: string): Promise<string> {
+  async instructions(repo: string, ref: string, signal?: AbortSignal): Promise<string> {
     checkRepo(repo);
     const parts: string[] = [];
     for (const file of INSTRUCTION_FILES) {
@@ -459,36 +483,49 @@ export class GitHub {
         const text = await this.api(`repos/${repo}/contents/${file}?ref=${encodeURIComponent(ref)}`, [
           '-H',
           'Accept: application/vnd.github.raw',
-        ]);
+        ], undefined, signal);
         const cut = text.length > MAX_INSTRUCTION_CHARS ? `\n\n(${file} continua: só o começo foi lido.)` : '';
         if (text.trim()) parts.push(`### ${file}\n\n${text.slice(0, MAX_INSTRUCTION_CHARS)}${cut}`);
-      } catch {
+      } catch (error) {
+        if (signal?.aborted) throw error;
         continue;
       }
     }
     return parts.join('\n\n');
   }
 
-  async submit(ref: PullRef, payload: ReviewPayload): Promise<{ id: number; url: string }> {
+  async findSubmission(ref: PullRef, login: string, sha: string, marker: string, signal?: AbortSignal): Promise<ReviewReceipt | null> {
+    const reviews = reviewsSchema.parse(await this.list(`repos/${checkRepo(ref.repo)}/pulls/${ref.number}/reviews?per_page=100`, '.[]', signal));
+    const matches = reviews.filter((r) => r.body?.trimEnd().endsWith(marker));
+    if (!matches.length) return null;
+    const match = matches[0]!;
+    if (matches.length !== 1 || match.user?.login.toLowerCase() !== login.toLowerCase() || match.commit_id !== sha)
+      throw new Error('O identificador de envio não corresponde a uma única revisão desta conta e deste commit.');
+    return receiptSchema.parse(match);
+  }
+
+  async submit(ref: PullRef, payload: ReviewPayload & { commit_id: string }): Promise<ReviewReceipt> {
     const repo = checkRepo(ref.repo);
+    if (!SHA.test(payload.commit_id)) throw Error('INVALID_SHA');
     const out = await this.api(`repos/${repo}/pulls/${ref.number}/reviews`, ['--method', 'POST', '--input', '-'], JSON.stringify(payload));
-    const data = z.object({ id: z.number(), html_url: z.string() }).parse(JSON.parse(out));
-    return { id: data.id, url: data.html_url };
+    return receiptSchema.parse(JSON.parse(out));
   }
 
   async reply(ref: PullRef, commentId: number, body: string) {
     const repo = checkRepo(ref.repo);
-    await this.api(`repos/${repo}/pulls/${ref.number}/comments/${commentId}/replies`, ['--method', 'POST', '--input', '-'], JSON.stringify({ body }));
+    const out = await this.api(`repos/${repo}/pulls/${ref.number}/comments/${commentId}/replies`, ['--method', 'POST', '--input', '-'], JSON.stringify({ body }));
+    return z.object({ id: z.number().int().positive() }).parse(JSON.parse(out)).id;
   }
 
   async resolveThread(threadId: string) {
-    await this.graphql(resolveSchema, RESOLVE_MUTATION, { id: threadId });
+    const data = await this.graphql(resolveSchema, RESOLVE_MUTATION, { id: threadId });
+    if (!data.resolveReviewThread.thread.isResolved) throw new Error('O GitHub não confirmou a resolução da conversa.');
   }
 }
 
 export class GitHubError extends Error {
   constructor(
-    readonly code: 'AUTH' | 'MISSING_GH' | 'OUTDATED_GH' | 'RATE_LIMIT' | 'NOT_FOUND' | 'UNPROCESSABLE' | 'REMOTE',
+    readonly code: 'AUTH' | 'MISSING_GH' | 'OUTDATED_GH' | 'RATE_LIMIT' | 'NOT_FOUND' | 'UNPROCESSABLE' | 'REJECTED' | 'REMOTE',
     message: string,
   ) {
     super(message);
@@ -510,6 +547,7 @@ function translate(error: unknown): Error {
     return new GitHubError('RATE_LIMIT', 'Limite de uso da API do GitHub atingido. Nova tentativa em breve.');
   if (/HTTP 404|Not Found/i.test(detail)) return new GitHubError('NOT_FOUND', 'Não encontrado no GitHub.');
   if (/HTTP 422|Unprocessable/i.test(detail)) return new GitHubError('UNPROCESSABLE', firstLine(detail));
+  if (/HTTP (400|403|405|409)\b/i.test(detail)) return new GitHubError('REJECTED', firstLine(detail));
   if (error.code === 'TIMEOUT') return new GitHubError('REMOTE', 'O GitHub demorou demais para responder.');
   return new GitHubError('REMOTE', firstLine(detail) || 'Falha ao falar com o GitHub.');
 }

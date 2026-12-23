@@ -1,8 +1,8 @@
-import { Ban, CheckCircle2, CircleX, ExternalLink, Pencil, RefreshCw, ScanSearch, Send, Trash2, XCircle } from 'lucide-react';
+import { ArrowRight, Ban, CheckCircle2, CircleX, ExternalLink, Pencil, RefreshCw, ScanSearch, Send, Trash2, XCircle } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
-import { replyVerdicts, severities, type CheckBucket, type CheckRun, type Decision, type FindingRow, type ReplyVerdict, type RoundDetail, type Severity, type ThreadReply } from '../../service/types.ts';
+import { REPLACED_NOTE, replyVerdicts, severities, type CheckBucket, type CheckRun, type Decision, type FindingRow, type ReplyVerdict, type RoundDetail, type Severity, type ThreadReply } from '../../service/types.ts';
 import { api } from '../api.ts';
-import { Badge, Button, Card, ConfirmDialog, Disclosure, Facts, Field, inputClass, Loading, LoadError, Menu, Modal, Section, Select, StatusPanel, textareaClass, codeAreaClass, useBusy, useLoad, type Tone } from '../components.tsx';
+import { Badge, Button, Card, ConfirmDialog, CopyButton, Disclosure, Facts, Field, inputClass, Loading, LoadError, Menu, Modal, Notice, Section, Select, StatusPanel, textareaClass, codeAreaClass, useBusy, useLoad, type Tone } from '../components.tsx';
 import { useAppState, useCrumbs } from '../context.ts';
 import { DataTable } from '../DataTable.tsx';
 import { useDraft } from '../drafts.ts';
@@ -82,7 +82,7 @@ function ReplyEditor({ reply, onClose, onSave }: { reply: ThreadReply | null; on
           <p className="text-sm">
             <strong className="font-semibold">{draft.author}:</strong> <span className="whitespace-pre-wrap text-muted">{draft.answer}</span>
           </p>
-          <Field label="Avaliação" htmlFor="verdict" hint="Aceito e corrigido tiram o apontamento da revisão. A decisão não muda sozinha: confira depois de salvar.">
+          <Field label="Avaliação" htmlFor="verdict" hint="Aceito e corrigido tiram o apontamento da revisão. A decisão acompanha a mudança, a menos que você já a tenha escolhido: confira depois de salvar.">
             <Select<ReplyVerdict> id="verdict" value={draft.verdict} onChange={(verdict) => setDraft({ ...draft, verdict })} options={replyVerdicts.map((v) => ({ value: v, label: verdictText[v] }))} />
           </Field>
           {draft.verdict !== 'waiting' && (
@@ -96,11 +96,17 @@ function ReplyEditor({ reply, onClose, onSave }: { reply: ThreadReply | null; on
   );
 }
 
-function replyOutcome(reply: ThreadReply, published: boolean) {
+function retryText({ delivery, outdated, closed }: RoundDetail) {
+  if (delivery?.phase !== 'replies' || outdated || closed) return '';
+  return delivery.automatic ? ' O app tenta de novo sozinho.' : ' Use “Enviar o que falta” para tentar de novo.';
+}
+
+function replyOutcome(reply: ThreadReply, round: RoundDetail) {
+  const published = round.status === 'published';
   const closes = reply.verdict === 'accepted' || reply.verdict === 'fixed';
   if (reply.verdict === 'waiting') return reply.stalled ? 'O app já argumentou duas vezes e não responde mais. Decida você.' : 'Não traz um motivo a avaliar. O apontamento continua pendente.';
-  if (reply.outcome === 'failed') return 'Não foi possível enviar. A próxima rodada avalia de novo.';
-  if (reply.outcome === 'unresolved') return 'Respondida, mas o GitHub não deixou marcar como resolvida.';
+  if (reply.outcome === 'failed') return 'Não foi possível enviar.' + retryText(round);
+  if (reply.outcome === 'unresolved') return 'Respondida, mas a conversa não foi marcada como resolvida.' + retryText(round);
   if (closes && reply.resolved) return 'A conversa já estava resolvida: nada é enviado.';
   if (reply.outcome === 'sent') return closes ? 'Respondida e marcada como resolvida.' : 'Respondida. O apontamento continua pendente.';
   if (published) return 'Não foi enviada.';
@@ -129,7 +135,7 @@ function Replies({ round, editable, onEdit }: { round: RoundDetail; editable: bo
                   <strong className="font-semibold">Resposta do app:</strong> <AgentText text={r.message} />
                 </p>
               )}
-              <p className="text-xs text-muted">{replyOutcome(r, round.status === 'published')}</p>
+              <p className="text-xs text-muted">{replyOutcome(r, round)}</p>
             </div>
             {editable && (
               <Button size="sm" variant="ghost" onClick={() => onEdit(r)}>
@@ -146,22 +152,35 @@ function Replies({ round, editable, onEdit }: { round: RoundDetail; editable: bo
 
 type Confirmation = 'publish' | 'discard' | 'cancel';
 
-function Situation({ round, busy, note, dirty, ask, rerun }: { round: RoundDetail; busy: boolean; note: ReactNode; dirty: boolean; ask: (c: Confirmation) => void; rerun: (full?: boolean) => void }) {
+const isDraft = ({ status, delivery }: RoundDetail) => (status === 'pending' || status === 'simulated') && (!delivery || delivery.phase === 'checking');
+const isWaitingReplies = ({ status, delivery }: RoundDetail) => status === 'pending' && delivery?.phase === 'replies';
+
+type SituationProps = { round: RoundDetail; busy: boolean; note: ReactNode; dirty: boolean; ask: (c: Confirmation) => void; verify: () => void; rerun: (full?: boolean) => void };
+
+function Situation({ round, busy, note, dirty, ask, verify, rerun }: SituationProps) {
+  const { settings } = useAppState();
+  const waitingReplies = isWaitingReplies(round);
   const publish = (variant: 'primary' | 'secondary') => (
     <Button key="publish" variant={variant} disabled={busy} onClick={() => ask('publish')}>
       <Send className="size-4" />
-      {dirty ? 'Salvar e publicar' : 'Publicar'}
+      {dirty ? 'Salvar e publicar' : waitingReplies ? 'Enviar o que falta' : 'Publicar'}
     </Button>
   );
   const discard = (
     <Button key="discard" disabled={busy} onClick={() => ask('discard')}>
       <XCircle className="size-4" />
-      Descartar
+      {waitingReplies ? 'Descartar o que falta' : 'Descartar'}
     </Button>
   );
   const again = (label: string, variant: 'primary' | 'secondary') => (
     <Button key="again" variant={variant} disabled={busy || round.closed} title={round.closed ? 'A PR está encerrada.' : 'Entra na fila como pedido manual.'} onClick={() => rerun()}>
       <RefreshCw className="size-4" />
+      {label}
+    </Button>
+  );
+  const latest = (label: string, variant: 'primary' | 'secondary') => (
+    <Button key="latest" variant={variant} onClick={() => go(['round', round.newer!.id])}>
+      <ArrowRight className="size-4" />
       {label}
     </Button>
   );
@@ -172,17 +191,58 @@ function Situation({ round, busy, note, dirty, ask, rerun }: { round: RoundDetai
   const onlyReplies = round.scope === 'replies';
   const silent = onlyReplies && round.replies.every((r) => r.verdict === 'waiting');
   const view = (): { tone: Tone; title: string; text: ReactNode; actions: ReactNode } => {
+    if (editable && round.delivery?.phase === 'posting')
+      return {
+        tone: 'warn',
+        title: 'Envio sem confirmação',
+        text: round.delivery.checkedMissing
+          ? 'O app não encontrou esta revisão no GitHub. Confira a PR: se ela não estiver lá, descarte esta rodada e revise de novo.'
+          : 'A revisão pode ter chegado ao GitHub, mas a confirmação se perdeu. Conferir só consulta a PR, sem enviar de novo.',
+        actions: [
+          <Button key="verify" variant="primary" disabled={busy} onClick={verify}>
+            <RefreshCw className="size-4" />
+            Conferir envio
+          </Button>,
+          round.delivery.checkedMissing && discard,
+        ],
+      };
+    if (waitingReplies)
+      return {
+        tone: round.outdated || round.closed ? 'warn' : 'brand',
+        title: 'Revisão publicada, faltam respostas',
+        text:
+          round.outdated || round.closed
+            ? 'A revisão já está no GitHub, mas a PR mudou depois dela. As respostas que faltam não podem mais ser enviadas por esta rodada.'
+            : 'A revisão já está no GitHub. Falta enviar respostas ou marcar conversas como resolvidas.',
+        actions: round.outdated || round.closed ? [again('Revisar de novo', 'primary'), discard] : [publish('primary'), discard],
+      };
+    if (editable && round.closed)
+      return { tone: 'neutral', title: 'A PR foi encerrada', text: 'Ela foi mesclada ou fechada no GitHub depois desta revisão. Normalmente basta descartar.', actions: [discard, publish('secondary')] };
+    if (editable && round.outdated && round.updating === 'running')
+      return {
+        tone: 'brand',
+        title: 'Atualizando esta revisão',
+        text: 'Chegaram commits novos. O app confere se os apontamentos ainda valem, e a versão atualizada substitui esta quando ficar pronta.',
+        actions: [round.newer && latest('Acompanhar', 'primary'), discard],
+      };
     if (editable && round.outdated)
       return {
         tone: 'warn',
         title: 'A PR mudou depois desta rodada',
-        text: 'Chegaram commits novos, então ela não pode mais ser publicada. Revise de novo para analisar o código atual.',
-        actions: [again('Revisar de novo', 'primary'), discard, full],
+        text: round.updating
+          ? `Chegaram commits novos. A atualização está na fila e substitui esta rodada quando ficar pronta.${settings.paused ? ' O serviço está pausado: use “Atualizar agora” para não esperar.' : ''}`
+          : `Chegaram commits novos, então ela não pode mais ser publicada. ${round.pullReason ?? ''}`,
+        actions: [again('Atualizar agora', 'primary'), discard, full],
       };
-    if (editable && round.closed)
-      return { tone: 'neutral', title: 'A PR foi encerrada', text: 'Ela foi mesclada ou fechada no GitHub depois desta revisão. Normalmente basta descartar.', actions: [discard, publish('secondary')] };
     switch (round.status) {
       case 'pending':
+        if (round.delivery)
+          return {
+            tone: 'brand',
+            title: 'O app vai tentar publicar de novo',
+            text: `${round.steps.at(-1)?.label ?? 'O envio automático não saiu agora.'} Você também pode publicar já.`,
+            actions: [publish('secondary'), discard, full],
+          };
         return {
           tone: 'brand',
           title: 'Pronta para publicar',
@@ -197,7 +257,11 @@ function Situation({ round, busy, note, dirty, ask, rerun }: { round: RoundDetai
         return {
           tone: 'ok',
           title: silent ? 'Nada foi enviado' : `Publicada no GitHub ${relative(round.publishedAt)}`,
-          text: silent ? 'As respostas não traziam um motivo a avaliar, como em “vou corrigir”. Os apontamentos continuam valendo.' : null,
+          text: silent
+            ? 'As respostas não traziam um motivo a avaliar, como em “vou corrigir”. Os apontamentos continuam valendo.'
+            : round.delivery
+              ? 'Faltam respostas ou resoluções. O app tenta de novo sozinho.'
+              : null,
           actions: [
             round.githubUrl && (
               <Button key="github" onClick={() => api.openUrl(round.githubUrl!)}>
@@ -229,6 +293,8 @@ function Situation({ round, busy, note, dirty, ask, rerun }: { round: RoundDetai
       case 'cancelled':
         return { tone: 'neutral', title: 'A rodada foi cancelada', text: `${round.error ?? 'Interrompida antes de terminar.'} Nada foi publicado.`, actions: [again('Revisar de novo', 'primary'), full] };
       case 'discarded':
+        if (round.newer && round.notes.includes(REPLACED_NOTE))
+          return { tone: 'neutral', title: 'Substituída por uma versão mais nova', text: 'O app terminou uma revisão mais nova desta PR. Nada desta rodada foi publicado.', actions: latest('Abrir a mais recente', 'primary') };
         return { tone: 'neutral', title: 'Descartada por você', text: 'Nada foi publicado. A PR volta à fila sozinha quando o código mudar.', actions: [again('Revisar de novo', 'secondary'), full] };
       default:
         return {
@@ -316,7 +382,7 @@ function Execution({ round }: { round: RoundDetail }) {
               label: 'Escopo',
               value: {
                 full: 'Completa: o diff inteiro da PR',
-                incremental: `Incremental: ${count(round.scopeFiles.length, 'arquivo mudou', 'arquivos mudaram')} desde ${sha(round.baseSha)}`,
+                incremental: `Incremental: só o que mudou desde ${sha(round.baseSha)}`,
                 replies: 'Só as respostas aos apontamentos: o código não mudou',
               }[round.scope],
             },
@@ -363,7 +429,7 @@ function Execution({ round }: { round: RoundDetail }) {
         )}
         {round.scopeFiles.length > 0 && (
           <div>
-            <h3 className="mb-1 text-sm font-medium">Arquivos analisados</h3>
+            <h3 className="mb-1 text-sm font-medium">Arquivos lidos por inteiro</h3>
             <ul className="max-h-48 overflow-y-auto font-mono text-xs text-muted">
               {round.scopeFiles.map((f) => (
                 <li key={f} className="truncate" title={f}>
@@ -475,11 +541,16 @@ function RoundView({ round }: { round: RoundDetail }) {
   const [answering, setAnswering] = useState<ThreadReply | null>(null);
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
   const { busy, run, note } = useBusy();
-  const editable = round.status === 'pending' || round.status === 'simulated';
-  const finished = editable || round.status === 'published' || round.status === 'discarded';
+  const editable = isDraft(round);
+  const waitingReplies = isWaitingReplies(round);
+  const sent = round.status === 'published' || waitingReplies;
+  const finished = ['pending', 'simulated', 'published', 'discarded'].includes(round.status);
   const dirty = editable && draft.dirty;
-  const outgoing = round.replies.filter((r) => r.verdict !== 'waiting' && !(r.resolved && r.verdict !== 'insisted')).length;
+  const outgoing = round.replies.filter((r) => r.verdict !== 'waiting' && r.outcome !== 'sent' && !(r.resolved && r.verdict !== 'insisted')).length;
   const save = () => api.editRound(round.id, draft.patch).then(draft.settle);
+  useEffect(() => {
+    if (editable) void api.freshen(round.id).catch(() => undefined);
+  }, [round.id, editable]);
   const act = (action: () => Promise<unknown>, success: string) => {
     setConfirm(null);
     void run(action, success);
@@ -513,8 +584,28 @@ function RoundView({ round }: { round: RoundDetail }) {
         note={note}
         dirty={dirty}
         ask={setConfirm}
+        verify={() => void run(() => api.publish(round.id), 'Envio confirmado no GitHub.')}
         rerun={(full) => void run(() => api.rerun(round.repo, round.number, full), full ? 'Revisão completa adicionada à fila.' : 'Nova rodada adicionada à fila.')}
       />
+
+      {round.status === 'discarded' && draft.dirty && (
+        <Notice tone="warn" title="Suas alterações desta rodada não tinham sido salvas">
+          <div className="flex flex-col items-start gap-2">
+            {draft.patch.decision && <p>Decisão: {decisionText[draft.patch.decision]}</p>}
+            {draft.patch.summary && <p className="max-w-[90ch] whitespace-pre-wrap">{draft.patch.summary}</p>}
+            <div className="flex gap-2">
+              {draft.patch.summary && (
+                <CopyButton size="sm" text={draft.patch.summary} copied="Resumo copiado">
+                  Copiar resumo
+                </CopyButton>
+              )}
+              <Button size="sm" onClick={draft.reset}>
+                Dispensar
+              </Button>
+            </div>
+          </div>
+        </Notice>
+      )}
 
       {finished && (
         <Section
@@ -569,7 +660,7 @@ function RoundView({ round }: { round: RoundDetail }) {
         {round.checks.length > 0 && <Checks checks={round.checks} />}
         <Execution round={round} />
         {round.body && (
-          <Disclosure title={round.status === 'published' ? 'Texto publicado no GitHub' : 'Texto que vai para o GitHub'}>
+          <Disclosure title={sent ? 'Texto publicado no GitHub' : 'Texto que vai para o GitHub'}>
             <pre className="overflow-x-auto rounded-lg bg-soft p-3 font-mono text-xs whitespace-pre-wrap">{round.body}</pre>
           </Disclosure>
         )}
@@ -606,24 +697,41 @@ function RoundView({ round }: { round: RoundDetail }) {
       </ConfirmDialog>
       <ConfirmDialog
         open={confirm === 'publish'}
-        title="Publicar esta revisão no GitHub?"
-        confirmLabel="Publicar"
+        title={waitingReplies ? 'Enviar o que falta?' : 'Publicar esta revisão no GitHub?'}
+        confirmLabel={waitingReplies ? 'Enviar' : 'Publicar'}
         onCancel={() => setConfirm(null)}
         onConfirm={() =>
           act(async () => {
             if (dirty) await save();
             await api.publish(round.id);
-          }, 'Publicada no GitHub.')
+          }, waitingReplies ? 'Respostas enviadas ao GitHub.' : 'Publicada no GitHub.')
         }
       >
-        Ela vai em seu nome para {round.repo}#{round.number}, com a decisão “{decisionText[draft.value.decision]}” e {count(round.findings, 'apontamento', 'apontamentos')}.
-        {outgoing > 0 && ` Também ${outgoing === 1 ? 'responde 1 conversa' : `responde ${outgoing} conversas`} e resolve as que foram aceitas ou corrigidas.`}
+        {waitingReplies ? (
+          `A revisão já está no GitHub e não é enviada de novo. Vai em seu nome só o que falta em ${count(outgoing, 'conversa', 'conversas')} de ${round.prKey}.`
+        ) : (
+          <>
+            Ela vai em seu nome para {round.repo}#{round.number}, com a decisão “{decisionText[draft.value.decision]}” e {count(round.findings, 'apontamento', 'apontamentos')}.
+            {outgoing > 0 && ` Também ${outgoing === 1 ? 'responde 1 conversa' : `responde ${outgoing} conversas`} e resolve as que foram aceitas ou corrigidas.`}
+          </>
+        )}
       </ConfirmDialog>
       <ConfirmDialog open={confirm === 'cancel'} danger title="Cancelar esta revisão?" confirmLabel="Cancelar a revisão" onCancel={() => setConfirm(null)} onConfirm={() => act(() => api.cancel(round.prKey), 'Cancelamento pedido.')}>
         O agente é interrompido e nada é publicado. O commit atual só volta à fila com um novo commit ou com “Revisar agora”.
       </ConfirmDialog>
-      <ConfirmDialog open={confirm === 'discard'} danger title="Descartar esta rodada?" confirmLabel="Descartar" onCancel={() => setConfirm(null)} onConfirm={() => act(() => api.discard(round.id), 'Rodada descartada.')}>
-        Nada será publicado. A PR só volta a ser revisada sozinha quando o código mudar, ou se você pedir.
+      <ConfirmDialog
+        open={confirm === 'discard'}
+        danger
+        title={waitingReplies ? 'Descartar o que falta enviar?' : 'Descartar esta rodada?'}
+        confirmLabel="Descartar"
+        onCancel={() => setConfirm(null)}
+        onConfirm={() => act(() => api.discard(round.id), waitingReplies ? 'As respostas que faltavam foram descartadas.' : 'Rodada descartada.')}
+      >
+        {waitingReplies
+          ? 'A revisão publicada continua no GitHub. As respostas que faltam não serão enviadas.'
+          : round.delivery?.phase === 'posting'
+            ? 'O app não encontrou o envio no GitHub. Confira a PR antes: se a revisão estiver lá, ela continua publicada.'
+            : 'Nada será publicado. A PR só volta a ser revisada sozinha quando o código mudar, ou se você pedir.'}
       </ConfirmDialog>
     </>
   );

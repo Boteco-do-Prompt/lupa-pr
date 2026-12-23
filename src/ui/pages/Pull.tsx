@@ -1,6 +1,6 @@
 import { ArrowRight, ExternalLink, FolderGit2, KeyRound, Play, Power, RotateCcw, Send, SlidersHorizontal, XCircle } from 'lucide-react';
 import type { ReactNode } from 'react';
-import type { HistoryRow, Priority, PullDetail, PullRow, PullSituation } from '../../service/types.ts';
+import { REPLACED_NOTE, type HistoryRow, type Priority, type PullDetail, type PullRow, type PullSituation } from '../../service/types.ts';
 import { api } from '../api.ts';
 import { queueBlockers } from '../Blocker.tsx';
 import { Button, Card, Facts, Loading, LoadError, Menu, Select, StatusPanel, Switch, useLoad, type Tone } from '../components.tsx';
@@ -63,8 +63,8 @@ function nextStep({ pull, review, running, failure, waiting, findings }: PullDet
         return {
           tone: 'warn',
           title: 'A PR mudou depois da revisão',
-          text: `${suggestion} Como chegaram commits novos, ela não pode mais ser publicada.`,
-          actions: [reviewNow('Revisar de novo'), review && openRound(review.id, 'Ver a revisão anterior')],
+          text: `${suggestion} Como chegaram commits novos, ela não pode mais ser publicada. ${reason}`,
+          actions: [reviewNow('Atualizar agora'), review && openRound(review.id, 'Ver a revisão anterior')],
         };
       return {
         tone: 'brand',
@@ -238,7 +238,7 @@ function ReviewResult({ detail }: { detail: PullDetail }) {
         {pull.reviewOutdated && <span className="text-warn"> (a PR já está em {sha(pull.headSha)})</span>}
         {review.status === 'pending' && ' · ainda não publicada'}
         {review.status === 'simulated' && ' · simulação'}
-        {review.status === 'discarded' && ' · descartada por você'}
+        {review.status === 'discarded' && (review.notes.includes(REPLACED_NOTE) ? ' · substituída por uma mais nova' : ' · descartada por você')}
       </p>
       {review.summary && (
         <p className="mt-3 max-w-[90ch] text-sm whitespace-pre-wrap">

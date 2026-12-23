@@ -1,6 +1,6 @@
 import { Bot, Clock, Hourglass, KeyRound, PauseCircle } from 'lucide-react';
 import type { ReactNode } from 'react';
-import { MAX_FAILED_ATTEMPTS, type UiState } from '../service/types.ts';
+import type { UiState } from '../service/types.ts';
 import { Button, Notice, type Tone } from './components.tsx';
 import { useAppState } from './context.ts';
 import { relative } from './format.ts';
@@ -8,13 +8,11 @@ import { go } from './router.ts';
 
 export type Blocker = { id: 'github' | 'paused' | 'off-hours' | 'limit' | 'agents'; tone: Tone; icon: ReactNode; title: string; text: string; action?: { label: string; run: () => void } };
 
-function missingAgents({ agents, providers }: UiState, stopped: boolean): Blocker | null {
+function missingAgents({ agents, providers }: UiState): Blocker | null {
   if (!providers.some((p) => p.checkedAt) || agents.some((a) => a.available)) return null;
   const next = agents.filter((a) => a.enabled && a.cooldownUntil).sort((a, b) => a.cooldownUntil!.localeCompare(b.cooldownUntil!))[0];
   const setup = providers.some((p) => p.ready) ? 'Crie um agente para o app poder revisar.' : 'Instale e faça login no Claude Code ou no Codex, ou use um modelo local pelo Ollama.';
-  const effect = stopped
-    ? 'Nada é revisado até um deles voltar.'
-    : `Cada revisão que começa agora falha, e com ${MAX_FAILED_ATTEMPTS} falhas no mesmo commit a PR só volta se você pedir. Se for demorar, pause o serviço.`;
+  const effect = 'Os pedidos aguardam na fila e voltam quando um agente estiver disponível.';
   return {
     id: 'agents',
     tone: 'warn',
@@ -75,7 +73,7 @@ function stoppedQueue({ status, settings, github, overview }: UiState, manual: b
 
 export function queueBlockers(state: UiState): Blocker[] {
   const stopped = stoppedQueue(state, state.agents.some((a) => a.available));
-  return [stopped, missingAgents(state, !!stopped)].filter((b) => b !== null);
+  return [stopped, missingAgents(state)].filter((b) => b !== null);
 }
 
 export function QueueBlockers() {

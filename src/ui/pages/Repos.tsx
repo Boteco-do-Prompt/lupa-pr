@@ -93,7 +93,12 @@ function RulesForm({ draft, set }: { draft: RepoOverrides; set: (changes: Partia
           />
         </Field>
       </div>
-      {draft.publishMode === 'auto' && settings.publishMode !== 'auto' && (
+      {draft.publishMode && draft.publishMode !== 'simulate' && settings.publishMode === 'simulate' && (
+        <Notice tone="neutral" icon={<TriangleAlert className="size-4" />} title="A simulação geral prevalece">
+          Enquanto a configuração geral estiver em “{publishModeText.simulate}”, nada deste repositório vai para o GitHub. Esta escolha passa a valer quando você mudar a geral.
+        </Notice>
+      )}
+      {draft.publishMode === 'auto' && settings.publishMode === 'review' && (
         <Notice tone="warn" icon={<TriangleAlert className="size-4" />} title="Neste repositório, publica direto">
           As revisões vão para o GitHub em seu nome assim que terminarem, sem passar por você.
         </Notice>

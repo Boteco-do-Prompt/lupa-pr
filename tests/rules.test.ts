@@ -58,6 +58,8 @@ const round = (over: Partial<RoundFact>): RoundFact => ({
   finishedAt: '2026-12-16T10:01:00Z',
   publishedAt: '2026-12-16T10:01:00Z',
   githubReviewId: null,
+  trigger: 'auto',
+  scope: 'full',
   ...over,
 });
 

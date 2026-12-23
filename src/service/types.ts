@@ -39,6 +39,8 @@ export const hiddenSituations: readonly PullSituation[] = ['ignored', 'closed'];
 
 export const MAX_FAILED_ATTEMPTS = 3;
 
+export const REPLACED_NOTE = 'Descartada automaticamente: uma rodada mais nova desta PR terminou.';
+
 export const pullResults = ['APPROVE', 'REQUEST_CHANGES', 'COMMENT', 'failed', 'cancelled', 'discarded', 'none'] as const;
 export type PullResult = (typeof pullResults)[number];
 
@@ -138,8 +140,12 @@ export type ThreadReply = {
   author: string;
   answer: string;
   answerId: number;
+  answerHash?: string;
+  remoteId?: number;
+  sending?: boolean;
   verdict: ReplyVerdict;
   message: string;
+  edited?: boolean;
   stalled: boolean;
   outcome: ReplyOutcome | null;
 };
@@ -148,6 +154,7 @@ export type PreparedFinding = Finding & {
   fingerprint: string;
   inline: boolean;
   repeated: boolean;
+  edited?: boolean;
 };
 
 export type AgentSetting = { id: string; name: string; provider: ProviderId; model: string; enabled: boolean };
@@ -245,7 +252,7 @@ export type PullRequest = {
   updatedAt: string | null;
 };
 
-export type GithubReview = { id: number; state: string; commitId: string | null; submittedAt: string | null; hasBody: boolean };
+export type GithubReview = { id: number; state: string; commitId: string | null; submittedAt: string | null; hasBody: boolean; byApp?: boolean };
 
 export const agentStatuses = ['available', 'checking', 'missing', 'not-running', 'no-models', 'model-missing', 'unauthenticated', 'error', 'cooldown', 'disabled'] as const;
 export type AgentStatus = (typeof agentStatuses)[number];
@@ -459,6 +466,8 @@ export type PullAction = (typeof pullActions)[number];
 
 export type ActionResult = { key: string; ok: boolean; message: string };
 
+export type DeliveryState = { phase: 'checking' | 'posting' | 'replies'; automatic: boolean; retryAt: string | null; checkedMissing: boolean };
+
 export type RoundRow = {
   id: number;
   prKey: string;
@@ -481,6 +490,8 @@ export type RoundRow = {
   scope: RoundScope;
   outdated: boolean;
   closed: boolean;
+  updating: 'queued' | 'running' | null;
+  delivery: DeliveryState | null;
 };
 
 export type HistoryRow = { key: string; at: string } & (
@@ -594,7 +605,7 @@ export type DiscoveryQuery = { source: DiscoverySource; label: string; query: st
 export type DiscoveryPlan = { queries: DiscoveryQuery[]; summary: string[]; discovery: DiscoverySettings };
 
 export type DiscoveryPreview = {
-  queries: (DiscoveryQuery & { count: number; error: string | null })[];
+  queries: (DiscoveryQuery & { count: number; partial: boolean; error: string | null })[];
   pulls: { key: string; title: string; author: string; sources: DiscoverySource[]; draft: boolean; excluded: string | null }[];
   followUp: number;
   summary: string[];

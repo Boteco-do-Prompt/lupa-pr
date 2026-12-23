@@ -44,7 +44,7 @@ Fica em **Automação › Descoberta de PRs**.
 | Atribuídas a você | Desligado | |
 | Abertas por você | Desligado | O app só comenta. O GitHub não deixa ninguém aprovar a própria PR. |
 | Que você já revisou ou comentou | Desligado | Pode trazer muitas PRs antigas |
-| Acompanhar por 14 dias | Ligado | Revisa os commits novos depois que você pede mudanças ou comenta |
+| Acompanhar por 14 dias | Ligado | Revisa os commits novos depois que você pede mudanças ou comenta. Revisões que esperam sua aprovação são atualizadas mesmo com esta opção desligada |
 
 **Filtros.** Valem para todos os critérios: organização ou repositório, labels, autores, rascunhos (ficam de fora por padrão) e PRs paradas há muitos dias.
 
@@ -62,7 +62,9 @@ Fica em **Automação › Regras de revisão**.
 | --- | --- |
 | **Só simular** | Nada vai para o GitHub. Se gostar de um resultado, você ainda pode publicá-lo. |
 | **Esperar minha aprovação** (padrão) | Fica em **Pendentes de você** |
-| **Publicar direto** | Vai para o GitHub em seu nome assim que termina |
+| **Publicar direto** | Publica em seu nome depois de conferir o commit, a conta e as regras vigentes |
+
+Com **Publicar direto**, se o GitHub falhar ou os checks ainda estiverem rodando, o app tenta de novo sozinho. Enquanto isso, a rodada fica em **Pendentes de você**, e você pode publicar na hora. Depois de várias falhas, de 24 horas de espera ou se um check falhar, ela passa a esperar o seu clique.
 
 > [!CAUTION]
 > **Publicar direto** pode aprovar PRs ou pedir mudanças na sua conta sem você ver, e também responder e resolver conversas. Use **Só simular** por alguns dias antes e considere limitar **O que o app pode decidir**.
@@ -71,7 +73,7 @@ Fica em **Automação › Regras de revisão**.
 
 1. A PR descumpre uma regra da issue ou deixa de validar algo? Pede mudanças e diz o que falta, seja qual for a severidade.
 2. Há um apontamento **bloqueante**? Pede mudanças. Com a regra mais rigorosa, um **importante** também conta.
-3. O diff é grande demais (mais de 200 mil caracteres) e foi lido só em parte? Só comenta.
+3. O agente recebeu só parte do diff ou devolveu algum apontamento inválido? Sem bloqueios válidos, o app só comenta.
 4. Senão, aprova.
 5. Um check falhou? Não aprova: só comenta. Dá para trocar por pedir mudanças ou só mencionar.
 6. Por fim, vale o limite de **O que o app pode decidir**.
@@ -92,7 +94,7 @@ Quem decide é o app, por essas regras. A IA só aponta os problemas.
 
 ### Checks da PR
 
-O app lê o resultado do GitHub Actions e de outros CIs, conta para a IA e mostra no texto. Por padrão, espera até 60 minutos pelos que estão rodando. Tem um check instável ou opcional? Coloque em **Checks ignorados**. Vale usar `*`, como em `deploy-*`.
+O app lê o resultado do GitHub Actions e de outros CIs, conta para a IA e mostra no texto. Por padrão, espera até 60 minutos pelos que estão rodando. Ao terminar a espera, o app pode analisar o código. Pela regra padrão, só aprova depois de confirmar que os checks relevantes terminaram sem falha. Se a nova leitura alterar o texto que você confirmou, confira a rodada e publique novamente. Tem um check instável ou opcional? Coloque em **Checks ignorados**. Vale usar `*`, como em `deploy-*`.
 
 ## Quando são revisadas
 
@@ -114,7 +116,7 @@ Em **Repositórios**, escolha **Todos os repositórios** e desligue as exceçõe
 
 ![Lista de repositórios com um interruptor em cada um](imagens/repositorios.png)
 
-**Regras**, em cada linha, muda o comportamento só ali: publicação, decisão, agente, modelo, prompt, focos, instruções e arquivos ignorados. O que ficar em **Geral** segue a Automação.
+**Regras**, em cada linha, muda o comportamento só ali: publicação, decisão, agente, modelo, prompt, focos, instruções e arquivos ignorados. O que ficar em **Geral** segue a Automação. Se você escolher **Só simular** na configuração geral, nenhum repositório publica automaticamente, mesmo com uma regra própria de envio direto.
 
 ![Janela de regras próprias de um repositório](imagens/regras-repositorio.png)
 
