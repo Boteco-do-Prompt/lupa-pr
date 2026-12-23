@@ -11,7 +11,7 @@ import { Store } from '../src/service/store.ts';
 import { sampleDiff, samplePull } from './fixtures.ts';
 import { UNDO_NEW_COLUMNS, blocker, setup, SHA1 } from './hub.ts';
 
-const comment = (over: Partial<RemoteComment> = {}): RemoteComment => ({ author: 'bia', association: 'MEMBER', bot: false, hidden: false, body: 'Dá para usar Promise.all?', ...over });
+const comment = (over: Partial<RemoteComment> = {}): RemoteComment => ({ author: 'bia', association: 'MEMBER', bot: false, hidden: false, body: 'Dá para usar Promise.all?', id: 0, at: '', ...over });
 const conversation = (over: Partial<RemoteConversation> = {}): RemoteConversation => ({ commits: [], issues: [], comments: [], threads: [], ...over });
 const pull = { repo: 'o/r', author: 'caio' };
 const input = (over: Partial<PromptInput> = {}): PromptInput => ({

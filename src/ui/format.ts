@@ -1,4 +1,4 @@
-import type { AgentSource, AgentStatus, Decision, DecisionMode, DiscoverySource, Priority, PublishMode, PullResult, PullSituation, ReplyVerdict, RoundStatus, Severity } from '../service/types.ts';
+import type { AgentSource, AgentStatus, Decision, DecisionMode, DiscoverySource, Priority, PublishMode, PullResult, PullSituation, ReplyVerdict, RoundScope, RoundStatus, Severity } from '../service/types.ts';
 import type { PickerOption } from './Picker.tsx';
 
 export function time(iso: string | null) {
@@ -181,7 +181,7 @@ export const sourceText: Record<DiscoverySource, string> = {
 
 export const priorityText = (p: Priority) => (p > 0 ? 'Alta' : p < 0 ? 'Baixa' : 'Normal');
 
-export const scopeText: Record<'full' | 'incremental', string> = { full: 'Completa', incremental: 'Incremental' };
+export const scopeText: Record<RoundScope, string> = { full: 'Completa', incremental: 'Incremental', replies: 'Só as respostas' };
 
 export const triggerText: Record<'auto' | 'manual', string> = { auto: 'Automática', manual: 'Manual' };
 

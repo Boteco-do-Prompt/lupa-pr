@@ -6,9 +6,10 @@ import type { Baseline } from './eligibility.ts';
 import { GitHub, GitHubError, isFatal, type PullRef } from './github.ts';
 import { CancelledError, isCancelled } from './process.ts';
 import type { PromptLibrary } from './prompt-library.ts';
-import { buildConfirmPrompt, buildPrompt, promptForProvider, type IncrementalScope } from './prompt.ts';
-import { answeredThreads, closesThread, pendingFinding, replyBody, settleReplies, worthListing, type AnsweredThread } from './replies.ts';
+import { buildAnswersPrompt, buildConfirmPrompt, buildPrompt, promptForProvider, type IncrementalScope } from './prompt.ts';
+import { answeredThreads, closesThread, newAnswers, pendingFinding, repliesSummary, replyBody, settleReplies, worthListing, type AnsweredThread } from './replies.ts';
 import {
+  answersJsonSchema,
   applyChecks,
   applyConfirmations,
   applyDecisionMode,
@@ -18,6 +19,7 @@ import {
   confirmationJsonSchema,
   decide,
   parseAgentReview,
+  parseAnswers,
   parseConfirmations,
   payloadWithoutInline,
   prepareFindings,
@@ -27,11 +29,32 @@ import {
 import type { SnapshotReader } from './snapshots.ts';
 import { prKey, Store } from './store.ts';
 import { count, errorText } from './text.ts';
-import type { AgentAttempt, AgentSetting, CheckRun, Decision, PreparedFinding, PullRequest, ReplyOutcome, RepoOverrides, RoundEdits, ServiceStatus, Settings, ThreadReply } from './types.ts';
+import type { AgentAttempt, AgentSetting, CheckRun, Decision, PreparedFinding, PullRequest, ReplyOutcome, RepoOverrides, RoundDetail, RoundEdits, ServiceStatus, Settings, ThreadReply } from './types.ts';
 
 export const REVIEW_STATE: Record<Decision, string> = { APPROVE: 'APPROVED', REQUEST_CHANGES: 'CHANGES_REQUESTED', COMMENT: 'COMMENTED' };
 
 type RunPlan = { manual: boolean; full: boolean; baseline: Baseline | null; incremental: boolean; signal: AbortSignal };
+
+type Run = { id: number; key: string; ref: PullRef; step: (label: string) => void; attempts: AgentAttempt[]; agent: string };
+
+type Delivery = { url: string | null; id: number | null; payload: ReviewPayload };
+
+type Outcome = {
+  decision: Decision;
+  summary: string;
+  notes: string[];
+  findings: PreparedFinding[];
+  replies: ThreadReply[];
+  checks: CheckRun[] | null | undefined;
+  focuses: { slug: string; name: string }[];
+  focusNames?: Record<string, string>;
+  promptIds: number[];
+  previous?: RoundDetail;
+  scopeText?: string;
+};
+
+const STRICTNESS: Record<Decision, number> = { APPROVE: 0, COMMENT: 1, REQUEST_CHANGES: 2 };
+const softer = (a: Decision, b: Decision) => (STRICTNESS[a] <= STRICTNESS[b] ? a : b);
 
 type Scope = { baseline: Baseline; files: string[]; unchanged: string[]; ranges: Record<string, { start: number; end: number }[]> };
 
@@ -132,9 +155,9 @@ export class Reviewer {
     const pull = await this.github.pull(ref);
     if (pull.headSha !== round.headSha) throw Error('A PR recebeu novos commits depois desta rodada. Rode a revisão de novo.');
     const payload = this.rebuild(id);
-    const sent = await this.submit(ref, payload);
-    this.store.markPublished(id, sent.url, sent.payload.body, JSON.stringify(sent.payload), sent.id);
-    this.store.addGithubReview(round.prKey, { id: sent.id, state: REVIEW_STATE[sent.payload.event], commitId: round.headSha, submittedAt: this.now().toISOString(), hasBody: true });
+    const previous = round.scope === 'replies' ? this.publishedBefore(round.prKey, round.headSha, id) : null;
+    const sent = await this.deliver(ref, round.prKey, round.headSha, payload, previous);
+    this.store.markPublished(id, sent.url ?? '', sent.payload.body, JSON.stringify(sent.payload), sent.id);
     await this.sendReplies(id, ref);
     this.store.log('info', `Rodada publicada em ${round.prKey}`);
     await this.host.evaluate(round.prKey);
@@ -219,18 +242,147 @@ export class Reviewer {
       .map(({ id: _id, ...f }) => ({ ...f, inline: false, repeated: true }));
   }
 
-  async review(pull: PullRequest, settings: Settings, own: boolean, overrides: RepoOverrides, checks: CheckRun[] | null | undefined, plan: RunPlan) {
+  private async run(pull: PullRequest, plan: RunPlan, checks: CheckRun[] | null | undefined, work: (run: Run) => Promise<void>) {
     const key = prKey(pull.repo, pull.number);
-    const ref = { repo: pull.repo, number: pull.number };
-    const roundId = this.store.startRound(key, pull.headSha, plan.manual ? 'manual' : 'auto');
+    const id = this.store.startRound(key, pull.headSha, plan.manual ? 'manual' : 'auto');
     this.host.setStatus({ state: 'reviewing', message: `Revisando ${key}`, current: key, runningSince: this.now().toISOString(), step: 'Iniciando' });
     const step = (label: string) => {
-      this.store.addStep(roundId, label);
+      this.store.addStep(id, label);
       this.host.setStatus({ step: label });
     };
-    let attempts: AgentAttempt[] = [];
-    let agent = '';
+    const run: Run = { id, key, ref: { repo: pull.repo, number: pull.number }, step, attempts: [], agent: '' };
     try {
+      await work(run);
+    } catch (error) {
+      run.attempts.push(...((error as { attempts?: AgentAttempt[] }).attempts ?? []));
+      if (isCancelled(error) || plan.signal.aborted) {
+        const reason = typeof plan.signal.reason === 'string' ? plan.signal.reason : 'Cancelada.';
+        this.store.cancelRound(id, reason, run.attempts, run.agent);
+        this.store.log('info', `${key}: ${reason}`);
+      } else {
+        const text = redact(errorText(error));
+        this.store.addStep(id, 'Falhou');
+        this.store.failRound(id, text, run.attempts, run.agent, checks ?? []);
+        this.store.log('error', `${key}: ${text}`);
+        if (isFatal(error)) throw error;
+      }
+    } finally {
+      this.host.finished(id);
+    }
+  }
+
+  private async conclude(run: Run, pull: PullRequest, settings: Settings, plan: RunPlan, outcome: Outcome) {
+    const { id, key, ref, step, attempts, agent } = run;
+    const { previous, focusNames, ...data } = outcome;
+    step('Montando a revisão');
+    const payload = buildPayload({
+      summary: data.summary,
+      findings: data.findings,
+      decision: data.decision,
+      notes: data.notes,
+      footer: settings.footer,
+      focusNames,
+      checks: settings.checks.enabled ? data.checks : undefined,
+      replies: data.replies.filter(worthListing),
+    });
+    const silent = !!previous && previous.decision === data.decision && data.replies.every((r) => r.verdict === 'waiting');
+    let status: 'simulated' | 'pending' | 'published' = silent ? 'published' : settings.publishMode === 'review' ? 'pending' : 'simulated';
+    let sent: Delivery = { url: previous?.githubUrl ?? null, id: null, payload };
+    if (plan.signal.aborted) throw new CancelledError();
+    if (settings.publishMode === 'auto' && !silent) {
+      step('Publicando no GitHub');
+      sent = await this.deliver(ref, key, pull.headSha, payload, previous);
+      status = 'published';
+    }
+    this.store.finishRound(id, {
+      ...data,
+      status,
+      body: sent.payload.body,
+      payload: JSON.stringify(sent.payload),
+      agent,
+      attempts,
+      githubUrl: sent.url ?? undefined,
+      githubReviewId: sent.id ?? undefined,
+      checks: data.checks ?? [],
+    });
+    if (status === 'published') await this.sendReplies(id, ref);
+    step(silent ? 'Nada a enviar: o app espera a correção' : status === 'published' ? 'Publicada no GitHub' : status === 'pending' ? 'Aguardando sua publicação' : 'Simulação concluída: nada foi publicado');
+    this.store.log('info', `${key}: ${data.decision} (${status}) com ${agent || 'nenhum agente'}${data.scopeText ? `, ${data.scopeText}` : ''}`);
+  }
+
+  private async deliver(ref: PullRef, key: string, headSha: string, payload: ReviewPayload, previous: RoundDetail | null | undefined): Promise<Delivery> {
+    if (previous && previous.decision === payload.event) return { url: previous.githubUrl, id: null, payload };
+    const sent = await this.submit(ref, payload);
+    this.store.addGithubReview(key, { id: sent.id, state: REVIEW_STATE[sent.payload.event], commitId: headSha, submittedAt: this.now().toISOString(), hasBody: true });
+    return sent;
+  }
+
+  private publishedBefore(key: string, headSha: string, roundId: number) {
+    const fact = this.store.roundFacts(key).findLast((r) => r.headSha === headSha && r.status === 'published' && r.id < roundId);
+    return fact ? this.store.round(fact.id) : null;
+  }
+
+  async newestAnswer(facts: { repo: string; number: number; author: string; key: string }) {
+    const conversation = await this.github.conversation({ repo: facts.repo, number: facts.number });
+    const viewer = this.host.login() ?? (await this.github.viewer());
+    const answers = newAnswers(answeredThreads(conversation, facts.author, viewer, this.store.postedFindings(facts.key)), this.store.evaluatedAnswers(facts.key));
+    return answers.map((a) => a.answeredAt).sort().at(-1) ?? null;
+  }
+
+  async evaluateAnswers(pull: PullRequest, settings: Settings, own: boolean, checks: CheckRun[] | null | undefined, plan: RunPlan) {
+    await this.run(pull, plan, checks, async (run) => {
+      const { id, key, ref, step } = run;
+      const previous = this.publishedBefore(key, pull.headSha, id);
+      if (!previous) throw Error('A revisão publicada deste commit não foi encontrada.');
+      this.store.setRoundScope(id, 'replies', pull.headSha, []);
+      step('Escopo: só as respostas aos apontamentos');
+      const diff = prepareDiff(await this.snapshots.pullDiff(ref, pull.headSha, plan.signal), pathMatcher(settings.ignoredPaths));
+      const repositoryInstructions = await this.github.instructions(pull.repo, pull.baseRef);
+      const notes = [`O código não mudou desde a rodada #${previous.seq}: só as respostas foram avaliadas.`];
+      const read = await this.reviewContext(pull, diff.text, this.store.postedFindings(key), notes, plan.signal);
+      step(contextSummary(read.context));
+      const answers = newAnswers(read.answers, this.store.evaluatedAnswers(key));
+      if (!answers.length) throw Error('As respostas não puderam ser lidas ou já tinham sido avaliadas.');
+      step(`Avaliando ${count(answers.length, 'resposta a um apontamento', 'respostas a apontamentos')}`);
+      const ranked = await runRanked({
+        order: settings.agents,
+        agents: this.agents.agentInfos(),
+        role: 'review',
+        prompt: (candidate) =>
+          promptForProvider(candidate.provider, read.context, (context) =>
+            buildAnswersPrompt({ pull, diff: diff.text, truncated: diff.truncated, repositoryInstructions, globalInstructions: settings.instructions, context, answers }),
+          ),
+        schema: answersJsonSchema,
+        execute: this.execute,
+        parse: parseAnswers,
+        onFailure: this.agents.onAgentFailure,
+        now: this.now(),
+        signal: plan.signal,
+        onAttempt: (candidate) => step(`Analisando com ${candidate.name}`),
+      });
+      run.attempts.push(...ranked.attempts);
+      run.agent = ranked.agent.name;
+      const replies = settleReplies(answers, ranked.parsed as ReturnType<typeof parseAnswers>);
+      const closed = new Set(replies.filter(closesThread).map((r) => r.fingerprint));
+      const kept = this.store.findings(previous.id).filter((f) => !closed.has(f.fingerprint)).map(({ id: _id, ...f }): PreparedFinding => ({ ...f, inline: false, repeated: true }));
+      const reopened = replies
+        .filter((r) => r.verdict === 'insisted' && !kept.some((f) => f.fingerprint === r.fingerprint))
+        .map((r) => pendingFinding(r, this.store.publishedFinding(key, r.fingerprint)));
+      const findings = [...kept, ...reopened];
+      let decision = previous.decision ?? 'COMMENT';
+      if (closed.size) {
+        const failing = settings.checks.enabled && checks ? checkSummary(checks).failing.length : 0;
+        const decided = decide(findings, settings.blockOn, !diff.truncated && diff.files.length > 0);
+        decision = softer(decision, applyDecisionMode(failing ? applyChecks(decided, failing, settings.checks.onFailure) : decided, settings.decisionMode, own));
+        if (plan.baseline?.kind === 'github' && plan.baseline.roundId === null) decision = previous.decision ?? 'COMMENT';
+      }
+      await this.conclude(run, pull, settings, plan, { decision, summary: repliesSummary(replies), notes, findings, replies, checks, focuses: [], promptIds: [], previous, scopeText: 'só as respostas' });
+    });
+  }
+
+  async review(pull: PullRequest, settings: Settings, own: boolean, overrides: RepoOverrides, checks: CheckRun[] | null | undefined, plan: RunPlan) {
+    await this.run(pull, plan, checks, async (run) => {
+      const { key, ref, step } = run;
       step('Lendo o diff da PR');
       const ignored = pathMatcher(settings.ignoredPaths);
       const raw = await this.snapshots.pullDiff(ref, pull.headSha, plan.signal);
@@ -238,7 +390,7 @@ export class Reviewer {
       this.store.saveSnapshot(key, pull.headSha, headSnapshot);
       const scope = await this.incrementalScope(pull, raw, headSnapshot, plan, ignored);
       const diff = prepareDiff(scope ? restrictDiff(raw, scope.files) : raw, ignored);
-      this.store.setRoundScope(roundId, scope ? 'incremental' : 'full', scope?.baseline.sha ?? plan.baseline?.sha ?? null, diff.files);
+      this.store.setRoundScope(run.id, scope ? 'incremental' : 'full', scope?.baseline.sha ?? plan.baseline?.sha ?? null, diff.files);
       const notes: string[] = [];
       if (scope) {
         notes.push(`Revisão incremental: ${count(scope.files.length, 'arquivo mudou', 'arquivos mudaram')} desde ${scope.baseline.label}.`);
@@ -259,7 +411,7 @@ export class Reviewer {
       if (diff.files.length) {
         step('Lendo as instruções do repositório');
         const reviewPrompt = this.prompts.resolvePrompt('review', settings.reviewPrompt);
-        this.store.setRoundPrompt(roundId, reviewPrompt);
+        this.store.setRoundPrompt(run.id, reviewPrompt);
         promptIds.push(reviewPrompt.id, ...focusPlan.promptIds);
         const incremental: IncrementalScope | undefined = scope
           ? { since: scope.baseline.label, files: scope.files.map((path) => ({ path, ranges: scope.ranges[path] ?? [] })), unchanged: scope.unchanged }
@@ -309,8 +461,8 @@ export class Reviewer {
           signal: plan.signal,
           onAttempt: (candidate) => step(`Analisando com ${candidate.name}`),
         });
-        attempts = ranked.attempts;
-        agent = ranked.agent.name;
+        run.attempts.push(...ranked.attempts);
+        run.agent = ranked.agent.name;
         const review = ranked.parsed as ReturnType<typeof parseAgentReview>;
         summary = review.summary;
         replies = settleReplies(answers, review.replies);
@@ -349,7 +501,7 @@ export class Reviewer {
               now: this.now(),
               signal: plan.signal,
             });
-            attempts = [...attempts, ...second.attempts];
+            run.attempts.push(...second.attempts);
             promptIds.push(confirmPrompt.id);
             const applied = applyConfirmations(findings, blocking, second.parsed as ReturnType<typeof parseConfirmations>);
             findings = applied.findings;
@@ -360,7 +512,7 @@ export class Reviewer {
             );
           } catch (error) {
             if (isCancelled(error) || plan.signal.aborted) throw error;
-            attempts = [...attempts, ...((error as { attempts?: AgentAttempt[] }).attempts ?? [])];
+            run.attempts.push(...((error as { attempts?: AgentAttempt[] }).attempts ?? []));
             notes.push('Segunda opinião indisponível: os bloqueantes não foram confirmados por outro agente.');
           }
         }
@@ -387,58 +539,19 @@ export class Reviewer {
         decision = 'COMMENT';
         notes.push('Sua última revisão manual pediu mudanças: numa revisão incremental o app não aprova por cima dela.');
       }
-      step('Montando a revisão');
-      const payload = buildPayload({ summary, findings, decision, notes, footer: settings.footer, focusNames: focusPlan.names, checks: settings.checks.enabled ? checks : undefined, replies: replies.filter(worthListing) });
-      let status: 'simulated' | 'pending' | 'published' = settings.publishMode === 'review' ? 'pending' : 'simulated';
-      let githubUrl: string | undefined;
-      let githubReviewId: number | undefined;
-      let sent = payload;
-      if (plan.signal.aborted) throw new CancelledError();
-      if (settings.publishMode === 'auto') {
-        step('Publicando no GitHub');
-        const result = await this.submit(ref, payload);
-        status = 'published';
-        githubUrl = result.url;
-        githubReviewId = result.id;
-        sent = result.payload;
-        this.store.addGithubReview(key, { id: result.id, state: REVIEW_STATE[sent.event], commitId: pull.headSha, submittedAt: this.now().toISOString(), hasBody: true });
-      }
-      this.store.finishRound(roundId, {
-        status,
+      await this.conclude(run, pull, settings, plan, {
         decision,
         summary,
-        body: sent.body,
-        payload: JSON.stringify(sent),
-        agent,
-        attempts,
         notes,
         findings,
-        githubUrl,
-        githubReviewId,
-        checks: checks ?? [],
-        focuses: focusPlan.focuses,
-        promptIds,
         replies,
+        checks,
+        focuses: focusPlan.focuses,
+        focusNames: focusPlan.names,
+        promptIds,
+        scopeText: scope ? 'revisão incremental' : undefined,
       });
-      if (status === 'published') await this.sendReplies(roundId, ref);
-      this.store.addStep(roundId, status === 'published' ? 'Publicada no GitHub' : status === 'pending' ? 'Aguardando sua publicação' : 'Simulação concluída: nada foi publicado');
-      this.store.log('info', `${key}: ${decision} (${status}) com ${agent || 'nenhum agente'}${scope ? ', revisão incremental' : ''}`);
-    } catch (error) {
-      attempts = [...attempts, ...((error as { attempts?: AgentAttempt[] }).attempts ?? [])];
-      if (isCancelled(error) || plan.signal.aborted) {
-        const reason = typeof plan.signal.reason === 'string' ? plan.signal.reason : 'Cancelada.';
-        this.store.cancelRound(roundId, reason, attempts, agent);
-        this.store.log('info', `${key}: ${reason}`);
-      } else {
-        const text = redact(errorText(error));
-        this.store.addStep(roundId, 'Falhou');
-        this.store.failRound(roundId, text, attempts, agent, checks ?? []);
-        this.store.log('error', `${key}: ${text}`);
-        if (isFatal(error)) throw error;
-      }
-    } finally {
-      this.host.finished(roundId);
-    }
+    });
   }
 
   private async submit(ref: PullRef, payload: ReviewPayload) {

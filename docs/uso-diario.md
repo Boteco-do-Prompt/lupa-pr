@@ -62,7 +62,7 @@ Você pediu mudanças e o autor corrigiu? O app percebe sozinho e faz uma **nova
 
 ## Quando o autor responde com um motivo
 
-O autor respondeu ao comentário em vez de mudar o código? Na próxima rodada, o app lê o motivo e avalia:
+O autor respondeu ao comentário em vez de mudar o código? O app espera 10 minutos sem mensagens novas, lê o motivo e avalia, sem refazer a revisão:
 
 | Avaliação | O que acontece ao publicar |
 | --- | --- |
@@ -73,7 +73,8 @@ O autor respondeu ao comentário em vez de mudar o código? Na próxima rodada, 
 
 Tudo aparece em **Respostas aos apontamentos**, na tela da rodada. Em **Editar**, você troca a avaliação e o texto antes de publicar. Confira a **Decisão** depois: ela não muda sozinha.
 
-- Só uma resposta, sem commit, não inicia uma rodada. Use **Revisar agora** na página da PR.
+- Se um motivo aceito muda a decisão, o app publica também uma revisão nova, como uma aprovação. Senão, envia só as respostas.
+- Prefere que as respostas esperem o próximo commit? Desligue **Avaliar respostas sem esperar um commit** em **Automação › Regras de revisão**.
 - O app contra-argumenta no máximo duas vezes por conversa. Depois, a decisão é sua.
 - Com **Publicar direto**, as respostas também vão sem você ver.
 

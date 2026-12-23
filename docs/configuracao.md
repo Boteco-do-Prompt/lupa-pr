@@ -83,6 +83,7 @@ Quem decide é o app, por essas regras. A IA só aponta os problemas.
 | Opção | Padrão | Para que serve |
 | --- | --- | --- |
 | Revisar só o que mudou | Ligado | Da segunda rodada em diante, analisa só os arquivos alterados |
+| Avaliar respostas sem esperar um commit | Ligado | Quando alguém responde a um apontamento, avalia só a resposta, depois de 10 minutos sem mensagens novas |
 | Instruções para todas as revisões | Vazio | Pedidos seus para a IA, em qualquer repositório |
 | Arquivos que não entram | Lockfiles, `dist`, `.min.js`, snapshots | Um padrão por linha, como `**/*.lock` |
 | Confiança mínima | 60% | Abaixo disso, o apontamento é descartado |

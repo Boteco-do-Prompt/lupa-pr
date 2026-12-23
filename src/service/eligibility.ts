@@ -3,6 +3,7 @@ import { authorAllowed, excludedBy } from './discovery.ts';
 import { MAX_FAILED_ATTEMPTS, type Decision, type DiscoverySettings, type DiscoverySource, type Eligibility, type EligibilityCode, type GithubReview, type RoundStatus } from './types.ts';
 
 export const RETRY_BASE_MS = 5 * 60_000;
+export const ANSWER_QUIET_MS = 10 * 60_000;
 
 export type RoundFact = {
   id: number;
@@ -32,9 +33,10 @@ export type EligibilityInput = {
   rounds: RoundFact[];
   reviews: GithubReview[];
   change: SnapshotChange | null | undefined;
+  answeredAt: string | null;
 };
 
-export type EligibilityResult = Eligibility & { baseline: Baseline | null; reference: Reference | null; incremental: boolean; retryAt: string | null };
+export type EligibilityResult = Eligibility & { baseline: Baseline | null; reference: Reference | null; incremental: boolean; answers: boolean; retryAt: string | null };
 
 export type Reference = { sha: string; label: string; at: string };
 
@@ -105,7 +107,7 @@ export function latestReference(reviews: readonly GithubReview[], rounds: readon
 }
 
 function result(code: EligibilityCode, eligible: boolean, message: string, now: Date, extra: Partial<EligibilityResult> = {}): EligibilityResult {
-  return { code, eligible, message, checkedAt: now.toISOString(), baseline: null, reference: null, incremental: false, retryAt: null, ...extra };
+  return { code, eligible, message, checkedAt: now.toISOString(), baseline: null, reference: null, incremental: false, answers: false, retryAt: null, ...extra };
 }
 
 const roundText: Partial<Record<RoundStatus, (seq: number) => string>> = {
@@ -126,8 +128,17 @@ function changeText(change: SnapshotChange) {
   return files === 1 ? '1 arquivo mudou' : `${files} arquivos mudaram`;
 }
 
+export function lastReviewedAt(headSha: string, rounds: readonly RoundFact[]) {
+  return rounds.findLast((r) => r.headSha === headSha && REVIEWED_STATUSES.includes(r.status));
+}
+
+export function awaitsAnswers(headSha: string, rounds: readonly RoundFact[]) {
+  const last = lastReviewedAt(headSha, rounds);
+  return last?.status === 'published' || (last?.status === 'discarded' && rounds.some((r) => r.headSha === headSha && r.status === 'published'));
+}
+
 function doneAtHead({ rounds, reviews, pull }: EligibilityInput): Pick<Eligibility, 'code' | 'message'> | null {
-  const round = rounds.find((r) => r.headSha === pull.headSha && REVIEWED_STATUSES.includes(r.status));
+  const round = lastReviewedAt(pull.headSha, rounds);
   if (round) return { code: round.status === 'published' ? 'reviewed' : 'analyzed', message: roundText[round.status]!(round.seq) };
   const review = reviews.filter((r) => isFormalReview(r) && r.commitId === pull.headSha).at(-1);
   if (!review) return null;
@@ -155,7 +166,9 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityResult 
   if (prefs.ignored) return result('ignored', false, 'Ignorada por você. Restaure a PR para voltar a revisá-la.', now);
   if (prefs.disabled) return result('disabled', false, 'Revisão automática desabilitada por você nesta PR. “Revisar agora” continua disponível.', now);
   const done = doneAtHead(input);
-  if (done) return result(done.code, false, done.message, now);
+  const reviewed = lastReviewedAt(head, input.rounds);
+  const answeredAt = awaitsAnswers(head, input.rounds) ? input.answeredAt : null;
+  if (done && !answeredAt) return result(done.code, false, done.message, now);
   if (!input.repoEnabled) return result('out-of-scope', false, `O repositório ${pull.repo} está desligado em Repositórios.`, now);
   const excluded = excludedBy(pull, discovery);
   if (excluded) return result(pull.draft && !discovery.drafts ? 'draft' : 'filtered', false, excluded, now);
@@ -164,7 +177,7 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityResult 
   if (!input.sources.length) return result('not-matched', false, unmatchedText(baseline), now);
   if (own && !discovery.authored) return result('own', false, 'O critério “Abertas por você” está desligado em Descoberta de PRs.', now);
   if (prefs.skipSha && prefs.skipSha === head) return result('cancelled', false, 'Execução cancelada por você neste commit. Volta à fila com um novo commit ou com “Revisar agora”.', now);
-  if (prefs.settledSha && prefs.settledSha === head)
+  if (prefs.settledSha && prefs.settledSha === head && !answeredAt)
     return result('analyzed', false, 'Este commit já tinha sido analisado antes da limpeza do histórico. Revisa de novo com um novo commit ou com “Revisar agora”.', now);
   if (reference && reference.sha !== head && input.change && !hasRelevantChange(input.change)) {
     const reverted = input.change.removed.length ? ` Saíram da PR: ${input.change.removed.slice(0, 5).join(', ')}.` : '';
@@ -172,13 +185,23 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityResult 
       reference,
     });
   }
-  const failures = input.rounds.filter((r) => r.headSha === head && r.status === 'failed').sort((a, b) => byTime(a.finishedAt, b.finishedAt));
+  const failures = input.rounds.filter((r) => r.headSha === head && r.status === 'failed' && r.id > (reviewed?.id ?? 0)).sort((a, b) => byTime(a.finishedAt, b.finishedAt));
   if (failures.length >= MAX_FAILED_ATTEMPTS) return result('failed', false, `Falhou ${MAX_FAILED_ATTEMPTS} vezes neste commit. O app só tenta de novo com um commit novo ou quando você pedir.`, now);
   const scope = scopeOf(input, baseline, reference);
   const last = failures.at(-1);
   const retryAt = last ? new Date(Date.parse(last.finishedAt ?? last.startedAt) + RETRY_BASE_MS * 2 ** (failures.length - 1)) : null;
   if (retryAt && retryAt.getTime() > now.getTime())
     return result('eligible', true, `A última tentativa falhou; nova tentativa a partir de ${when(retryAt.toISOString())}.`, now, { ...scope, retryAt: retryAt.toISOString() });
+  if (answeredAt) {
+    const quietAt = new Date(Date.parse(answeredAt) + ANSWER_QUIET_MS);
+    const waiting = quietAt.getTime() > now.getTime();
+    return result('eligible', true, `Há resposta a um apontamento. O app avalia só a resposta, sem refazer a revisão${waiting ? `, a partir de ${when(quietAt.toISOString())}` : ''}.`, now, {
+      baseline,
+      reference,
+      answers: true,
+      retryAt: waiting ? quietAt.toISOString() : null,
+    });
+  }
   const focus = scope.incremental ? ` A revisão foca no que mudou desde ${scope.baseline!.label}.` : '';
   if (reference && reference.sha !== head)
     return result(

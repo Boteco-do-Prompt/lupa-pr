@@ -3,6 +3,7 @@ import { z } from 'zod';
 import {
   replyVerdicts,
   severities,
+  type AgentReply,
   type AgentReview,
   type CheckFailureMode,
   type CheckRun,
@@ -43,21 +44,25 @@ export const reviewJsonSchema = {
   },
 } as const;
 
+const repliesJsonSchema = {
+  type: 'array',
+  items: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['index', 'message', 'verdict'],
+    properties: { index: { type: 'integer' }, message: { type: 'string' }, verdict: { type: 'string', enum: [...replyVerdicts] } },
+  },
+};
+
+export const answersJsonSchema = { type: 'object', additionalProperties: false, required: ['replies'], properties: { replies: repliesJsonSchema } };
+
 export function reviewSchemaFor(answers: number): Record<string, unknown> {
   if (!answers) return reviewJsonSchema;
   return {
     ...reviewJsonSchema,
     required: ['replies', ...reviewJsonSchema.required],
     properties: {
-      replies: {
-        type: 'array',
-        items: {
-          type: 'object',
-          additionalProperties: false,
-          required: ['index', 'message', 'verdict'],
-          properties: { index: { type: 'integer' }, message: { type: 'string' }, verdict: { type: 'string', enum: [...replyVerdicts] } },
-        },
-      },
+      replies: repliesJsonSchema,
       ...reviewJsonSchema.properties,
     },
   };
@@ -107,11 +112,19 @@ export function parseAgentReview(value: unknown, focusSlugs?: readonly string[])
     const focus = result.data.focus && (!focusSlugs || focusSlugs.includes(result.data.focus)) ? result.data.focus : null;
     return [{ ...result.data, focus }];
   });
-  const replies = (parsed.replies ?? []).flatMap((item) => {
+  return { summary: parsed.summary, findings, replies: validReplies(parsed.replies ?? []) };
+}
+
+function validReplies(items: readonly unknown[]): AgentReply[] {
+  return items.flatMap((item) => {
     const result = replySchema.safeParse(item);
     return result.success ? [result.data] : [];
   });
-  return { summary: parsed.summary, findings, replies };
+}
+
+export function parseAnswers(value: unknown): AgentReply[] {
+  const data = typeof value === 'string' ? JSON.parse(extractJson(value)) : value;
+  return validReplies(z.object({ replies: z.array(z.unknown()).max(100) }).parse(data).replies);
 }
 
 function extractJson(text: string) {

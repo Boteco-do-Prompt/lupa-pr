@@ -1,5 +1,6 @@
 import { isRelevantComment, type RemoteConversation, type RemoteThread } from './context.ts';
 import { fingerprint, isAutomaticComment, severityLabel } from './review.ts';
+import { count } from './text.ts';
 import { severities, type AgentReply, type PreparedFinding, type ReplyVerdict, type Severity, type ThreadReply } from './types.ts';
 
 export type PostedFinding = { path: string; title: string; severity: string; dismissed: string | null };
@@ -16,6 +17,8 @@ export type AnsweredThread = {
   opening: string;
   exchange: { author: string; body: string }[];
   rebuttals: number;
+  answerId: number;
+  answeredAt: string;
 };
 
 const MAX_ANSWERED_THREADS = 15;
@@ -79,10 +82,29 @@ export function answeredThreads(conversation: RemoteConversation, pullAuthor: st
           ...published,
           exchange: exchange.slice(-MAX_EXCHANGE).map(({ author, body }) => ({ author, body })),
           rebuttals: exchange.filter((c) => automatic(c) && opensWith(c.body, replyLabel.insisted)).length,
+          answerId: last.id,
+          answeredAt: last.at,
         },
       ];
     })
     .slice(-MAX_ANSWERED_THREADS);
+}
+
+export function newAnswers(answers: readonly AnsweredThread[], evaluated: ReadonlySet<number>) {
+  return answers.filter((a) => !a.resolved && a.rebuttals < MAX_REBUTTALS && !evaluated.has(a.answerId));
+}
+
+export function repliesSummary(replies: readonly ThreadReply[]) {
+  const parts = ([
+    ['accepted', 'motivo aceito', 'motivos aceitos'],
+    ['fixed', 'corrigido', 'corrigidos'],
+    ['insisted', 'contestado', 'contestados'],
+    ['waiting', 'à espera de correção', 'à espera de correção'],
+  ] as const).flatMap(([verdict, one, many]) => {
+    const n = replies.filter((r) => r.verdict === verdict).length;
+    return n ? [count(n, one, many)] : [];
+  });
+  return `Respostas avaliadas: ${parts.join(', ')}.`;
 }
 
 export function settleReplies(answers: readonly AnsweredThread[], replies: readonly AgentReply[]): ThreadReply[] {
@@ -103,6 +125,7 @@ export function settleReplies(answers: readonly AnsweredThread[], replies: reado
       fingerprint: answer.fingerprint,
       author: last.author,
       answer: last.body.trim().slice(0, 2000),
+      answerId: answer.answerId,
       verdict: silent ? 'waiting' : verdict,
       message: silent || verdict === 'waiting' ? '' : reply!.message,
       stalled,

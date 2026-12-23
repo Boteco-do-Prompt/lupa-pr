@@ -111,6 +111,8 @@ export type Finding = {
   missing: string | null;
 };
 
+export type RoundScope = 'full' | 'incremental' | 'replies';
+
 export const replyVerdicts = ['fixed', 'accepted', 'insisted', 'waiting'] as const;
 export type ReplyVerdict = (typeof replyVerdicts)[number];
 
@@ -135,6 +137,7 @@ export type ThreadReply = {
   fingerprint: string;
   author: string;
   answer: string;
+  answerId: number;
   verdict: ReplyVerdict;
   message: string;
   stalled: boolean;
@@ -176,6 +179,7 @@ export type DiscoverySettings = {
 };
 
 export type Settings = {
+  answerReplies: boolean;
   paused: boolean;
   intervalMinutes: number;
   maxReviewsPerHour: number;
@@ -474,7 +478,7 @@ export type RoundRow = {
   promptId: number | null;
   promptName: string | null;
   trigger: 'auto' | 'manual';
-  scope: 'full' | 'incremental';
+  scope: RoundScope;
   outdated: boolean;
   closed: boolean;
 };

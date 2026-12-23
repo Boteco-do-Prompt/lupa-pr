@@ -53,6 +53,7 @@ const tabFields: Record<Tab, (keyof Settings)[]> = {
     'footer',
     'reviewPrompt',
     'incremental',
+    'answerReplies',
     'instructions',
     'minConfidence',
     'maxComments',
@@ -576,6 +577,16 @@ function RulesTab({ value, update }: { value: Settings; update: Updater<Settings
                 label="Revisar só o que mudou"
                 checked={value.incremental}
                 onChange={(incremental) => update({ incremental })}
+              />
+            </Row>
+            <Row
+              title="Avaliar respostas sem esperar um commit"
+              description="Quando alguém responde a um apontamento, o app espera 10 minutos sem mensagens novas e avalia só a resposta, sem refazer a revisão. Desligado, a resposta entra na próxima revisão."
+            >
+              <Switch
+                label="Avaliar respostas sem esperar um commit"
+                checked={value.answerReplies}
+                onChange={(answerReplies) => update({ answerReplies })}
               />
             </Row>
             <Field

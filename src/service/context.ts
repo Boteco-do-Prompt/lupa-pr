@@ -4,7 +4,7 @@ import { isAutomaticComment, isAutomaticReview } from './review.ts';
 import { count } from './text.ts';
 import type { ProviderId } from './types.ts';
 
-export type RemoteComment = { author: string; association: string; bot: boolean; hidden: boolean; body: string };
+export type RemoteComment = { author: string; association: string; bot: boolean; hidden: boolean; body: string; id: number; at: string };
 export type RemoteThread = { id: string; commentId: number; path: string; line: number | null; resolved: boolean; outdated: boolean; comments: RemoteComment[] };
 export type RemoteIssue = { repo: string; number: number; title: string; body: string };
 export type RemoteCommit = { title: string; body: string; merge: boolean };

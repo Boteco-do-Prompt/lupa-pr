@@ -169,6 +169,8 @@ function Situation({ round, busy, note, dirty, ask, rerun }: { round: RoundDetai
     <Menu key="more" label="Mais ações" className="border border-line bg-card" items={[{ label: 'Revisão completa', icon: ScanSearch, hint: 'Analisa o diff inteiro, sem limitar ao que mudou desde a última revisão.', onSelect: () => rerun(true) }]} />
   );
   const editable = round.status === 'pending' || round.status === 'simulated';
+  const onlyReplies = round.scope === 'replies';
+  const silent = onlyReplies && round.replies.every((r) => r.verdict === 'waiting');
   const view = (): { tone: Tone; title: string; text: ReactNode; actions: ReactNode } => {
     if (editable && round.outdated)
       return {
@@ -181,14 +183,21 @@ function Situation({ round, busy, note, dirty, ask, rerun }: { round: RoundDetai
       return { tone: 'neutral', title: 'A PR foi encerrada', text: 'Ela foi mesclada ou fechada no GitHub depois desta revisão. Normalmente basta descartar.', actions: [discard, publish('secondary')] };
     switch (round.status) {
       case 'pending':
-        return { tone: 'brand', title: 'Pronta para publicar', text: 'Confira a decisão, o resumo e os apontamentos. Ao publicar, a revisão vai para o GitHub em seu nome.', actions: [publish('primary'), discard, full] };
+        return {
+          tone: 'brand',
+          title: 'Pronta para publicar',
+          text: onlyReplies
+            ? 'Confira o que responder em cada conversa. Ao publicar, as respostas vão para o GitHub em seu nome, com uma revisão nova só se a decisão mudar.'
+            : 'Confira a decisão, o resumo e os apontamentos. Ao publicar, a revisão vai para o GitHub em seu nome.',
+          actions: [publish('primary'), discard, full],
+        };
       case 'simulated':
         return { tone: 'neutral', title: 'Simulação: nada foi publicado', text: 'Se o resultado estiver bom, você ainda pode publicar esta rodada.', actions: [publish('secondary'), discard, full] };
       case 'published':
         return {
           tone: 'ok',
-          title: `Publicada no GitHub ${relative(round.publishedAt)}`,
-          text: null,
+          title: silent ? 'Nada foi enviado' : `Publicada no GitHub ${relative(round.publishedAt)}`,
+          text: silent ? 'As respostas não traziam um motivo a avaliar, como em “vou corrigir”. Os apontamentos continuam valendo.' : null,
           actions: [
             round.githubUrl && (
               <Button key="github" onClick={() => api.openUrl(round.githubUrl!)}>
@@ -305,7 +314,11 @@ function Execution({ round }: { round: RoundDetail }) {
             { label: 'Commit', value: <code className="text-xs">{sha(round.headSha)}</code> },
             {
               label: 'Escopo',
-              value: round.scope === 'incremental' ? `Incremental: ${count(round.scopeFiles.length, 'arquivo mudou', 'arquivos mudaram')} desde ${sha(round.baseSha)}` : 'Completa: o diff inteiro da PR',
+              value: {
+                full: 'Completa: o diff inteiro da PR',
+                incremental: `Incremental: ${count(round.scopeFiles.length, 'arquivo mudou', 'arquivos mudaram')} desde ${sha(round.baseSha)}`,
+                replies: 'Só as respostas aos apontamentos: o código não mudou',
+              }[round.scope],
             },
             !!round.promptName && {
               label: 'Prompt',

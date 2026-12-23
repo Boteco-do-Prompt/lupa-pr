@@ -37,6 +37,7 @@ import {
   type RoundDetail,
   type RoundEdits,
   type RoundRow,
+  type RoundScope,
   type RoundStatus,
   type RoundStep,
   type Settings,
@@ -104,6 +105,9 @@ export type PullFacts = {
   settledSha: string | null;
   sources: DiscoverySource[];
   eligibility: EligibilityCode | null;
+  updatedAt: string | null;
+  answeredAt: string | null;
+  answersCheckedAt: string | null;
 };
 
 export type BaselineRecord = { kind: 'github' | 'app'; sha: string; at: string; state: string | null; roundId: number | null };
@@ -248,6 +252,9 @@ export class Store extends Database {
       settledSha: str(row.settled_sha),
       sources: json(row.sources, []),
       eligibility: (str(row.eligibility) as EligibilityCode | null) ?? null,
+      updatedAt: str(row.remote_updated_at),
+      answeredAt: str(row.answered_at),
+      answersCheckedAt: str(row.answers_checked_at),
     };
   }
 
@@ -280,6 +287,16 @@ export class Store extends Database {
 
   setSkipSha(key: string, sha: string | null) {
     this.run('update prs set skip_sha = ? where key = ?', sha, key);
+  }
+
+  setAnswered(key: string, answeredAt: string | null, checkedAt: string | null) {
+    this.run('update prs set answered_at = ?, answers_checked_at = ? where key = ?', answeredAt, checkedAt, key);
+  }
+
+  evaluatedAnswers(key: string) {
+    return new Set(
+      this.all(`select json_extract(value, '$.answerId') as id from rounds r, json_each(r.replies) where r.pr_key = ? and r.status in ${REVIEWED}`, key).map((r) => Number(r.id)),
+    );
   }
 
   setEligibility(key: string, value: Eligibility, baseline: BaselineRecord | null) {
@@ -541,7 +558,7 @@ export class Store extends Database {
     this.run(`update rounds set steps = json_insert(steps, '$[#]', json_object('at', ?, 'label', ?)) where id = ?`, this.iso(), label.slice(0, 300), id);
   }
 
-  setRoundScope(id: number, scope: 'full' | 'incremental', baseSha: string | null, files: string[]) {
+  setRoundScope(id: number, scope: RoundScope, baseSha: string | null, files: string[]) {
     this.run('update rounds set scope = ?, base_sha = ?, scope_files = ? where id = ?', scope, baseSha, JSON.stringify(files.slice(0, 500)), id);
   }
 
@@ -597,6 +614,7 @@ export class Store extends Database {
           `update rounds set status = 'discarded', notes = json_insert(notes, '$[#]', ?) where pr_key = ? and id < ? and status = 'pending'`,
           'Descartada automaticamente: uma rodada mais nova desta PR terminou.', String(current.pr_key), id,
         );
+      if (current) this.run('update prs set answered_at = null where key = ?', String(current.pr_key));
       this.addFindings(id, data.findings);
       if (data.status === 'published') this.recordPosted(id);
       this.db.exec('commit');
@@ -707,7 +725,7 @@ export class Store extends Database {
       promptId: row.prompt_id === null || row.prompt_id === undefined ? null : Number(row.prompt_id),
       promptName: str(row.prompt_name),
       trigger: row.trigger === 'manual' ? 'manual' : 'auto',
-      scope: row.scope === 'incremental' ? 'incremental' : 'full',
+      scope: row.scope === 'incremental' || row.scope === 'replies' ? row.scope : 'full',
       outdated: (row.status === 'pending' || row.status === 'simulated') && String(row.head_sha) !== String(row.current_sha),
       closed: row.pr_open === 0,
     };

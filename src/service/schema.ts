@@ -154,6 +154,10 @@ export const MIGRATIONS: string[] = [
     select r.pr_key, f.fingerprint, f.path, f.title, f.severity, f.focus, 'open', coalesce(r.published_at, r.started_at)
     from findings f join rounds r on r.id = f.round_id where r.status = 'published' order by r.id;
   `,
+  `
+  alter table prs add column answered_at text;
+  alter table prs add column answers_checked_at text;
+  `,
 ];
 
 export const RESEED_SQL = `

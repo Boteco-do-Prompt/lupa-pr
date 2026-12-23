@@ -75,6 +75,7 @@ const input = (over: Partial<EligibilityInput> = {}): EligibilityInput => ({
   rounds: [],
   reviews: [],
   change: undefined,
+  answeredAt: null,
   ...over,
 });
 

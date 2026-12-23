@@ -51,6 +51,7 @@ flowchart LR
   - `Findings.tsx`, `PrCell.tsx`, `Status.tsx` e `OrderButtons.tsx` mostram apontamentos, a identificação da PR, os selos e a ordem do mesmo jeito em todas as telas;
   - `pullActions.tsx` concentra as ações por PR (menu da linha e lote), com confirmação nas destrutivas, usadas em Pull requests, PR e Fila;
   - `pages/` tem uma tela por contexto.
+- `tests/evals/` — avaliações com um agente de verdade (ver Avaliações).
 - `tests/` — testes `node:test` offline, com `gh` e agentes falsos. `tests/hub.ts` simula o GitHub (PRs, commits, diffs, revisões e buscas) e o relógio, para os cenários de ponta a ponta em `tests/lifecycle.test.ts`; as regras puras ficam em `tests/rules.test.ts`, os agentes, provedores e modelos em `tests/agents.test.ts` e as listas, filtros e sugestões em `tests/listing.test.ts`.
 - `docs/` — este documento e os guias de quem usa o app: `instalacao.md`, `uso-diario.md`, `configuracao.md`, `agentes-e-prompts.md` e `problemas-comuns.md`. O `README.md` traz só o fluxo principal e aponta para eles. As imagens ficam em `docs/imagens/` (ver Imagens dos guias).
 - `assets/` — o mascote (uma lupa com rosto) em SVG: `logo.svg` e uma expressão por estado do serviço em `tray/` (feliz, examinando, dormindo, sonolenta, tonta e triste). `tools/icons.mjs` gera os PNG da bandeja e do pacote; a interface usa os mesmos SVG no indicador de estado e nas tabelas vazias.
@@ -141,7 +142,7 @@ As rodadas também guardam:
 
 Cada apontamento guarda o `focus` que o agente indicou.
 
-A migração 8 cria as colunas `findings.missing`, `rounds.replies` e `posted.dismissed`. A migração 9 cria `outcomes` e `findings.edited`, e registra como `open` os apontamentos já publicados.
+A migração 8 cria as colunas `findings.missing`, `rounds.replies` e `posted.dismissed`. A migração 9 cria `outcomes` e `findings.edited`, e registra como `open` os apontamentos já publicados. A migração 10 cria `prs.answered_at` e `prs.answers_checked_at`.
 
 A migração 7 acrescenta o foco `language` no fim da lista de quem já usava o app, sem mexer na ordem nem nos focos existentes.
 
@@ -212,7 +213,7 @@ Uma PR que descumpre uma regra da issue ou deixa de validar algo não pode ser a
 
 ## Respostas aos apontamentos
 
-Quando alguém responde a um comentário do app, a rodada seguinte avalia o motivo. `answeredThreads` escolhe as conversas: o primeiro comentário é um apontamento do app feito pela conta conectada, e o último comentário válido é de uma pessoa (com os filtros da conversa). Até 15 por rodada, com as 6 últimas mensagens de cada uma.
+Quando alguém responde a um comentário do app, o motivo é avaliado: na rodada do próximo commit ou, sem commit novo, numa rodada só para isso. `answeredThreads` escolhe as conversas: o primeiro comentário é um apontamento do app feito pela conta conectada, e o último comentário válido é de uma pessoa (com os filtros da conversa). Até 15 por rodada, com as 6 últimas mensagens de cada uma.
 
 O agente devolve um item em `replies` por conversa, com a mensagem antes do veredito:
 
@@ -232,8 +233,23 @@ Decisões:
 - **As respostas do app são reconhecidas pela primeira linha** (`replyLabel`), então ele não avalia a própria resposta. Mudar esses textos faz o app deixar de reconhecer as antigas.
 - **Conversa que alguém já resolveu não recebe comentário** se o motivo for aceito ou o problema estiver corrigido.
 - **O envio vem depois da revisão.** A resposta usa `POST repos/{repo}/pulls/{n}/comments/{id}/replies`, e a resolução, a mutação `resolveReviewThread`, que o GitHub pode recusar a quem não tem permissão. Uma falha não desfaz a publicação: vai para o registro e para a tela da rodada, e uma resposta não enviada é avaliada de novo na rodada seguinte.
-- **Uma resposta sozinha não dispara rodada.** Ela gastaria cota a cada "ok". A avaliação acontece no próximo commit ou em "Revisar agora".
 - **Apontamento publicado só no corpo da revisão não tem conversa**, então a resposta a ele entra apenas como contexto.
+
+### Resposta sem commit novo
+
+Com `answerReplies` ligado (o padrão), uma resposta num commit já revisado inicia uma rodada de escopo `replies`, que avalia só as respostas:
+
+1. Responder numa conversa muda o `updated_at` da PR. Na sincronização, `noticeAnswers` lê a conversa quando esse valor é diferente do último conferido (`prs.answers_checked_at`), se a última rodada do commit foi publicada. O horário da última resposta ainda não avaliada fica em `prs.answered_at`.
+2. A PR volta a ser elegível depois de 10 minutos sem resposta nova (`ANSWER_QUIET_MS`), para o app não entrar no meio de uma conversa nem gastar uma chamada por mensagem.
+3. O prompt (`buildAnswersPrompt`) leva o diff, o contexto e as respostas, sem focos nem regras de apontamento. Nas avaliações, gastou cerca de um terço dos tokens de uma revisão inteira.
+4. Os apontamentos da rodada anterior continuam, menos os encerrados.
+
+- **A decisão só fica mais branda.** Se um motivo é aceito, ela é recalculada, mas nunca endurece: o código é o mesmo que já foi revisado. Se a sua última revisão no GitHub foi feita à mão, a decisão não muda.
+- **Uma revisão nova só vai para o GitHub se a decisão mudar.** Senão, vão apenas as respostas.
+- **Se nenhuma resposta traz um motivo**, nada é enviado e a rodada não fica pendente.
+- **Cada resposta é avaliada uma vez.** `answerId` guarda a última mensagem lida de cada conversa. Com uma rodada pendente, as respostas novas esperam a publicação ou o descarte.
+- **Não entram:** conversas resolvidas, impasses (dois contra-argumentos) e PRs ignoradas ou com a revisão automática desligada.
+- Os checks em andamento não seguram essa rodada, e ela conta para o limite por hora.
 
 ## Resultados
 
@@ -282,7 +298,7 @@ Uma PR encontrada por vários critérios entra uma vez só, com todas as origens
 3. pedido manual → elegível, mesmo fora dos critérios automáticos (PR ignorada, fechada ou em revisão é recusada antes, em `requestManual`);
 4. ignorada → `ignored`;
 5. revisão automática desligada → `disabled`;
-6. o app já analisou este commit → `reviewed` (publicada) ou `analyzed` (pendente, simulada ou descartada);
+6. o app já analisou este commit → `reviewed` (publicada) ou `analyzed` (pendente, simulada ou descartada), a menos que haja resposta nova a avaliar (ver Resposta sem commit novo);
 7. você já revisou este commit no GitHub → `reviewed`;
 8. repositório fora do escopo → `out-of-scope`;
 9. fora dos filtros (organização ou repositório, rascunho, labels, autores) → `draft` ou `filtered`;
@@ -465,7 +481,21 @@ Os textos seguem práticas de ferramentas abertas de revisão: o plugin `code-re
 
 Com os focos padrão ligados e um diff em TypeScript, o prompt tem cerca de 30 mil caracteres antes do diff e do contexto, e 35 mil com todos os focos. "Ver prompt final", na página Prompts, mostra o tamanho exato.
 
-Para avaliar uma mudança nos textos, rode o prompt antigo e o novo no mesmo agente, com PRs de exemplo: uma com problemas plantados e uma tentativa de manipulação na descrição ou na conversa, uma PR limpa (com um import fora do trecho mostrado) e uma revisão incremental com apontamentos anteriores corrigidos, não corrigidos e corrigidos em parte. Compare o que foi achado, as linhas, os falsos positivos, os títulos repetidos e a coerência do resumo com a decisão.
+### Avaliações
+
+Os testes offline não dizem se a revisão é boa. Depois de mudar um prompt, o contexto ou a decisão, rode as avaliações, que passam PRs fictícias pelo app inteiro, com o `gh` simulado e o agente de verdade:
+
+```bash
+npm run eval                                          # todos os casos, com o Claude Code
+npm run eval -- --cases planted,clean --repeat 3      # alguns casos, 3 vezes cada
+npm run eval -- --agent codex --model gpt-6-sol --verbose
+```
+
+Cada caso em `tests/evals/cases.ts` tem um objetivo e o que se espera: decisão, apontamentos obrigatórios, o que falta, assuntos que não podem voltar e o veredito das respostas. As PRs são montadas a partir de `tests/evals/fixtures/`: `base` é o projeto antes, e cada outra pasta traz só os arquivos que a PR muda.
+
+- O comando mostra o resultado de cada caso ao lado do anterior, guardado em `.evals/` (fora do git), e termina com erro se algum caso falhar.
+- Um modelo varia de uma execução para outra. Antes de concluir que uma mudança piorou ou melhorou, repita com `--repeat 3`.
+- Gasta a cota do agente: cerca de 30 mil tokens por caso. Por isso não roda no CI. Um teste offline confere se os casos montam uma PR válida e se a nota funciona.
 
 ## Imagens dos guias
 

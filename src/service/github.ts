@@ -154,8 +154,8 @@ const blobsSchema = z.object({
   repository: z.record(z.string(), z.object({ isBinary: z.boolean().nullable().optional(), text: z.string().nullable().optional() }).nullable()),
 });
 
-function remoteComment(c: z.infer<typeof commentFields>) {
-  return { author: c.author?.login ?? 'conta excluída', association: c.authorAssociation, bot: c.author?.__typename === 'Bot', hidden: c.isMinimized, body: c.body };
+function remoteComment(c: z.infer<typeof commentFields> & { fullDatabaseId?: number }) {
+  return { author: c.author?.login ?? 'conta excluída', association: c.authorAssociation, bot: c.author?.__typename === 'Bot', hidden: c.isMinimized, body: c.body, id: c.fullDatabaseId ?? 0, at: c.createdAt };
 }
 
 export function checkRunBucket(status: string, conclusion: string | null | undefined): CheckBucket {

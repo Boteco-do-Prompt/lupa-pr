@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { AgentRegistry } from './agent-registry.ts';
 import { createExecutor, detectProviders, redact, type AgentExecutor, type Fetch } from './agents.ts';
 import { authorAllowed, discoveryQueries, discoverySummary, excludedBy, FOLLOW_UP_DAYS, mergeHits, type SearchHit } from './discovery.ts';
-import { evaluateEligibility, latestBaseline, latestReference, needsFollowUp, type Baseline, type EligibilityInput, type EligibilityResult } from './eligibility.ts';
+import { awaitsAnswers, evaluateEligibility, latestBaseline, latestReference, needsFollowUp, type Baseline, type EligibilityInput, type EligibilityResult } from './eligibility.ts';
 import { checkRepo, GitHub, GitHubError, isFatal, parsePullUrl, type PullRef } from './github.ts';
 import { startGithubLogin, type LoginFlow } from './login.ts';
 import { loadShellPath, type Runner } from './process.ts';
@@ -822,6 +822,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       try {
         if (followOnly || this.store.needsRefresh(key, hit?.updatedAt ?? null, REFRESH_MAX_AGE_MS)) await this.refreshPull({ repo, number }, login, hit?.updatedAt);
         else if (hit) this.store.touchFromHit(hit);
+        if (settings.answerReplies) await this.noticeAnswers(key);
       } catch (error) {
         if (isFatal(error)) throw error;
         found.delete(key);
@@ -842,6 +843,18 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     }
     await this.recheckUnmatched(login);
     this.status = { ...this.status, unselectedPending: [...unselected].map(([repo, count]) => ({ repo, count })) };
+  }
+
+  private async noticeAnswers(key: string) {
+    const facts = this.store.facts(key);
+    if (!facts?.open || facts.ignored || facts.disabled || facts.updatedAt === facts.answersCheckedAt) return;
+    if (!awaitsAnswers(facts.headSha, this.store.roundFacts(key)) || !this.store.postedFindings(key).size) return;
+    try {
+      this.store.setAnswered(key, await this.rounds.newestAnswer(facts), facts.updatedAt);
+    } catch (error) {
+      if (isFatal(error)) throw error;
+      this.store.log('warn', `${key}: não foi possível ler as respostas aos apontamentos (${errorText(error)}). A próxima verificação tenta de novo.`);
+    }
   }
 
   private async recheckUnmatched(login: string) {
@@ -930,6 +943,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       rounds,
       reviews,
       change: undefined,
+      answeredAt: global.answerReplies ? facts.answeredAt : null,
     };
     const baseline = latestBaseline(reviews, rounds);
     const reference = latestReference(reviews, rounds);
@@ -956,7 +970,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
         manual: entry?.manual,
         full: entry?.full,
         notBefore: entry?.manual ? entry.notBefore : result.retryAt,
-        note: result.retryAt && !entry?.manual ? 'Nova tentativa depois de uma falha' : undefined,
+        note: result.retryAt && !entry?.manual ? (result.answers ? 'Resposta nova: esperando a conversa parar' : 'Nova tentativa depois de uma falha') : undefined,
       });
     } else if (entry && !entry.manual) {
       this.store.dequeue(facts.key);
@@ -1025,7 +1039,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     if (settings.checks.enabled) {
       checks = await this.loadChecks(pull, settings);
       const pending = checks ? checkSummary(checks).pending : [];
-      if (!entry.manual && settings.checks.waitPending && pending.length) {
+      if (!entry.manual && !result.answers && settings.checks.waitPending && pending.length) {
         const now = this.now().getTime();
         const since = entry.checksSince && entry.headSha === pull.headSha ? Date.parse(entry.checksSince) : now;
         if (now - since < settings.checks.maxWaitMinutes * 60_000) {
@@ -1045,13 +1059,9 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     this.current = { key, controller };
     this.store.markQueueStarted(key, true);
     try {
-      await this.rounds.review(pull, settings, own, overrides, checks, {
-        manual: entry.manual,
-        full: entry.full,
-        baseline: result.baseline,
-        incremental: result.incremental && !entry.full,
-        signal: controller.signal,
-      });
+      const plan = { manual: entry.manual, full: entry.full, baseline: result.baseline, incremental: result.incremental && !entry.full, signal: controller.signal };
+      if (result.answers) await this.rounds.evaluateAnswers(pull, settings, own, checks, plan);
+      else await this.rounds.review(pull, settings, own, overrides, checks, plan);
     } finally {
       this.current = undefined;
       const interrupted = controller.signal.reason === INTERRUPTED_BY_QUIT && this.store.roundFacts(key).at(-1)?.status === 'cancelled';
