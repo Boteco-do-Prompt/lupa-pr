@@ -27,6 +27,7 @@ Abra a revisão por **Pendentes de você** ou pelo botão **Conferir e publicar*
 - **Decisão:** aprovar, pedir mudanças ou comentar. O app sugere, e você pode trocar.
 - **Resumo:** o texto que abre a revisão no GitHub. Edite à vontade.
 - **Apontamentos:** cada um vira um comentário na linha indicada. No menu **...** de cada linha, use **Editar** ou **Remover**.
+- **Falta:** aparece no apontamento quando a PR descumpre uma regra da issue ou deixa de validar algo. Esses sempre pedem mudanças e abrem a revisão na lista **O que falta**. Se não concordar, apague o campo em **Editar**.
 - **Texto que vai para o GitHub**, no fim da página, mostra o corpo exato da revisão.
 
 Depois, escolha:
@@ -41,7 +42,7 @@ Em **Pendentes de você** também dá para marcar várias e publicar ou descarta
 | Severidade | O que é | Efeito na decisão |
 | --- | --- | --- |
 | **Bloqueante** | Um problema que não deveria ser mesclado | Pedir mudanças |
-| **Importante** | Vale corrigir, mas não impede | Nenhum, a menos que você mude a regra |
+| **Importante** | Vale corrigir, mas não impede | Nenhum, a menos que falte uma regra ou validação, ou que você mude a regra |
 | **Menor** | Melhoria pequena | Nenhum |
 | **Detalhe** | Estilo e preferência | Só aparece se você ligar **Aceitar detalhes** |
 
@@ -56,6 +57,23 @@ Você pediu mudanças e o autor corrigiu? O app percebe sozinho e faz uma **nova
 - Rebase, merge da base, commit vazio e revert não disparam revisão, porque o código da PR não mudou.
 - O app reconhece as revisões que você fez à mão no GitHub e parte delas.
 - Depois que você aprova, ele para. A PR só volta se alguém pedir a sua revisão de novo.
+
+## Quando o autor responde com um motivo
+
+O autor respondeu ao comentário em vez de mudar o código? Na próxima rodada, o app lê o motivo e avalia:
+
+| Avaliação | O que acontece ao publicar |
+| --- | --- |
+| **Motivo aceito** | Responde que vai desconsiderar, marca a conversa como resolvida e não aponta de novo |
+| **Corrigido** | Responde e marca como resolvida |
+| **Ainda vale** | Responde com um contra-argumento, e o apontamento continua pendente |
+| **Sem resposta** | Não comenta nada. É o caso de "vou corrigir", que não traz um motivo |
+
+Tudo aparece em **Respostas aos apontamentos**, na tela da rodada. Em **Editar**, você troca a avaliação e o texto antes de publicar. Confira a **Decisão** depois: ela não muda sozinha.
+
+- Só uma resposta, sem commit, não inicia uma rodada. Use **Revisar agora** na página da PR.
+- O app contra-argumenta no máximo duas vezes por conversa. Depois, a decisão é sua.
+- Com **Publicar direto**, as respostas também vão sem você ver.
 
 ## A lista de PRs
 

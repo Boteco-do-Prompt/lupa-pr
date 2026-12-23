@@ -3,7 +3,9 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import type { Snapshot } from './diff.ts';
 import type { SearchHit } from './discovery.ts';
 import { isFormalReview, type RoundFact } from './eligibility.ts';
-import { builtinFocusSql } from './focuses.ts';
+import { addBuiltinFocusSql, builtinFocusSql } from './focuses.ts';
+import { LANGUAGE_FOCUS } from './languages.ts';
+import type { PostedFinding } from './replies.ts';
 import { LEGACY_SETTING_KEYS, normalizeOverrides, normalizeSettings, slugify } from './settings.ts';
 import { hiddenSituations, pullSituations, storageGroups } from './types.ts';
 import type {
@@ -37,6 +39,7 @@ import type {
   RepoOverrides,
   RepoRow,
   RoundDetail,
+  RoundEdits,
   RoundRow,
   RoundStatus,
   RoundStep,
@@ -44,6 +47,7 @@ import type {
   Severity,
   StorageGroup,
   Suggestions,
+  ThreadReply,
 } from './types.ts';
 
 const BASE_SCHEMA = `
@@ -181,6 +185,12 @@ const MIGRATIONS: string[] = [
   create index if not exists rounds_github_review on rounds(github_review_id);
   update prompts set description = (select f.description from focuses f where f.id = prompts.focus_id)
     where builtin like 'focus:%' and description like 'Verificações padrão do foco %' and focus_id in (select id from focuses);
+  `,
+  addBuiltinFocusSql(LANGUAGE_FOCUS),
+  `
+  alter table findings add column missing text;
+  alter table rounds add column replies text not null default '[]';
+  alter table posted add column dismissed text;
   `,
 ];
 
@@ -772,10 +782,36 @@ export class Store {
   }
 
   postedFindings(key: string) {
-    const map = new Map<string, { path: string; title: string; severity: string }>();
-    for (const r of this.all('select fingerprint, path, title, severity from posted where pr_key = ?', key))
-      map.set(String(r.fingerprint), { path: String(r.path), title: String(r.title), severity: String(r.severity) });
+    const map = new Map<string, PostedFinding>();
+    for (const r of this.all('select fingerprint, path, title, severity, dismissed from posted where pr_key = ?', key))
+      map.set(String(r.fingerprint), { path: String(r.path), title: String(r.title), severity: String(r.severity), dismissed: str(r.dismissed) });
     return map;
+  }
+
+  publishedFinding(key: string, fingerprint: string): FindingRow | null {
+    const row = this.get(
+      `select f.* from findings f join rounds r on r.id = f.round_id where r.pr_key = ? and r.status = 'published' and f.fingerprint = ? order by f.id desc limit 1`,
+      key, fingerprint,
+    );
+    return row ? this.toFinding(row) : null;
+  }
+
+  recordReplies(roundId: number, replies: ThreadReply[]) {
+    const key = String(this.get('select pr_key from rounds where id = ?', roundId)!.pr_key);
+    this.transaction(() => {
+      this.run('update rounds set replies = ? where id = ?', JSON.stringify(replies), roundId);
+      for (const r of replies) {
+        if (!r.outcome || r.outcome === 'failed') continue;
+        if (r.verdict === 'fixed') this.run('delete from posted where pr_key = ? and fingerprint = ?', key, r.fingerprint);
+        if (r.verdict === 'insisted') this.run('update posted set dismissed = null where pr_key = ? and fingerprint = ?', key, r.fingerprint);
+        if (r.verdict === 'accepted')
+          this.run(
+            `insert into posted(pr_key, fingerprint, path, title, severity, dismissed) values (?, ?, ?, ?, ?, ?)
+             on conflict(pr_key, fingerprint) do update set dismissed = excluded.dismissed`,
+            key, r.fingerprint, r.path, r.title, r.severity, r.message || r.answer,
+          );
+      }
+    });
   }
 
   private recordPosted(roundId: number) {
@@ -836,6 +872,7 @@ export class Store {
       checks?: CheckRun[];
       focuses?: { slug: string; name: string }[];
       promptIds?: number[];
+      replies?: ThreadReply[];
     },
   ) {
     const finished = this.iso();
@@ -845,27 +882,31 @@ export class Store {
     try {
       this.run(
         `update rounds set status = ?, decision = ?, summary = ?, body = ?, payload = ?, agent = ?, attempts = ?, notes = ?, error = null,
-           finished_at = ?, duration_ms = ?, published_at = ?, github_url = ?, github_review_id = ?, checks = ?, focuses = ?, prompt_ids = ? where id = ?`,
+           finished_at = ?, duration_ms = ?, published_at = ?, github_url = ?, github_review_id = ?, checks = ?, focuses = ?, prompt_ids = ?, replies = ? where id = ?`,
         data.status, data.decision, data.summary, data.body, data.payload, data.agent, JSON.stringify(data.attempts), JSON.stringify(data.notes),
         finished, Date.parse(finished) - Date.parse(started), data.status === 'published' ? finished : null, data.githubUrl ?? null, data.githubReviewId ?? null,
-        JSON.stringify(data.checks ?? []), JSON.stringify(data.focuses ?? []), JSON.stringify(data.promptIds ?? []), id,
+        JSON.stringify(data.checks ?? []), JSON.stringify(data.focuses ?? []), JSON.stringify(data.promptIds ?? []), JSON.stringify(data.replies ?? []), id,
       );
       if (current)
         this.run(
           `update rounds set status = 'discarded', notes = json_insert(notes, '$[#]', ?) where pr_key = ? and id < ? and status = 'pending'`,
           'Descartada automaticamente: uma rodada mais nova desta PR terminou.', String(current.pr_key), id,
         );
-      const insert = this.db.prepare(
-        'insert into findings(round_id, fingerprint, path, line, severity, title, body, suggestion, confidence, inline, repeated, focus) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      );
-      for (const f of data.findings)
-        insert.run(id, f.fingerprint, f.path, f.line, f.severity, f.title, f.body, f.suggestion, f.confidence, f.inline ? 1 : 0, f.repeated ? 1 : 0, f.focus);
+      this.addFindings(id, data.findings);
       if (data.status === 'published') this.recordPosted(id);
       this.db.exec('commit');
     } catch (error) {
       this.db.exec('rollback');
       throw error;
     }
+  }
+
+  addFindings(roundId: number, findings: readonly PreparedFinding[]) {
+    const insert = this.db.prepare(
+      'insert into findings(round_id, fingerprint, path, line, severity, title, body, suggestion, confidence, inline, repeated, focus, missing) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    for (const f of findings)
+      insert.run(roundId, f.fingerprint, f.path, f.line, f.severity, f.title, f.body, f.suggestion, f.confidence, f.inline ? 1 : 0, f.repeated ? 1 : 0, f.focus, f.missing);
   }
 
   setRoundPrompt(id: number, prompt: { id: number; name: string; hash: string }) {
@@ -894,7 +935,7 @@ export class Store {
     this.run('update rounds set status = ? where id = ?', status, id);
   }
 
-  applyEdits(id: number, edits: { summary?: string; decision?: Decision; findings?: { id: number; severity?: Severity; title?: string; body?: string; suggestion?: string | null; remove?: boolean }[] }) {
+  applyEdits(id: number, edits: RoundEdits) {
     this.db.exec('begin');
     try {
       if (edits.summary !== undefined) this.run('update rounds set summary = ? where id = ?', edits.summary.slice(0, 6000), id);
@@ -904,13 +945,21 @@ export class Store {
           this.run('delete from findings where id = ? and round_id = ?', f.id, id);
           continue;
         }
-        const current = this.get('select severity, title, body, suggestion from findings where id = ? and round_id = ?', f.id, id);
+        const current = this.get('select severity, title, body, suggestion, missing from findings where id = ? and round_id = ?', f.id, id);
         if (!current) continue;
         this.run(
-          'update findings set severity = ?, title = ?, body = ?, suggestion = ? where id = ?',
+          'update findings set severity = ?, title = ?, body = ?, suggestion = ?, missing = ? where id = ?',
           f.severity ?? String(current.severity), (f.title ?? String(current.title)).slice(0, 300), (f.body ?? String(current.body)).slice(0, 6000),
-          f.suggestion === undefined ? str(current.suggestion) : f.suggestion, f.id,
+          f.suggestion === undefined ? str(current.suggestion) : f.suggestion, f.missing === undefined ? str(current.missing) : f.missing?.trim().slice(0, 400) || null, f.id,
         );
+      }
+      if (edits.replies?.length) {
+        const changes = new Map(edits.replies.map((r) => [r.threadId, r]));
+        const replies = json<ThreadReply[]>(this.get('select replies from rounds where id = ?', id)?.replies, []).map((r): ThreadReply => {
+          const { verdict = r.verdict, message = r.message } = changes.get(r.threadId) ?? {};
+          return { ...r, verdict, message: verdict === 'waiting' ? '' : message.trim().slice(0, 3000) };
+        });
+        this.run('update rounds set replies = ? where id = ?', JSON.stringify(replies), id);
       }
       this.run('update rounds set edited = 1 where id = ?', id);
       this.db.exec('commit');
@@ -981,6 +1030,7 @@ export class Store {
       scopeFiles: json(row.scope_files, []),
       steps: json<RoundStep[]>(row.steps, []),
       finishedAt: str(row.finished_at),
+      replies: json(row.replies, []),
     };
   }
 
@@ -1002,6 +1052,7 @@ export class Store {
       inline: f.inline === 1,
       repeated: f.repeated === 1,
       focus: str(f.focus),
+      missing: str(f.missing),
     };
   }
 

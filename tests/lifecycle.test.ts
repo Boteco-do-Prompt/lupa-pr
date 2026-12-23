@@ -391,7 +391,7 @@ test('cenário 12: cada escopo de limpeza remove só o que promete', async () =>
     stats = t.store.stats();
     assert.equal(t.store.listLogs({ page: 1, pageSize: 100 }).rows.some((l) => l.message === 'antes'), false, 'o registro anterior some');
     assert.deepEqual([stats.pulls, stats.rounds, stats.queue, stats.posted, stats.repos, stats.githubReviews, stats.snapshots, stats.customPrompts, stats.focuses], [0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    assert.equal(stats.prompts, 17, 'os prompts e focos originais voltam');
+    assert.equal(stats.prompts, 18, 'os prompts e focos originais voltam');
     assert.equal(t.store.settings().paused, true, 'depois de apagar tudo o serviço fica pausado');
     assert.equal(t.service.state().status.state, 'paused');
   } finally {

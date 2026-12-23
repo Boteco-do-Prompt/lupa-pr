@@ -1,0 +1,6 @@
+- `!`, `as` ou `any` logo depois de uma checagem: refine o tipo. Conforme o caso, use união discriminada, `in`, `instanceof`, predicado `x is T` numa função, `this is T` num método de classe (`isPaid(): this is this & { paidAt: Date }`) ou `asserts x is T` numa função que lança erro.
+- Um predicado `x is T` ou `this is T` é uma promessa que o compilador não confere: aponte quando o corpo não verifica tudo o que o tipo afirma. Desde a versão 5.5, funções simples como `(x) => x !== undefined` já têm o predicado inferido.
+- `switch` sobre união sem verificação de exaustividade, quando um caso novo passaria sem erro: retorno obrigatório ou `never` no `default`.
+- `as Tipo` em objeto literal que esconde campo errado ou ausente: `satisfies` (4.9) confere sem alargar o tipo.
+- `as` em dado externo (`JSON.parse`, resposta HTTP, variável de ambiente): receba como `unknown` e valide, com a biblioteca de validação que o projeto já usa.
+- `catch (error)` que supõe `Error`: com `strict`, `error` é `unknown` e precisa de checagem.

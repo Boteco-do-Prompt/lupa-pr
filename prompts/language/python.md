@@ -1,0 +1,7 @@
+- `cast` ou `# type: ignore` logo depois de uma checagem: use `isinstance`, união com `Literal` ou uma função com retorno `TypeGuard` (3.10) ou `TypeIs` (3.13).
+- Dicionário solto com chaves fixas que atravessa funções: `dataclass`, `TypedDict` ou o modelo que o projeto já usa.
+- `match` ou cadeia de `if` sobre `Literal` ou `Enum` sem tratar todos os casos: `assert_never` (3.11) acusa o caso novo.
+- Valor padrão mutável em parâmetro (`def f(itens=[])`), compartilhado entre chamadas.
+- `except` amplo que esconde o erro, ou exceção nova sem `raise ... from erro`, que perde a causa.
+- Arquivo, conexão ou lock aberto sem `with`.
+- Interface por herança só para tipar: `Protocol` descreve o contrato sem acoplar, se o projeto já usa esse estilo.

@@ -1,17 +1,18 @@
 import { Ban, CheckCircle2, CircleX, ExternalLink, Pencil, RefreshCw, ScanSearch, Send, Trash2, XCircle } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
-import { severities, type CheckBucket, type CheckRun, type Decision, type FindingRow, type RoundDetail, type Severity } from '../../service/types.ts';
+import { replyVerdicts, severities, type CheckBucket, type CheckRun, type Decision, type FindingRow, type ReplyVerdict, type RoundDetail, type Severity, type ThreadReply } from '../../service/types.ts';
 import { api } from '../api.ts';
 import { Badge, Button, Card, ConfirmDialog, Disclosure, Facts, Field, inputClass, Loading, LoadError, Menu, Modal, Section, Select, StatusPanel, textareaClass, codeAreaClass, useBusy, useLoad, type Tone } from '../components.tsx';
 import { useAppState, useCrumbs } from '../context.ts';
 import { DataTable } from '../DataTable.tsx';
 import { useDraft } from '../drafts.ts';
 import { AgentText, FindingBody, place } from '../Findings.tsx';
-import { checkBucketText, count, decisionText, duration, options, percent, relative, scopeText, severityText, sha, time, triggerText } from '../format.ts';
+import { checkBucketText, count, decisionText, duration, options, percent, relative, scopeText, severityText, sha, time, triggerText, verdictText } from '../format.ts';
 import { go, href } from '../router.ts';
 import { DecisionBadge, RoundStatusBadge, SeverityBadge } from '../Status.tsx';
 
 const checkOrder: Record<CheckBucket, number> = { fail: 0, cancel: 1, pending: 2, pass: 3, skip: 4 };
+const verdictTone: Record<ReplyVerdict, Tone> = { accepted: 'ok', fixed: 'ok', insisted: 'warn', waiting: 'neutral' };
 const checkTone: Record<CheckBucket, Tone> = { fail: 'bad', cancel: 'warn', pending: 'warn', pass: 'ok', skip: 'neutral' };
 
 function FindingEditor({ finding, onClose, onSave }: { finding: FindingRow | null; onClose: () => void; onSave: (f: FindingRow) => void }) {
@@ -46,12 +47,100 @@ function FindingEditor({ finding, onClose, onSave }: { finding: FindingRow | nul
           <Field label="Descrição" htmlFor="body">
             <textarea id="body" className={textareaClass} rows={5} value={draft.body} onChange={(e) => setDraft({ ...draft, body: e.target.value })} />
           </Field>
+          <Field label="O que falta" htmlFor="missing" hint="Regra ou validação que a PR precisa cumprir. Entra na lista “O que falta” da revisão. Deixe vazio se não for o caso.">
+            <input id="missing" className={inputClass} maxLength={400} value={draft.missing ?? ''} onChange={(e) => setDraft({ ...draft, missing: e.target.value || null })} />
+          </Field>
           <Field label="Sugestão de código" htmlFor="suggestion" hint="Substitui a linha comentada. Deixe vazio para não sugerir.">
             <textarea id="suggestion" className={codeAreaClass} rows={3} value={draft.suggestion ?? ''} onChange={(e) => setDraft({ ...draft, suggestion: e.target.value || null })} />
           </Field>
         </div>
       )}
     </Modal>
+  );
+}
+
+function ReplyEditor({ reply, onClose, onSave }: { reply: ThreadReply | null; onClose: () => void; onSave: (r: ThreadReply) => void }) {
+  const [draft, setDraft] = useState<ThreadReply | null>(reply);
+  useEffect(() => setDraft(reply), [reply]);
+  return (
+    <Modal
+      open={!!reply}
+      title="Editar resposta"
+      wide
+      onClose={onClose}
+      footer={
+        <>
+          <Button onClick={onClose}>Cancelar</Button>
+          <Button variant="primary" onClick={() => draft && onSave(draft)}>
+            Salvar
+          </Button>
+        </>
+      }
+    >
+      {draft && (
+        <div className="flex flex-col gap-4">
+          <p className="text-sm">
+            <strong className="font-semibold">{draft.author}:</strong> <span className="whitespace-pre-wrap text-muted">{draft.answer}</span>
+          </p>
+          <Field label="Avaliação" htmlFor="verdict" hint="Aceito e corrigido tiram o apontamento da revisão. A decisão não muda sozinha: confira depois de salvar.">
+            <Select<ReplyVerdict> id="verdict" value={draft.verdict} onChange={(verdict) => setDraft({ ...draft, verdict })} options={replyVerdicts.map((v) => ({ value: v, label: verdictText[v] }))} />
+          </Field>
+          {draft.verdict !== 'waiting' && (
+            <Field label="Resposta" htmlFor="message">
+              <textarea id="message" className={textareaClass} rows={5} maxLength={3000} value={draft.message} onChange={(e) => setDraft({ ...draft, message: e.target.value })} />
+            </Field>
+          )}
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+function replyOutcome(reply: ThreadReply, published: boolean) {
+  const closes = reply.verdict === 'accepted' || reply.verdict === 'fixed';
+  if (reply.verdict === 'waiting') return reply.stalled ? 'O app já argumentou duas vezes e não responde mais. Decida você.' : 'Não traz um motivo a avaliar. O apontamento continua pendente.';
+  if (reply.outcome === 'failed') return 'Não foi possível enviar. A próxima rodada avalia de novo.';
+  if (reply.outcome === 'unresolved') return 'Respondida, mas o GitHub não deixou marcar como resolvida.';
+  if (closes && reply.resolved) return 'A conversa já estava resolvida: nada é enviado.';
+  if (reply.outcome === 'sent') return closes ? 'Respondida e marcada como resolvida.' : 'Respondida. O apontamento continua pendente.';
+  if (published) return 'Não foi enviada.';
+  return closes ? 'Ao publicar, o app responde e marca a conversa como resolvida.' : 'Ao publicar, o app responde. O apontamento continua pendente.';
+}
+
+function Replies({ round, editable, onEdit }: { round: RoundDetail; editable: boolean; onEdit: (r: ThreadReply) => void }) {
+  return (
+    <Section title="Respostas aos apontamentos" description="O que responderam aos comentários de revisões anteriores e como o app avaliou cada motivo.">
+      <ul className="flex flex-col">
+        {round.replies.map((r) => (
+          <li key={r.threadId} className="flex items-start gap-3 border-t border-line py-3 first:border-0 first:pt-0 last:pb-0">
+            <div className="flex min-w-0 flex-1 flex-col gap-1.5 text-sm [&>p]:max-w-[90ch]">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge tone={verdictTone[r.verdict]}>{verdictText[r.verdict]}</Badge>
+                <span className="font-medium">
+                  <AgentText text={r.title} />
+                </span>
+              </div>
+              <code className="text-xs break-all text-muted">{place(r)}</code>
+              <p className="whitespace-pre-wrap text-muted">
+                <strong className="font-semibold">{r.author}:</strong> {r.answer}
+              </p>
+              {r.message && (
+                <p className="whitespace-pre-wrap">
+                  <strong className="font-semibold">Resposta do app:</strong> <AgentText text={r.message} />
+                </p>
+              )}
+              <p className="text-xs text-muted">{replyOutcome(r, round.status === 'published')}</p>
+            </div>
+            {editable && (
+              <Button size="sm" variant="ghost" onClick={() => onEdit(r)}>
+                <Pencil className="size-4" />
+                Editar
+              </Button>
+            )}
+          </li>
+        ))}
+      </ul>
+    </Section>
   );
 }
 
@@ -368,11 +457,13 @@ function RoundView({ round }: { round: RoundDetail }) {
   const draft = useDraft('round-' + round.id, { summary: round.summary, decision: round.decision ?? ('COMMENT' as Decision) });
   const [editing, setEditing] = useState<FindingRow | null>(null);
   const [removing, setRemoving] = useState<FindingRow | null>(null);
+  const [answering, setAnswering] = useState<ThreadReply | null>(null);
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
   const { busy, run, note } = useBusy();
   const editable = round.status === 'pending' || round.status === 'simulated';
   const finished = editable || round.status === 'published' || round.status === 'discarded';
   const dirty = editable && draft.dirty;
+  const outgoing = round.replies.filter((r) => r.verdict !== 'waiting' && !(r.resolved && r.verdict !== 'insisted')).length;
   const save = () => api.editRound(round.id, draft.patch).then(draft.settle);
   const act = (action: () => Promise<unknown>, success: string) => {
     setConfirm(null);
@@ -455,6 +546,8 @@ function RoundView({ round }: { round: RoundDetail }) {
         </Section>
       )}
 
+      {finished && round.replies.length > 0 && <Replies round={round} editable={editable} onEdit={setAnswering} />}
+
       {finished && <Findings round={round} editable={editable} onEdit={setEditing} onRemove={setRemoving} />}
 
       <Card className="flex flex-col gap-3 p-5">
@@ -472,7 +565,15 @@ function RoundView({ round }: { round: RoundDetail }) {
         onClose={() => setEditing(null)}
         onSave={(f) => {
           setEditing(null);
-          void run(() => api.editRound(round.id, { findings: [{ id: f.id, severity: f.severity, title: f.title, body: f.body, suggestion: f.suggestion }] }), 'Apontamento atualizado.');
+          void run(() => api.editRound(round.id, { findings: [{ id: f.id, severity: f.severity, title: f.title, body: f.body, suggestion: f.suggestion, missing: f.missing }] }), 'Apontamento atualizado.');
+        }}
+      />
+      <ReplyEditor
+        reply={answering}
+        onClose={() => setAnswering(null)}
+        onSave={({ threadId, verdict, message }) => {
+          setAnswering(null);
+          void run(() => api.editRound(round.id, { replies: [{ threadId, verdict, message }] }), 'Resposta atualizada.');
         }}
       />
       <ConfirmDialog
@@ -501,6 +602,7 @@ function RoundView({ round }: { round: RoundDetail }) {
         }
       >
         Ela vai em seu nome para {round.repo}#{round.number}, com a decisão “{decisionText[draft.value.decision]}” e {count(round.findings, 'apontamento', 'apontamentos')}.
+        {outgoing > 0 && ` Também ${outgoing === 1 ? 'responde 1 conversa' : `responde ${outgoing} conversas`} e resolve as que foram aceitas ou corrigidas.`}
       </ConfirmDialog>
       <ConfirmDialog open={confirm === 'cancel'} danger title="Cancelar esta revisão?" confirmLabel="Cancelar a revisão" onCancel={() => setConfirm(null)} onConfirm={() => act(() => api.cancel(round.prKey), 'Cancelamento pedido.')}>
         O agente é interrompido e nada é publicado. O commit atual só volta à fila com um novo commit ou com “Revisar agora”.

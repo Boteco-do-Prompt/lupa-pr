@@ -6,7 +6,7 @@ Procure:
 - Condições complexas que ficariam claras numa variável ou função com bom nome.
 - Números e textos mágicos repetidos ou com significado não óbvio.
 - Fluxo difícil de seguir: aninhamento profundo, retornos espalhados, estado alterado longe de onde é usado.
-- Inconsistência com as convenções que o próprio diff mostra no restante do código.
+- Inconsistência com as convenções que o restante do arquivo ou do diff mostra.
 
 Não aponte:
 - Formatação, espaçamento, ordem de imports e o que mais um formatador ou linter resolve.

@@ -33,13 +33,16 @@ import { GitHub, GitHubError, checkRepo, parsePullUrl, type PullRef } from './gi
 import { startGithubLogin, type LoginFlow } from './login.ts';
 import { claudeAliases, listModels } from './models.ts';
 import { CancelledError, checkExecutable, isCancelled, loadShellPath, resetShellPath, searchDirs, shellPathState, type Runner } from './process.ts';
-import { buildConfirmPrompt, buildPrompt, defaultPromptBody, MAX_PROMPT_LENGTH, type IncrementalScope } from './prompt.ts';
+import { answeredThreads, closesThread, pendingFinding, replyBody, settleReplies, worthListing, type AnsweredThread } from './replies.ts';
+import { codeSections, contextSummary, filesToRead, intentSections, type RemoteConversation, type ReviewContext } from './context.ts';
+import { buildConfirmPrompt, buildPrompt, defaultPromptBody, MAX_PROMPT_LENGTH, promptForProvider, type IncrementalScope } from './prompt.ts';
 import {
   applyChecks,
   applyConfirmations,
   applyDecisionMode,
-  checkSummary,
+  blockingFindings,
   buildPayload,
+  checkSummary,
   confirmationJsonSchema,
   decide,
   parseAgentReview,
@@ -47,6 +50,7 @@ import {
   payloadWithoutInline,
   prepareFindings,
   reviewJsonSchema,
+  reviewSchemaFor,
   type ReviewPayload,
 } from './review.ts';
 import { effectiveSettings, enabledFocuses, MAX_AGENT_NAME, MAX_AGENTS, MODEL_NAME, nameMatcher, normalizeSettings, reconcileAgents, slugify, withinSchedule } from './settings.ts';
@@ -97,10 +101,12 @@ import {
   type PullRequest,
   type RepoOverrides,
   type RoundDetail,
+  type ReplyOutcome,
   type RoundEdits,
   type ServiceStatus,
   type Settings,
   type SuggestionKind,
+  type ThreadReply,
 } from './types.ts';
 
 const SAMPLE_PULL: PullRequest = {
@@ -138,6 +144,22 @@ const SAMPLE_DIFF = [
   '',
 ].join('\n');
 
+const SAMPLE_CONTEXT: ReviewContext = {
+  intent: [
+    { title: 'Issues que a PR fecha:', unit: ['issue', 'issues'], items: ['- #12: Total do carrinho errado\n  O total deve ser o preço vezes a quantidade.'] },
+    { title: 'Commits da PR:', unit: ['commit', 'commits'], items: ['- fix(carrinho): ajusta o cálculo do total'] },
+    { title: 'Conversa da PR:', unit: ['conversa', 'conversas'], items: ['- src/price.ts:2 (aberta)\n  colega: Faltou um teste para este cálculo?'] },
+  ],
+  code: [
+    { title: 'Configuração do projeto:', unit: ['arquivo de configuração', 'arquivos de configuração'], items: ['--- package.json\n{ "devDependencies": { "typescript": "6.0.3" } }'] },
+    {
+      title: 'Arquivos alterados, como ficam com a PR (o número é a linha no arquivo novo):',
+      unit: ['arquivo alterado', 'arquivos alterados'],
+      items: ['--- src/price.ts\n  1 export function total(unit: number, qty: number) {\n  2   return unit + qty;\n  3 }'],
+    },
+  ],
+};
+
 const SAMPLE_REPO_INSTRUCTIONS = '(conteúdo de AGENTS.md, CLAUDE.md ou .lupa.md da branch alvo, quando existir)';
 const SAMPLE_CHECKS: CheckRun[] = [
   { name: 'build', bucket: 'pass', state: 'success', url: null, ignored: false },
@@ -155,6 +177,7 @@ const SAMPLE_BLOCKER: PreparedFinding = {
   inline: true,
   repeated: false,
   focus: 'bugs',
+  missing: null,
 };
 
 const promptHash = (body: string) => createHash('sha256').update(body).digest('hex').slice(0, 8);
@@ -173,7 +196,6 @@ const MAX_DIFF_CACHE = 5;
 const MAX_ACTION_KEYS = 500;
 const UI_ERROR_REPEAT_MS = 60_000;
 const CYCLE_RETRY_BASE_MS = 30_000;
-const SEVERITY_RANK = { nit: 0, minor: 1, major: 2, blocker: 3 } as const;
 const REVIEW_STATE: Record<Decision, string> = { APPROVE: 'APPROVED', REQUEST_CHANGES: 'CHANGES_REQUESTED', COMMENT: 'COMMENTED' };
 
 const sourceText: Record<string, string> = {
@@ -973,9 +995,20 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     if (!round) throw Error('Rodada não encontrada.');
     if (round.status !== 'pending' && round.status !== 'simulated') throw Error('Só é possível editar uma rodada pendente ou simulada.');
     this.store.applyEdits(id, edits);
+    if (edits.replies?.length) this.alignFindings(id);
     this.rebuild(id);
     this.changed();
     return this.store.round(id);
+  }
+
+  private alignFindings(id: number) {
+    const { replies, prKey: key } = this.store.round(id)!;
+    const findings = this.store.findings(id);
+    for (const reply of replies) {
+      const own = findings.filter((f) => f.fingerprint === reply.fingerprint);
+      if (closesThread(reply)) this.store.applyEdits(id, { findings: own.map((f) => ({ id: f.id, remove: true })) });
+      else if (reply.verdict === 'insisted' && !own.length) this.store.addFindings(id, [pendingFinding(reply, this.store.publishedFinding(key, reply.fingerprint))]);
+    }
   }
 
   private rebuild(id: number) {
@@ -989,6 +1022,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       footer: this.store.settings().footer,
       focusNames: Object.fromEntries(round.focuses.map((f) => [f.slug, f.name])),
       checks: round.checks,
+      replies: round.replies.filter(worthListing),
     });
     this.store.setRoundContent(id, payload.body, JSON.stringify(payload));
     return payload;
@@ -1016,6 +1050,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     const sent = await this.submit(ref, payload);
     this.store.markPublished(id, sent.url, sent.payload.body, JSON.stringify(sent.payload), sent.id);
     this.store.addGithubReview(round.prKey, { id: sent.id, state: REVIEW_STATE[sent.payload.event], commitId: round.headSha, submittedAt: this.now().toISOString(), hasBody: true });
+    await this.sendReplies(id, ref);
     this.store.log('info', `Rodada publicada em ${round.prKey}`);
     await this.evaluate(round.prKey, { network: false });
     this.changed();
@@ -1257,6 +1292,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
         focuses: plan.sections,
         allowNits: settings.allowNits,
         checks: settings.checks.enabled ? SAMPLE_CHECKS : undefined,
+        context: SAMPLE_CONTEXT,
       },
       base.body,
     );
@@ -1266,7 +1302,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
   private samplePrompt(kind: PromptKind, body: string, target?: { promptId?: number; focusId?: number }) {
     const settings = this.store.settings();
     if (kind === 'confirm')
-      return { prompt: buildConfirmPrompt({ pull: SAMPLE_PULL, diff: SAMPLE_DIFF, blocking: [SAMPLE_BLOCKER], repositoryInstructions: SAMPLE_REPO_INSTRUCTIONS }, body), slugs: [] as string[] };
+      return { prompt: buildConfirmPrompt({ pull: SAMPLE_PULL, diff: SAMPLE_DIFF, blocking: [SAMPLE_BLOCKER], repositoryInstructions: SAMPLE_REPO_INSTRUCTIONS, context: SAMPLE_CONTEXT }, body), slugs: [] as string[] };
     const focusId = kind === 'focus' ? (target?.focusId ?? (target?.promptId ? this.store.prompt(target.promptId)?.focusId : undefined)) : undefined;
     if (kind === 'focus' && !focusId) throw new Error('Escolha o foco deste prompt.');
     const plan = this.composeFocuses({}, focusId ? { promptId: target?.promptId, focusId, body } : undefined);
@@ -1281,6 +1317,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
         focuses: plan.sections,
         allowNits: settings.allowNits,
         checks: settings.checks.enabled ? SAMPLE_CHECKS : undefined,
+        context: SAMPLE_CONTEXT,
       },
       base,
     );
@@ -1904,13 +1941,69 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     return { baseline: plan.baseline, files, unchanged: change.unchanged, ranges: focusRanges(raw, before, files) };
   }
 
-  private carriedFindings(scope: Scope | null, findings: PreparedFinding[]): PreparedFinding[] {
+  private async sendReplies(roundId: number, ref: PullRef) {
+    const replies = this.store.round(roundId)?.replies ?? [];
+    if (!replies.some((r) => r.verdict !== 'waiting')) return;
+    const sent: ThreadReply[] = [];
+    for (const reply of replies) sent.push(reply.verdict === 'waiting' ? reply : { ...reply, outcome: await this.sendReply(ref, reply) });
+    this.store.recordReplies(roundId, sent);
+  }
+
+  private async sendReply(ref: PullRef, reply: ThreadReply): Promise<ReplyOutcome> {
+    const place = `${prKey(ref.repo, ref.number)}: ${reply.path}${reply.line ? ':' + reply.line : ''}`;
+    const closes = closesThread(reply);
+    if (closes && reply.resolved) return 'sent';
+    try {
+      await this.github.reply(ref, reply.commentId, replyBody(reply));
+    } catch (error) {
+      this.store.log('warn', `${place}: não foi possível responder à conversa (${errorText(error)}). A próxima rodada tenta de novo.`);
+      return 'failed';
+    }
+    if (!closes) return 'sent';
+    try {
+      await this.github.resolveThread(reply.threadId);
+      return 'sent';
+    } catch (error) {
+      this.store.log('warn', `${place}: a resposta foi enviada, mas a conversa não pôde ser marcada como resolvida (${errorText(error)}).`);
+      return 'unresolved';
+    }
+  }
+
+  private async reviewContext(
+    pull: PullRequest,
+    diff: string,
+    posted: ReturnType<Store['postedFindings']>,
+    notes: string[],
+    signal: AbortSignal,
+  ): Promise<{ context: ReviewContext; answers: AnsweredThread[] }> {
+    const key = prKey(pull.repo, pull.number);
+    const optional = async <T>(what: string, read: Promise<T>, fallback: T) => {
+      try {
+        return await read;
+      } catch (error) {
+        if (isCancelled(error) || signal.aborted) throw error;
+        this.store.log('warn', `${key}: não foi possível ler ${what} (${errorText(error)}). A revisão segue sem isso.`);
+        notes.push(`Não foi possível ler ${what}: a revisão rodou sem esse contexto.`);
+        return fallback;
+      }
+    };
+    const nothing: RemoteConversation = { commits: [], issues: [], comments: [], threads: [] };
+    const viewer = this.account.login ?? (await optional('a conta conectada', this.github.viewer(), ''));
+    const conversation = await optional('os commits, as issues e a conversa da PR', this.github.conversation({ repo: pull.repo, number: pull.number }, signal), nothing);
+    const answers = answeredThreads(conversation, pull.author, viewer, posted);
+    const { files, manifests } = filesToRead(diff, answers);
+    const blobs = await optional('os arquivos alterados por inteiro', this.github.blobs(pull.repo, pull.headSha, [...files, ...manifests], signal), []);
+    const context = { intent: intentSections(conversation, pull, new Set(answers.map((a) => a.threadId))), code: codeSections(blobs, diff, answers) };
+    return { context, answers };
+  }
+
+  private carriedFindings(scope: Scope | null, findings: PreparedFinding[], dropped: ReadonlySet<string>): PreparedFinding[] {
     if (!scope?.baseline.roundId) return [];
     const unchanged = new Set(scope.unchanged);
     const have = new Set(findings.map((f) => f.fingerprint));
     return this.store
       .findings(scope.baseline.roundId)
-      .filter((f) => unchanged.has(f.path) && !have.has(f.fingerprint))
+      .filter((f) => unchanged.has(f.path) && !have.has(f.fingerprint) && !dropped.has(f.fingerprint))
       .map(({ id: _id, ...f }) => ({ ...f, inline: false, repeated: true }));
   }
 
@@ -1947,6 +2040,8 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
       const promptIds: number[] = [];
       if (settings.checks.enabled && checks === null) notes.push('Não foi possível consultar os checks da PR.');
       let findings: PreparedFinding[] = [];
+      let replies: ThreadReply[] = [];
+      const dropped = new Set([...posted].filter(([, p]) => p.dismissed !== null).map(([print]) => print));
       let summary = 'A PR só altera arquivos ignorados pela configuração.';
       if (diff.files.length) {
         step('Lendo as instruções do repositório');
@@ -1957,28 +2052,40 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
           ? { since: scope.baseline.label, files: scope.files.map((path) => ({ path, ranges: scope.ranges[path] ?? [] })), unchanged: scope.unchanged }
           : undefined;
         const repositoryInstructions = await this.github.instructions(pull.repo, pull.baseRef);
-        const prompt = buildPrompt(
-          {
-            pull,
-            diff: diff.text,
-            repositoryInstructions,
-            globalInstructions: settings.instructions,
-            previous: [...posted.values()],
-            focuses: focusPlan.sections,
-            allowNits: settings.allowNits,
-            checks: settings.checks.enabled ? checks : undefined,
-            incremental,
-            truncated: diff.truncated,
-            omitted: diff.skipped,
-          },
-          reviewPrompt.body,
-        );
+        step('Lendo o contexto da PR');
+        const { context, answers } = await this.reviewContext(pull, diff.text, posted, notes, plan.signal);
+        step(contextSummary(context));
+        if (answers.length) step(`Avaliando ${count(answers.length, 'resposta a um apontamento', 'respostas a apontamentos')}`);
+        const underTalk = new Set(answers.map((a) => a.fingerprint));
+        const dismissed = [...posted.values()].flatMap((p) => (p.dismissed === null ? [] : [{ path: p.path, title: p.title, reason: p.dismissed }]));
+        const prompt = (candidate: AgentSetting) =>
+          promptForProvider(candidate.provider, context, (fitted) =>
+            buildPrompt(
+              {
+                pull,
+                diff: diff.text,
+                repositoryInstructions,
+                globalInstructions: settings.instructions,
+                previous: [...posted].filter(([print]) => !dropped.has(print) && !underTalk.has(print)).map(([, p]) => p),
+                focuses: focusPlan.sections,
+                allowNits: settings.allowNits,
+                checks: settings.checks.enabled ? checks : undefined,
+                incremental,
+                truncated: diff.truncated,
+                omitted: diff.skipped,
+                context: fitted,
+                answers,
+                dismissed,
+              },
+              reviewPrompt.body,
+            ),
+          );
         const ranked = await runRanked({
           order: settings.agents,
           agents: this.agentInfos(),
           role: 'review',
           prompt,
-          schema: reviewJsonSchema,
+          schema: reviewSchemaFor(answers.length),
           execute: this.execute,
           parse: (value) => parseAgentReview(value, focusPlan.slugs),
           onFailure: this.onAgentFailure,
@@ -1990,24 +2097,35 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
         agent = ranked.agent.name;
         const review = ranked.parsed as ReturnType<typeof parseAgentReview>;
         summary = review.summary;
+        replies = settleReplies(answers, review.replies);
+        for (const reply of replies) if (closesThread(reply)) dropped.add(reply.fingerprint);
         findings = prepareFindings(review, {
           lines: rightSideLines(diff.text),
           files: diff.files,
           ignored,
           posted: new Set(posted.keys()),
+          dropped: new Set([...dropped, ...underTalk]),
           settings: { ...settings, nits: settings.allowNits },
+        }).map((f) => {
+          const published = f.repeated ? this.store.publishedFinding(key, f.fingerprint) : null;
+          return published ? { ...f, missing: published.missing } : f;
         });
-        const blocking = findings.flatMap((f, i) => (SEVERITY_RANK[f.severity] >= SEVERITY_RANK[settings.blockOn] && !f.repeated ? [i] : []));
+        const decisive = new Set(blockingFindings(findings, settings.blockOn));
+        const blocking = findings.flatMap((f, i) => (decisive.has(f) && !f.repeated ? [i] : []));
         if (settings.secondOpinion && blocking.length) {
           step('Pedindo segunda opinião');
           const confirmPrompt = this.resolvePrompt('confirm', settings.confirmPrompt);
+          const toConfirm = blocking.map((i) => findings[i]!);
           try {
             const second = await runRanked({
               order: confirmFirst(settings.agents, settings.confirmAgent),
               agents: this.agentInfos(),
               exclude: [ranked.agent.id],
               role: 'second-opinion',
-              prompt: buildConfirmPrompt({ pull, diff: diff.text, blocking: blocking.map((i) => findings[i]!), repositoryInstructions }, confirmPrompt.body),
+              prompt: (candidate) =>
+                promptForProvider(candidate.provider, context, (fitted) =>
+                  buildConfirmPrompt({ pull, diff: diff.text, blocking: toConfirm, repositoryInstructions, context: fitted }, confirmPrompt.body),
+                ),
               schema: confirmationJsonSchema,
               execute: this.execute,
               parse: parseConfirmations,
@@ -2030,9 +2148,11 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
             notes.push('Segunda opinião indisponível: os bloqueantes não foram confirmados por outro agente.');
           }
         }
+        const kept = replies.filter((r) => !closesThread(r));
+        findings = [...findings, ...kept.map((r) => pendingFinding(r, this.store.publishedFinding(key, r.fingerprint)))];
       } else notes.push('Nenhum arquivo analisável.');
       if (plan.signal.aborted) throw new CancelledError();
-      const carried = this.carriedFindings(scope, findings);
+      const carried = this.carriedFindings(scope, findings, dropped);
       if (carried.length) {
         findings = [...findings, ...carried];
         notes.push(`${count(carried.length, 'apontamento da revisão anterior continua valendo: o arquivo dele não mudou', 'apontamentos da revisão anterior continuam valendo: os arquivos deles não mudaram')}.`);
@@ -2052,7 +2172,7 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
         notes.push('Sua última revisão manual pediu mudanças: numa revisão incremental o app não aprova por cima dela.');
       }
       step('Montando a revisão');
-      const payload = buildPayload({ summary, findings, decision, notes, footer: settings.footer, focusNames: focusPlan.names, checks: settings.checks.enabled ? checks : undefined });
+      const payload = buildPayload({ summary, findings, decision, notes, footer: settings.footer, focusNames: focusPlan.names, checks: settings.checks.enabled ? checks : undefined, replies: replies.filter(worthListing) });
       let status: 'simulated' | 'pending' | 'published' = settings.publishMode === 'review' ? 'pending' : 'simulated';
       let githubUrl: string | undefined;
       let githubReviewId: number | undefined;
@@ -2082,7 +2202,9 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
         checks: checks ?? [],
         focuses: focusPlan.focuses,
         promptIds,
+        replies,
       });
+      if (status === 'published') await this.sendReplies(roundId, ref);
       this.store.addStep(roundId, status === 'published' ? 'Publicada no GitHub' : status === 'pending' ? 'Aguardando sua publicação' : 'Simulação concluída: nada foi publicado');
       this.store.log('info', `${key}: ${decision} (${status}) com ${agent || 'nenhum agente'}${scope ? ', revisão incremental' : ''}`);
     } catch (error) {

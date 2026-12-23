@@ -1,0 +1,7 @@
+- `!` (null-forgiving) logo depois de uma checagem num método: `[NotNullWhen(true)]` no parâmetro ou `[MemberNotNullWhen(true, nameof(Campo))]` no membro leva a garantia ao compilador.
+- `is` seguido de cast: pattern matching (`if (x is Tipo t)`).
+- Tipo só de dados com igualdade por valor escrita à mão: `record` (C# 9).
+- Propriedade obrigatória que fica nula até alguém preencher: `required` (C# 11) ou construtor.
+- `async void` fora de manipulador de evento, `.Result` ou `.Wait()` em código assíncrono, e `CancellationToken` recebido e não repassado.
+- `IDisposable` sem `using`.
+- `throw ex;` dentro de `catch`, que apaga a pilha original: use `throw;`.

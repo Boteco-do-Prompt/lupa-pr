@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import {
+  replyVerdicts,
   severities,
   type AgentReview,
   type CheckFailureMode,
@@ -8,6 +9,8 @@ import {
   type Decision,
   type DecisionMode,
   type PreparedFinding,
+  type ReplyVerdict,
+  type ThreadReply,
   type Settings,
   type Severity,
 } from './types.ts';
@@ -22,7 +25,7 @@ export const reviewJsonSchema = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['path', 'line', 'title', 'body', 'suggestion', 'focus', 'severity', 'confidence'],
+        required: ['path', 'line', 'title', 'body', 'suggestion', 'focus', 'missing', 'severity', 'confidence'],
         properties: {
           path: { type: 'string' },
           line: { type: ['integer', 'null'] },
@@ -30,6 +33,7 @@ export const reviewJsonSchema = {
           body: { type: 'string' },
           suggestion: { type: ['string', 'null'] },
           focus: { type: ['string', 'null'] },
+          missing: { type: ['string', 'null'] },
           severity: { type: 'string', enum: [...severities] },
           confidence: { type: 'number' },
         },
@@ -38,6 +42,32 @@ export const reviewJsonSchema = {
     summary: { type: 'string' },
   },
 } as const;
+
+export function reviewSchemaFor(answers: number): Record<string, unknown> {
+  if (!answers) return reviewJsonSchema;
+  return {
+    ...reviewJsonSchema,
+    required: ['replies', ...reviewJsonSchema.required],
+    properties: {
+      replies: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['index', 'message', 'verdict'],
+          properties: { index: { type: 'integer' }, message: { type: 'string' }, verdict: { type: 'string', enum: [...replyVerdicts] } },
+        },
+      },
+      ...reviewJsonSchema.properties,
+    },
+  };
+}
+
+const replySchema = z.object({
+  index: z.number().int().nonnegative(),
+  message: z.string().trim().max(3000).catch(''),
+  verdict: z.enum(replyVerdicts),
+});
 
 const findingSchema = z.object({
   path: z.string().trim().min(1).max(500),
@@ -54,11 +84,18 @@ const findingSchema = z.object({
     .optional()
     .catch(null)
     .transform((v) => (v && /^[a-z0-9-]{1,40}$/.test(v) ? v : null)),
+  missing: z
+    .string()
+    .nullable()
+    .optional()
+    .catch(null)
+    .transform((v) => v?.replace(/\s+/g, ' ').trim().slice(0, 400) || null),
 });
 
 const agentReviewSchema = z.object({
   summary: z.string().trim().max(6000),
   findings: z.array(z.unknown()).max(200),
+  replies: z.array(z.unknown()).max(100).optional().catch([]),
 });
 
 export function parseAgentReview(value: unknown, focusSlugs?: readonly string[]): AgentReview {
@@ -70,7 +107,11 @@ export function parseAgentReview(value: unknown, focusSlugs?: readonly string[])
     const focus = result.data.focus && (!focusSlugs || focusSlugs.includes(result.data.focus)) ? result.data.focus : null;
     return [{ ...result.data, focus }];
   });
-  return { summary: parsed.summary, findings };
+  const replies = (parsed.replies ?? []).flatMap((item) => {
+    const result = replySchema.safeParse(item);
+    return result.success ? [result.data] : [];
+  });
+  return { summary: parsed.summary, findings, replies };
 }
 
 function extractJson(text: string) {
@@ -99,22 +140,24 @@ export type PrepareOptions = {
   files: readonly string[];
   ignored: (path: string) => boolean;
   posted: Set<string>;
+  dropped?: ReadonlySet<string>;
   settings: Pick<Settings, 'minConfidence' | 'maxComments'> & { nits: boolean };
 };
 
-export function prepareFindings(review: AgentReview, options: PrepareOptions): PreparedFinding[] {
+export function prepareFindings(review: Pick<AgentReview, 'findings'>, options: PrepareOptions): PreparedFinding[] {
   const files = new Set(options.files);
   const seen = new Set<string>();
   const ordered = review.findings
     .map((f) => ({ ...f, path: f.path.replace(/^(?:a|b)\//, '').replace(/^\.\//, '') }))
     .filter((f) => files.has(f.path) && !options.ignored(f.path))
     .filter((f) => f.confidence >= options.settings.minConfidence)
+    .map((f) => (f.missing && rank[f.severity] < rank.major ? { ...f, severity: 'major' as const } : f))
     .filter((f) => options.settings.nits || f.severity !== 'nit')
-    .sort((a, b) => rank[b.severity] - rank[a.severity] || b.confidence - a.confidence);
+    .sort((a, b) => Number(!!b.missing) - Number(!!a.missing) || rank[b.severity] - rank[a.severity] || b.confidence - a.confidence);
   const result: PreparedFinding[] = [];
   for (const f of ordered) {
     const key = fingerprint(f.path, f.title);
-    if (seen.has(key)) continue;
+    if (seen.has(key) || options.dropped?.has(key)) continue;
     seen.add(key);
     const inline = f.line !== null && options.lines.has(f.path + ':' + f.line);
     result.push({ ...f, fingerprint: key, inline, repeated: options.posted.has(key) });
@@ -124,8 +167,12 @@ export function prepareFindings(review: AgentReview, options: PrepareOptions): P
   return trimmed.slice(0, Math.max(0, options.settings.maxComments));
 }
 
+export function blockingFindings<T extends PreparedFinding>(findings: readonly T[], blockOn: Settings['blockOn']) {
+  return findings.filter((f) => f.missing || rank[f.severity] >= rank[blockOn]);
+}
+
 export function decide(findings: readonly PreparedFinding[], blockOn: Settings['blockOn'], complete: boolean): Decision {
-  if (findings.some((f) => rank[f.severity] >= rank[blockOn])) return 'REQUEST_CHANGES';
+  if (blockingFindings(findings, blockOn).length) return 'REQUEST_CHANGES';
   if (!complete) return 'COMMENT';
   return 'APPROVE';
 }
@@ -187,7 +234,7 @@ export function applyConfirmations(findings: PreparedFinding[], blocking: number
     const position = blocking.indexOf(i);
     if (position < 0 || confirmed.has(position) || !refuted.has(position)) return f;
     downgraded++;
-    return { ...f, severity: 'major' as const };
+    return { ...f, severity: rank[f.severity] > rank.major ? ('major' as const) : f.severity, missing: null };
   });
   return { findings: result, downgraded };
 }
@@ -205,6 +252,16 @@ export const decisionLabel: Record<Decision, string> = {
   COMMENT: '💬 Apenas comentários',
 };
 
+const REVIEW_HEADING = '## Revisão automática';
+
+export function isAutomaticReview(body: string) {
+  return body.startsWith(REVIEW_HEADING);
+}
+
+export function isAutomaticComment(body: string) {
+  return Object.values(severityLabel).some((label) => body.startsWith(`**${label}`));
+}
+
 export type FocusNames = Record<string, string>;
 
 function focusTag(f: PreparedFinding, names: FocusNames) {
@@ -218,6 +275,8 @@ function commentBody(f: PreparedFinding, names: FocusNames) {
     text += '\n\n```suggestion\n' + f.suggestion.replace(/\n$/, '') + '\n```';
   return text;
 }
+
+const verdictLine: Record<ReplyVerdict, string> = { accepted: '✅ Motivo aceito, apontamento desconsiderado', fixed: '✅ Corrigido', insisted: '💬 Continua valendo', waiting: '⏳ Pendente' };
 
 export type ReviewPayload = {
   event: Decision;
@@ -233,13 +292,19 @@ export function buildPayload(input: {
   footer: string;
   focusNames?: FocusNames;
   checks?: readonly CheckRun[] | null;
+  replies?: readonly ThreadReply[];
 }): ReviewPayload {
   const names = input.focusNames ?? {};
   const fresh = input.findings.filter((f) => !f.repeated);
   const inline = fresh.filter((f) => f.inline && f.line !== null);
   const loose = fresh.filter((f) => !f.inline || f.line === null);
   const pending = input.findings.filter((f) => f.repeated);
-  const lines = ['## Revisão automática', '', input.summary.trim() || 'Sem resumo.', '', `**Decisão:** ${decisionLabel[input.decision]}`];
+  const lines = [REVIEW_HEADING, '', input.summary.trim() || 'Sem resumo.', '', `**Decisão:** ${decisionLabel[input.decision]}`];
+  const missing = input.findings.filter((f) => f.missing);
+  if (missing.length) {
+    lines.push('', '### O que falta');
+    for (const f of missing) lines.push(`- ${f.missing} (\`${f.path}${f.line ? ':' + f.line : ''}\`)`);
+  }
   if (loose.length) {
     lines.push('', '### Apontamentos');
     for (const f of loose)
@@ -258,6 +323,10 @@ export function buildPayload(input: {
   if (pending.length) {
     lines.push('', '### Ainda pendentes da revisão anterior');
     for (const f of pending) lines.push(`- ${severityLabel[f.severity]} \`${f.path}\` — ${f.title}`);
+  }
+  if (input.replies?.length) {
+    lines.push('', '### Respostas avaliadas');
+    for (const r of input.replies) lines.push(`- ${verdictLine[r.verdict]}: ${r.title} (\`${r.path}${r.line ? ':' + r.line : ''}\`)`);
   }
   if (input.notes.length) {
     lines.push('', '### Limitações');

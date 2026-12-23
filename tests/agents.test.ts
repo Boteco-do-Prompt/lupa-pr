@@ -276,7 +276,7 @@ test('migração: rodadas antigas mostram o nome do agente, e só a descrição 
     const describe = (text: string, promptId: number) => t.store.db.prepare('update prompts set description = ? where id = ?').run(text, promptId);
     describe('Verificações padrão do foco Segurança.', security!.id);
     describe('Escrita por mim.', bugs!.id);
-    t.store.db.exec('pragma user_version = 5');
+    t.store.db.exec('alter table findings drop column missing; alter table rounds drop column replies; alter table posted drop column dismissed; pragma user_version = 5');
     t.store.close();
     t.store = new Store(t.file, t.now);
     const round = t.store.round(id)!;

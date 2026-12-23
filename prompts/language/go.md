@@ -1,0 +1,8 @@
+- Erro ignorado ou devolvido sem contexto: `fmt.Errorf("...: %w", err)`. Comparação por texto ou `==` com erro embrulhado: `errors.Is` e `errors.As` (1.13).
+- `context.Context` guardado em struct, criado no meio do fluxo ou não repassado: ele é o primeiro parâmetro.
+- Goroutine sem forma de terminar, ou canal que ninguém fecha ou lê.
+- `defer` dentro de laço que acumula recursos abertos; `Close` de escrita com o erro ignorado.
+- Interface declarada junto da implementação para um único uso: em Go, quem consome declara a interface.
+- Asserção de tipo `x.(T)` sem o segundo retorno, quando o tipo não é garantido.
+- Variável de laço capturada em goroutine ou closure só é problema antes da versão 1.22 no `go.mod`.
+- Função escrita à mão que `slices`, `maps`, `min` ou `max` (1.21) já resolvem.

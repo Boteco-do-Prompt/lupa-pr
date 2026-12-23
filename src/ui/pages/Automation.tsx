@@ -518,7 +518,7 @@ function RulesTab({ value, update }: { value: Settings; update: Updater<Settings
                 />
               </Field>
               {!commentOnly && (
-                <Field label="Pedir mudanças quando houver" htmlFor="blockOn">
+                <Field label="Pedir mudanças quando houver" htmlFor="blockOn" hint="Regra da issue descumprida ou validação faltando sempre pede mudanças, seja qual for a severidade.">
                   <Select
                     id="blockOn"
                     value={value.blockOn}

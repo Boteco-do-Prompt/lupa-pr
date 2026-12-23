@@ -1,4 +1,4 @@
-import type { AgentSource, AgentStatus, Decision, DecisionMode, DiscoverySource, Priority, PublishMode, PullResult, PullSituation, RoundStatus, Severity } from '../service/types.ts';
+import type { AgentSource, AgentStatus, Decision, DecisionMode, DiscoverySource, Priority, PublishMode, PullResult, PullSituation, ReplyVerdict, RoundStatus, Severity } from '../service/types.ts';
 import type { PickerOption } from './Picker.tsx';
 
 export function time(iso: string | null) {
@@ -92,6 +92,13 @@ export const severityText: Record<Severity, string> = {
   major: 'Importante',
   minor: 'Menor',
   nit: 'Detalhe',
+};
+
+export const verdictText: Record<ReplyVerdict, string> = {
+  accepted: 'Motivo aceito',
+  fixed: 'Corrigido',
+  insisted: 'Ainda vale',
+  waiting: 'Sem resposta',
 };
 
 export const decisionModeText: Record<DecisionMode, string> = {

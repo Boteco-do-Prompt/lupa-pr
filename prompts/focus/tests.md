@@ -11,6 +11,6 @@ Procure:
 Não aponte:
 - Falta de testes para código trivial (getters, configuração, mapeamento direto, texto de interface).
 - Pedido genérico de "mais testes": diga qual caso concreto falta e qual bug ele pegaria.
-- Falta de testes quando o diff não mostra arquivos de teste e a mudança pode estar coberta por testes existentes.
+- Falta de testes quando nem o diff nem o contexto mostra arquivos de teste e a mudança pode estar coberta por testes existentes.
 
 Severidade típica: `major` para lógica crítica ou correção de bug sem teste efetivo; `minor` para casos complementares.

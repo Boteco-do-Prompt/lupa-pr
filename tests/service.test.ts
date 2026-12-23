@@ -341,12 +341,12 @@ test('o banco da versão anterior é migrado sem perder rodadas', () => {
     assert.equal(store.settings().publishMode, 'auto');
     assert.equal(store.listRepos({ page: 1, pageSize: 10 }, 'all').rows[0]?.name, 'a/b');
     assert.deepEqual(store.promptsOf().filter((p) => p.kind !== 'focus').map((p) => [p.id, p.builtin]), [[1, 'review'], [2, 'confirm']]);
-    assert.equal(store.focuses().length, 15);
+    assert.equal(store.focuses().length, 16);
     const enabled = Object.fromEntries(store.focuses().map((f) => [f.slug, f.enabled]));
     assert.deepEqual([enabled.security, enabled.tests, enabled.readability, enabled['clean-code'], enabled.observability], [true, false, false, true, false]);
     assert.equal(store.settings().allowNits, true);
     assert.equal(store.db.prepare(`select count(*) as n from settings where key = 'focus'`).get()!.n, 0);
-    assert.equal(store.promptsOf('focus').length, 15);
+    assert.equal(store.promptsOf('focus').length, 16);
     assert.equal(store.round(1)?.promptName, null);
     store.close();
     const again = new Store(file);

@@ -19,15 +19,18 @@ flowchart LR
   - `discovery.ts`: critérios de descoberta, consultas da busca do GitHub, junção dos resultados sem duplicatas, filtros locais e o resumo em texto;
   - `eligibility.ts`: decide se uma PR pode ser revisada e por quê; acha a última revisão concluída (baseline) e a referência usada para "sem mudança nova";
   - `settings.ts`: padrões, validação com zod (inclui a conversão dos antigos gatilhos em critérios de descoberta e dos antigos agentes fixos em agentes e provedores), entrada automática dos agentes encontrados na máquina, configuração efetiva por repositório, focos ligados por repositório, curingas de nomes de checks e janela de horário;
-  - `focuses.ts`: os 15 focos originais e o SQL que os cria na migração 4;
-  - `github.ts`: busca de PRs, detalhes da PR, diff, comparação entre commits, suas revisões na PR, checks do commit, instruções, repositórios, organizações, labels e pessoas (para as listas de escolha), escopos do token, limites da API, estado do login e envio do review pelo `gh`;
+  - `focuses.ts`: os 16 focos originais, o SQL que os cria na migração 4 e o que acrescenta um foco novo a bancos existentes;
+  - `context.ts`: o contexto da PR além do diff: o que é lido, o que é filtrado, os limites de tamanho e o ajuste por provedor (ver Contexto da PR);
+  - `replies.ts`: as respostas aos apontamentos publicados: quais conversas avaliar, o veredito e o texto enviado (ver Respostas aos apontamentos);
+  - `languages.ts`: as linguagens com guia próprio, as extensões e os arquivos de configuração de cada uma;
+  - `github.ts`: busca de PRs, detalhes da PR, diff, contexto da PR (commits, issues, conversa e arquivos, por GraphQL), comparação entre commits, suas revisões na PR, checks do commit, instruções, repositórios, organizações, labels e pessoas (para as listas de escolha), escopos do token, limites da API, estado do login e envio do review pelo `gh`;
   - `login.ts`: fluxo de dispositivo do `gh auth login --web`;
   - `agents.ts`: detecção dos provedores (executável, versão e login), chamada, classificação de falhas, remoção de segredos das mensagens e ranking com fallback;
   - `models.ts`: os modelos que cada provedor oferece (ver Agentes › Modelos);
   - `text.ts`: singular e plural nas mensagens;
   - `review.ts`: schemas, filtro de ruído, decisão, ajuste por checks, modo de decisão, segunda opinião e montagem do review;
   - `diff.ts`: separação por arquivo, arquivos ignorados, linhas comentáveis, assinatura do diff por arquivo, comparação entre assinaturas e recorte do diff para a revisão incremental;
-  - `prompt.ts`: montagem do prompt (base, blocos por foco, bloco da revisão incremental e moldura fixa) e do prompt de confirmação. Os textos originais ficam em `prompts/review.md`, `prompts/confirm.md` e `prompts/focus/<slug>.md`;
+  - `prompt.ts`: montagem do prompt (base, blocos por foco, bloco da revisão incremental e moldura fixa) e do prompt de confirmação. Os textos originais ficam em `prompts/review.md`, `prompts/confirm.md`, `prompts/focus/<slug>.md` e `prompts/language/<id>.md`;
   - `store.ts`: SQLite, migrações, fila, situação de cada PR, listas paginadas com contagem por filtro, sugestões, uso do disco e limpezas;
   - `process.ts`: execução de comandos com timeout e cancelamento, encerramento da árvore de processos, PATH do shell de login, pastas conhecidas de instalação e localização de executáveis.
 - `src/main/` — Electron: janela, IPC (só aceita a própria página), bandeja (`tray.ts`, sem dependência do Electron para ser testável), notificações, autostart (`~/.config/autostart/lupa-pr.desktop`) e a limpeza do cache e do armazenamento da janela.
@@ -106,15 +109,16 @@ Ficam em `~/.config/lupa-pr/lupa.db`. Na primeira abertura, se existir o banco d
   - estado: `running`, `pending`, `simulated`, `published`, `failed`, `discarded` ou `cancelled`;
   - gatilho (`auto` ou `manual`), escopo (`full` ou `incremental`), `base_sha` e `scope_files` do incremental, `steps` (etapas com início e fim) e `github_review_id` (a revisão publicada no GitHub);
   - decisão, resumo, corpo e payload;
-  - agente, duração, tentativas, notas e marca de edição.
-- `findings`: apontamentos de cada rodada.
+  - agente, duração, tentativas, notas e marca de edição;
+  - `replies`, em JSON: as respostas avaliadas na rodada, com o veredito, o texto e o resultado do envio (ver Respostas aos apontamentos).
+- `findings`: apontamentos de cada rodada. `missing` guarda, quando existe, a regra ou a validação que falta à PR (ver O que falta).
 - `queue`: a fila, uma linha por PR, com o commit, pedido manual ou não, revisão completa ou não, quando entrou, `not_before` (espera depois de uma falha), observação, `started_at` (em andamento) e `checks_since` (espera pelos checks).
 - `github_reviews`: suas revisões na PR lidas do GitHub (id, estado, commit, data e se têm texto). Servem para reconhecer as revisões feitas à mão e as publicadas pelo app.
 - `snapshots`: a assinatura do diff de uma PR em um commit, usada para saber se houve mudança efetiva.
-- `posted`: impressões digitais dos apontamentos já publicados por PR. Sobrevive à limpeza do histórico (a menos que o usuário peça) e impede comentários repetidos.
+- `posted`: impressões digitais dos apontamentos já publicados por PR. Sobrevive à limpeza do histórico (a menos que o usuário peça) e impede comentários repetidos. `dismissed` guarda o motivo aceito de um apontamento dispensado.
 - `repos`: repositórios conhecidos, com a escolha explícita (`enabled` nulo segue o escopo) e a configuração própria em JSON.
 - `agent_status`: pausa e último erro. A chave é o agente, quando o problema é dele (cota, modelo), ou `provider:<id>`, quando vale para todos os agentes do provedor (login, programa ausente).
-- `focuses`: focos da revisão, com `slug` fixo, nome, descrição, ligado e posição. Os 15 originais têm `builtin = 1`.
+- `focuses`: focos da revisão, com `slug` fixo, nome, descrição, ligado e posição. Os 16 originais têm `builtin = 1`.
 - `prompts`: prompts base (`review`), de foco (`focus`, com `focus_id` e `enabled`) e de segunda opinião (`confirm`). Os originais (`builtin`: `review`, `confirm` ou `focus:<slug>`) têm `body` nulo enquanto não forem editados.
 - `prompt_versions`: as 50 últimas versões de cada prompt.
 - `settings`: chave e valor. Os critérios de descoberta ficam em `discovery`; a chave antiga `triggers` é convertida na primeira leitura. `agents` é a lista de agentes na ordem de uso e `providers`, o caminho manual de cada provedor e se ele já foi apresentado ao usuário (`seen`); um `agents` antigo, com um item fixo por provedor, é convertido na leitura.
@@ -127,6 +131,10 @@ As rodadas também guardam:
 - `checks`, com os checks lidos.
 
 Cada apontamento guarda o `focus` que o agente indicou.
+
+A migração 8 cria as colunas `findings.missing`, `rounds.replies` e `posted.dismissed`.
+
+A migração 7 acrescenta o foco `language` no fim da lista de quem já usava o app, sem mexer na ordem nem nos focos existentes.
 
 A migração 6 troca, nas rodadas, o identificador do agente pelo nome dele (o nome fica gravado, para o histórico continuar legível depois de excluir ou renomear um agente) e copia a descrição de cada foco original para o prompt dele.
 
@@ -142,20 +150,81 @@ Uma rodada que estava `running` quando o app fechou vira `cancelled` ("Interromp
 6. Com a verificação de checks ligada, o app lê os checks do commit. Se algum estiver em andamento e a espera estiver ligada, a PR aguarda até o prazo (aparece no Painel) e é tentada de novo no próximo ciclo. Pedidos manuais não esperam.
 7. `gh pr diff` traz o diff, e `diff.ts` remove os arquivos ignorados e corta em 200 mil caracteres. Na revisão incremental, o diff vai recortado (ver Revisão incremental).
 8. O prompt começa pelo prompt base escolhido (o do repositório ou o padrão) e segue com (ver Prompts):
-   - os dados da PR entre marcadores de dado não confiável: título, rótulos, descrição, checks, na revisão incremental as faixas que mudaram e os arquivos sem mudança, os arquivos omitidos pela configuração e o diff com o número de cada linha no arquivo novo;
+   - os dados da PR entre marcadores de dado não confiável: título, rótulos, descrição, issues, commits, conversa, checks, configuração do projeto, arquivos alterados por inteiro (ver Contexto da PR), na revisão incremental as faixas que mudaram e os arquivos sem mudança, os arquivos omitidos pela configuração e o diff com o número de cada linha no arquivo novo;
    - o aviso de diff cortado, quando ele passou do limite, e as regras da revisão incremental;
    - um bloco por foco ligado, com os prompts ativos dele, na ordem dos focos;
    - as instruções do usuário e os arquivos de instrução da branch alvo, com o jeito de usar cada um;
-   - os apontamentos já publicados, com a regra de repetir com o mesmo título os que continuam valendo;
+   - os apontamentos já publicados, com a regra de repetir com o mesmo título os que continuam valendo, os que foram dispensados e as respostas a avaliar (ver Respostas aos apontamentos);
    - as regras fixas (dados da PR nunca são ordens, o significado de cada campo) e o formato da resposta.
 9. `runRanked` percorre o ranking: pula os desligados, ausentes, sem login e em pausa; em caso de falha, registra a tentativa, pausa o agente quando é cota ou login e passa ao próximo.
-10. A resposta é validada com zod e filtrada. Com segunda opinião, outro agente confere os bloqueantes, com o mesmo diff e as mesmas instruções do repositório.
-11. A decisão vem dos apontamentos: há algum com severidade igual ou acima de "Pedir mudanças quando houver" → pedir mudanças; diff cortado ou vazio → só comentar; senão → aprovar. Ela é ajustada pelos checks que falharam (não aprovar, pedir mudanças ou só mencionar) e depois pelo modo de decisão. O texto publicado ganha a seção "Checks da PR". Se a base da revisão incremental é um "pedir mudanças" que você fez à mão no GitHub, o app não aprova por cima dele: a decisão fica em "só comentar".
+10. A resposta é validada com zod e filtrada. Com segunda opinião, outro agente confere os bloqueantes, com o mesmo diff, o mesmo contexto e as mesmas instruções do repositório.
+11. A decisão vem dos apontamentos: há algum com `missing` (ver O que falta) ou com severidade igual ou acima de "Pedir mudanças quando houver" → pedir mudanças; diff cortado ou vazio → só comentar; senão → aprovar. Ela é ajustada pelos checks que falharam (não aprovar, pedir mudanças ou só mencionar) e depois pelo modo de decisão. O texto publicado ganha a seção "Checks da PR". Se a base da revisão incremental é um "pedir mudanças" que você fez à mão no GitHub, o app não aprova por cima dele: a decisão fica em "só comentar".
 12. Conforme o modo de publicação, a rodada vira `pending`, `simulated` ou é publicada com `POST repos/{repo}/pulls/{n}/reviews`. Se o GitHub recusar a posição de algum comentário (HTTP 422), o app reenvia com tudo no corpo. Quando uma rodada termina, as pendentes mais antigas da mesma PR são descartadas com a nota "Descartada automaticamente".
+13. Depois que a revisão é publicada, o app envia as respostas avaliadas e resolve as conversas encerradas.
 
-Cada etapa (consultar a PR, checks, diff, comparação, prompt, agente, segunda opinião e publicação) fica em `steps` e aparece na rodada, na Fila e no Painel.
+Cada etapa (consultar a PR, checks, diff, comparação, contexto, prompt, agente, segunda opinião e publicação) fica em `steps` e aparece na rodada, na Fila e no Painel.
 
 Se o ciclo inteiro falhar (sem login no `gh`, sem rede, limite da API), a próxima tentativa espera 30 s × 2^(n−1), até o intervalo configurado, ou até o fim do limite da API, se ele for maior. A espera vale também com pedidos manuais na fila; sem ela, o app chamaria o `gh` sem parar enquanto o GitHub estivesse fora. Enquanto a mesma falha se repete, ela entra uma vez só no Registro de atividade. Um ciclo que dá certo, ou apagar tudo em Dados locais, zera a contagem. "Sincronizar agora", "Revisar agora", retomar o serviço ou mudar o intervalo, o horário ou os critérios tentam na hora.
+
+## Contexto da PR
+
+O diff mostra o que mudou, mas não o que a PR deveria fazer nem como o projeto já resolve o mesmo problema. Antes de montar o prompt, `reviewContext` faz duas consultas GraphQL. A conversa vem primeiro, porque os arquivos com respostas a avaliar também são lidos, mesmo fora do diff. Cada uma custa 1 ponto dos 5.000 por hora da API GraphQL e o resultado fica só na memória:
+
+| Parte | De onde vem | Filtros e limites |
+| --- | --- | --- |
+| Issues | `closingIssuesReferences` | Só as do mesmo repositório, até 5, com 6 mil caracteres cada |
+| Commits | os 50 últimos, com a mensagem completa | Sem commits de merge e sem as linhas `Co-authored-by` e `Signed-off-by` |
+| Conversa | comentários, revisões com texto e conversas por linha, com a situação de cada uma | Sem robôs, comentários ocultos e quem não tem vínculo com o repositório (o autor da PR sempre entra) |
+| Arquivos alterados | o conteúdo no commit da PR, até 30 | Só os editados e não ignorados: um arquivo novo já está inteiro no diff |
+| Configuração | os arquivos das linguagens do diff, na raiz (`languages.ts`) | 4 mil caracteres cada |
+
+Decisões:
+
+- **Issue de outro repositório não é lida.** Ela pode ser privada, e o texto da revisão é publicado na PR. O prompt diz que ela existe, para o agente não concluir que falta uma issue.
+- **O que o próprio app publicou não volta como conversa.** O corpo das revisões é descartado, e uma conversa por linha só entra se alguém respondeu. A resposta é o que interessa: ela pode explicar por que o código é assim.
+- **Conversa explica, mas não absolve.** Comentário é uma via fácil de manipulação. As regras fixas dizem que ele nunca basta para descartar um problema comprovado nem para baixar a severidade. A exceção são as respostas aos apontamentos do próprio app, avaliadas uma a uma por critérios próprios.
+- **Commit que anuncia uma mudança não prova que quem usa foi conferido.** Na avaliação dos prompts, ler "lista do mais novo para o mais antigo" num commit bastava para o agente deixar de estranhar a inversão, mesmo com outro arquivo dependendo da ordem antiga. O foco de regressões trata esse caso de forma explícita.
+- **Arquivo com mais de 24 mil caracteres vira trechos:** as 40 primeiras linhas e 60 linhas em volta de cada mudança, com a numeração original.
+- **O limite depende do agente.** `promptForProvider` monta o prompt para cada candidato do ranking: até 100 mil caracteres de contexto no Claude Code e no Codex; no Ollama, só o que ainda cabe em 64 mil caracteres de prompt, porque a janela dele está fixa em 32 mil tokens. Issues, commits e conversa têm prioridade sobre os arquivos, e o prompt diz quantos itens ficaram de fora.
+- **Falha não impede a revisão.** Se uma consulta falhar, a rodada segue sem aquela parte, com o motivo no registro e em Limitações.
+
+O que ainda não é lido: quem usa o código alterado em outros arquivos, arquivos parecidos que mostrariam o padrão do projeto e a configuração de subpacotes de um monorepo. A dificuldade é escolher os arquivos certos sem levar o repositório inteiro.
+
+## O que falta
+
+Uma PR que descumpre uma regra da issue ou deixa de validar algo não pode ser aprovada, e isso não depende da severidade que o agente escolher. Cada apontamento tem o campo `missing`: nulo na maioria dos casos ou uma frase com o que o código precisa passar a fazer. São dois casos, a regra pedida na issue ou na descrição e a validação ausente com cenário concreto.
+
+- **Quem rejeita é o app.** Em `decide`, qualquer `missing` pede mudanças. O modo de decisão, a PR própria e a base revisada à mão continuam valendo depois.
+- **Nunca abaixo de importante.** `prepareFindings` sobe a severidade para `major` e põe esses apontamentos na frente, para o limite de comentários não os cortar. A confiança mínima continua valendo.
+- **O texto publicado abre com "O que falta"**, inclusive com o que já tinha sido apontado e continua faltando.
+- **A segunda opinião também os confere.** Se refutar, o `missing` é apagado e o apontamento fica como importante.
+- **Num apontamento repetido vale o `missing` publicado**, e não o da resposta nova. Assim o agente não o esquece, nem traz de volta o que a segunda opinião ou o usuário retirou.
+- **Contra a rejeição injusta**, o prompt manda deixar nulo quando a regra ou a validação pode estar em código que o agente não recebeu ou quando a PR diz que aquela parte fica para depois. Na revisão incremental e no diff cortado, só conta o que os trechos recebidos descumprem.
+
+## Respostas aos apontamentos
+
+Quando alguém responde a um comentário do app, a rodada seguinte avalia o motivo. `answeredThreads` escolhe as conversas: o primeiro comentário é um apontamento do app feito pela conta conectada, e o último comentário válido é de uma pessoa (com os filtros da conversa). Até 15 por rodada, com as 6 últimas mensagens de cada uma.
+
+O agente devolve um item em `replies` por conversa, com a mensagem antes do veredito:
+
+| Veredito | Quando | Efeito ao publicar |
+| --- | --- | --- |
+| `accepted` | O motivo se sustenta e nada no material o contradiz | Responde, resolve a conversa e dispensa o apontamento |
+| `fixed` | O código atual já resolve | Responde, resolve e esquece o apontamento: se o problema voltar, é comentado de novo |
+| `insisted` | O material comprova que o motivo não resolve | Responde com o argumento e mantém o apontamento |
+| `waiting` | Não há motivo, como em "vou corrigir" | Não responde e mantém o apontamento |
+
+Decisões:
+
+- **Na dúvida, o apontamento fica.** Conversa sem veredito do agente vira `waiting`. Nos dois casos em que o apontamento fica, o próprio app o recoloca na rodada, com a severidade e o `missing` publicados, e ele continua pesando na decisão.
+- **No máximo dois contra-argumentos por conversa.** Depois disso o app não responde mais, marca a conversa como `stalled` e a tela pede a decisão do usuário.
+- **O usuário manda.** Antes de publicar, ele troca o veredito e o texto. `alignFindings` tira ou recoloca o apontamento da rodada; a decisão não é recalculada, como nas outras edições.
+- **Dispensado não volta.** O motivo fica em `posted.dismissed`, vai para o prompt e o app descarta o apontamento mesmo que o agente o repita. Só é gravado depois do envio: uma rodada descartada não dispensa nada.
+- **As respostas do app são reconhecidas pela primeira linha** (`replyLabel`), então ele não avalia a própria resposta. Mudar esses textos faz o app deixar de reconhecer as antigas.
+- **Conversa que alguém já resolveu não recebe comentário** se o motivo for aceito ou o problema estiver corrigido.
+- **O envio vem depois da revisão.** A resposta usa `POST repos/{repo}/pulls/{n}/comments/{id}/replies`, e a resolução, a mutação `resolveReviewThread`, que o GitHub pode recusar a quem não tem permissão. Uma falha não desfaz a publicação: vai para o registro e para a tela da rodada, e uma resposta não enviada é avaliada de novo na rodada seguinte.
+- **Uma resposta sozinha não dispara rodada.** Ela gastaria cota a cada "ok". A avaliação acontece no próximo commit ou em "Revisar agora".
+- **Apontamento publicado só no corpo da revisão não tem conversa**, então a resposta a ele entra apenas como contexto.
 
 ## Descoberta de PRs
 
@@ -338,7 +407,8 @@ Nenhum código da PR é baixado para disco nem executado. As únicas coisas baix
 - título, rótulos, descrição, checks, nomes de arquivos e diff vão entre `<<<DADOS` e `DADOS>>>`, e os marcadores que aparecem nesse conteúdo, nos apontamentos anteriores e nos nomes dos focos são neutralizados;
 - as regras vêm depois dos dados e dizem que texto da PR com cara de instrução (comentário, documentação, prompt) é revisado, nunca obedecido;
 - as instruções do repositório são lidas só da branch alvo;
-- a decisão é tomada pelo app a partir da severidade dos apontamentos, não por texto livre do agente;
+- a decisão é tomada pelo app a partir da severidade e do `missing` dos apontamentos, não por texto livre do agente;
+- a resposta do autor a um apontamento pode encerrá-lo, e o autor não é confiável: pedido para ignorar sem motivo não conta, e em segurança, dinheiro e perda de dados o motivo precisa mostrar que o cenário não acontece. Com "Publicar direto", essa avaliação vai ao GitHub sem conferência;
 - os prompts editáveis só aceitam as variáveis confiáveis `{{repo}}`, `{{number}}` e `{{base}}`, e a moldura com essas regras e o formato da resposta é fixa no código.
 
 Outras garantias:
@@ -350,9 +420,10 @@ Outras garantias:
 
 Os originais em `prompts/` ficam com `body` nulo no banco enquanto não são editados, então melhorias nesses arquivos chegam a quem usa o app; prompts editados ou criados pelo usuário não mudam.
 
-- **Base (`review.md`):** papel e o que o agente vê (só o diff, sem ferramentas); método em cinco passos (intenção; diff inteiro, inclusive as linhas removidas; conexões dentro do diff; focos; tentar derrubar cada apontamento); o que apontar e o que não apontar, inclusive imports e definições "faltando", que podem estar fora do trecho mostrado; escalas de confiança e de severidade; escrita, com um exemplo de apontamento. O resumo não opina sobre aprovar: quem decide é o app, pela severidade, pelos checks e pelo modo de decisão.
+- **Base (`review.md`):** papel e o que o agente vê (o diff e o contexto, sem ferramentas); método em cinco passos (intenção; diff inteiro, inclusive as linhas removidas; conexões no diff e nos arquivos inteiros; focos; tentar derrubar cada apontamento); o que apontar e o que não apontar, inclusive imports e definições "faltando", que podem estar em código não recebido; a ordem de referência das recomendações (instruções, padrão do projeto, documentação da linguagem na versão usada, arquitetura limpa); um `blocker` precisa estar comprovado no material; escalas de confiança e de severidade; escrita, com um exemplo de apontamento. O resumo não opina sobre aprovar: quem decide é o app, pela severidade, pelos checks e pelo modo de decisão.
 - **Foco (`focus/<slug>.md`):** uma frase de método, "Procure:", "Não aponte:" e "Severidade típica:". A lista do que não apontar é a principal defesa contra falsos positivos, e um teste garante que todo foco original a tenha. Cada item fica no foco mais específico; o que vale para todos os focos fica no prompt base.
-- **Segunda opinião (`confirm.md`):** cinco verificações por apontamento bloqueante; na dúvida, refuta. Recebe o diff numerado e as instruções do repositório, para conferir apontamentos baseados nelas.
+- **Linguagem (`language/<id>.md`):** um guia curto por linguagem (TypeScript, Python, Go, Java e C#), com as versões em que cada recurso surgiu, conferidas na documentação oficial. Eles entram depois do foco `language`, só quando o diff tem arquivos daquela linguagem, e não são editáveis na tela: o texto do foco é.
+- **Segunda opinião (`confirm.md`):** cinco verificações por apontamento bloqueante; na dúvida, refuta. Recebe o diff numerado, o contexto e as instruções do repositório: sem o contexto, ela refutaria todo apontamento baseado numa issue ou no resto do arquivo.
 
 A moldura fixa (`prompt.ts`) monta o prompt nesta ordem: prompt base, dados da PR, avisos de escopo, focos, instruções, apontamentos anteriores, regras e formato. Os motivos:
 
@@ -365,9 +436,9 @@ A moldura fixa (`prompt.ts`) monta o prompt nesta ordem: prompt base, dados da P
 
 Os textos seguem práticas de ferramentas abertas de revisão: o plugin `code-review` e o `pr-review-toolkit` do Claude Code (`anthropics/claude-plugins-official`), o `anthropics/claude-code-security-review`, o PR-Agent da Qodo e o guia de revisão do Google (`google.github.io/eng-practices`). A ordem segue as recomendações da Anthropic e da OpenAI para contexto longo (documentos antes do pedido, instruções reforçadas depois deles).
 
-Com os focos padrão ligados, o prompt tem cerca de 25 mil caracteres antes do diff, e 30 mil com todos os focos. "Ver prompt final", na página Prompts, mostra o tamanho exato.
+Com os focos padrão ligados e um diff em TypeScript, o prompt tem cerca de 30 mil caracteres antes do diff e do contexto, e 35 mil com todos os focos. "Ver prompt final", na página Prompts, mostra o tamanho exato.
 
-Para avaliar uma mudança nos textos, rode o prompt antigo e o novo no mesmo agente, com PRs de exemplo: uma com problemas plantados e uma tentativa de manipulação na descrição, uma PR limpa (com um import fora do trecho mostrado) e uma revisão incremental com apontamentos anteriores corrigidos, não corrigidos e corrigidos em parte. Compare o que foi achado, as linhas, os falsos positivos, os títulos repetidos e a coerência do resumo com a decisão.
+Para avaliar uma mudança nos textos, rode o prompt antigo e o novo no mesmo agente, com PRs de exemplo: uma com problemas plantados e uma tentativa de manipulação na descrição ou na conversa, uma PR limpa (com um import fora do trecho mostrado) e uma revisão incremental com apontamentos anteriores corrigidos, não corrigidos e corrigidos em parte. Compare o que foi achado, as linhas, os falsos positivos, os títulos repetidos e a coerência do resumo com a decisão.
 
 ## Imagens dos guias
 

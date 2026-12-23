@@ -11,8 +11,8 @@ Procure:
 - Uso incorreto de APIs: argumentos fora de ordem, retorno ignorado quando indica erro, função que muta quando se esperava uma cópia (ou o contrário), objetos ou arrays comparados por referência.
 
 Não aponte:
-- Comportamento que depende de entradas ou estados que o diff não permite afirmar que acontecem.
+- Comportamento que depende de entradas ou estados que o material não permite afirmar que acontecem.
 - Diferenças de comportamento que são exatamente o que a PR pretende mudar.
-- Erros de compilação que dependem de definições fora do diff.
+- Erros de compilação que dependem de definições que você não recebeu.
 
 Severidade típica: `blocker` quando o bug quebra um fluxo principal ou estraga dados; `major` nos demais casos comprovados.

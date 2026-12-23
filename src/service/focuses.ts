@@ -1,3 +1,5 @@
+import { LANGUAGE_FOCUS } from './languages.ts';
+
 export type BuiltinFocus = { slug: string; name: string; description: string; enabled: boolean };
 
 export const builtinFocuses: BuiltinFocus[] = [
@@ -16,6 +18,7 @@ export const builtinFocuses: BuiltinFocus[] = [
   { slug: 'accessibility', name: 'Acessibilidade e UX', description: 'Rótulos, teclado, contraste e estados de interface.', enabled: false },
   { slug: 'dependencies', name: 'Dependências e build', description: 'Pacotes novos, versões, licenças, CI e configuração.', enabled: false },
   { slug: 'documentation', name: 'Documentação', description: 'README, changelog e documentação desatualizados.', enabled: false },
+  { slug: LANGUAGE_FOCUS, name: 'Linguagem e padrões do projeto', description: 'Recursos da linguagem na versão usada e o jeito que o projeto já resolve o mesmo problema.', enabled: true },
 ];
 
 export const LEGACY_FOCUS_SLUGS = ['security', 'bugs', 'tests', 'performance', 'readability'];
@@ -47,4 +50,18 @@ export function builtinFocusSql() {
   insert or ignore into settings(key, value)
     select 'allowNits', case json_extract(value, '$.nits') when 1 then 'true' else 'false' end from settings where key = 'focus' and json_extract(value, '$.nits') is not null;
   delete from settings where key = 'focus';`;
+}
+
+export function addBuiltinFocusSql(slug: string) {
+  const focus = builtinFocuses.find((f) => f.slug === slug);
+  if (!focus) throw new Error('Foco original desconhecido: ' + slug);
+  const own = `from focuses where slug = ${quote(slug)} and builtin = 1`;
+  return `
+  insert or ignore into focuses(slug, name, description, builtin, enabled, position, created_at, updated_at)
+    select ${quote(slug)}, ${quote(focus.name)}, ${quote(focus.description)}, 1, ${focus.enabled ? 1 : 0}, coalesce(max(position), 0) + 1, ${NOW}, ${NOW} from focuses;
+  insert or ignore into prompts(builtin, name, kind, description, body, focus_id, enabled, created_at, updated_at)
+    select ${quote('focus:' + slug)}, ${quote(focus.name)}, 'focus', ${quote(focus.description)}, null, id, 1, ${NOW}, ${NOW} ${own};
+  insert or ignore into prompts(builtin, name, kind, description, body, focus_id, enabled, created_at, updated_at)
+    select ${quote('focus:' + slug)}, ${quote(`${focus.name} (original)`)}, 'focus', ${quote(focus.description)}, null, id, 1, ${NOW}, ${NOW} ${own};
+  `;
 }

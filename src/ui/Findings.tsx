@@ -42,6 +42,11 @@ export function AgentText({ text }: { text: string }) {
 export function FindingBody({ finding }: { finding: FindingRow }) {
   return (
     <>
+      {finding.missing && (
+        <p className="text-sm text-bad">
+          <strong className="font-semibold">Falta:</strong> <AgentText text={finding.missing} />
+        </p>
+      )}
       {finding.body && (
         <p className="text-sm whitespace-pre-wrap text-muted">
           <AgentText text={finding.body} />

@@ -367,7 +367,7 @@ export async function runRanked(input: {
   agents: AgentInfo[];
   exclude?: string[];
   role: AgentAttempt['role'];
-  prompt: string;
+  prompt: string | ((agent: AgentSetting) => string);
   schema: JsonSchema;
   execute: AgentExecutor;
   parse: (value: unknown) => unknown;
@@ -391,7 +391,8 @@ export async function runRanked(input: {
     const attempt = { agent: candidate.name, model: candidate.model, role: input.role };
     try {
       input.onAttempt?.(candidate);
-      const value = await input.execute({ provider: candidate.provider, prompt: input.prompt, model: candidate.model, schema: input.schema, signal: input.signal });
+      const prompt = typeof input.prompt === 'string' ? input.prompt : input.prompt(candidate);
+      const value = await input.execute({ provider: candidate.provider, prompt, model: candidate.model, schema: input.schema, signal: input.signal });
       let parsed: unknown;
       try {
         parsed = input.parse(value);

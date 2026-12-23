@@ -16,6 +16,7 @@ const finding = (over: Partial<Finding> = {}): Finding => ({
   suggestion: '  const value = unit * qty;',
   confidence: 0.9,
   focus: null,
+  missing: null,
   ...over,
 });
 
@@ -48,7 +49,6 @@ test('apontamentos são filtrados por arquivo, confiança, duplicidade e limite'
   const diff = prepareDiff(sampleDiff, ignored);
   const prepared = prepareFindings(
     {
-      summary: '',
       findings: [
         finding(),
         finding({ title: 'Soma no lugar de multiplicação!' }),
@@ -158,7 +158,7 @@ test('modo de decisão e PR própria limitam a decisão', async () => {
 test('nits são descartados quando o foco não inclui detalhes', () => {
   const diff = prepareDiff(sampleDiff, ignored);
   const prepared = prepareFindings(
-    { summary: '', findings: [finding({ severity: 'nit', title: 'detalhe' })] },
+    { findings: [finding({ severity: 'nit', title: 'detalhe' })] },
     { lines: rightSideLines(diff.text), files: diff.files, ignored, posted: new Set(), settings: { minConfidence: 0, maxComments: 10, nits: false } },
   );
   assert.equal(prepared.length, 0);
@@ -237,7 +237,7 @@ test('prompts originais seguem a estrutura de procurar, não apontar e severidad
   const { readdirSync } = await import('node:fs');
   const { defaultPromptBody } = await import('../src/service/prompt.ts');
   const files = readdirSync(new URL('../../prompts/focus/', import.meta.url)).filter((f) => f.endsWith('.md'));
-  assert.equal(files.length, 15);
+  assert.equal(files.length, 16);
   for (const file of files) {
     const body = defaultPromptBody('focus:' + file.replace(/\.md$/, ''));
     assert.match(body, /\nProcure:\n- /, file);

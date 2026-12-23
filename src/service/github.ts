@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { RemoteBlob, RemoteConversation } from './context.ts';
 import type { RemoteFile } from './diff.ts';
 import type { SearchHit } from './discovery.ts';
 import { CommandError, type Runner } from './process.ts';
@@ -7,7 +8,7 @@ import type { ReviewPayload } from './review.ts';
 
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const INSTRUCTION_FILES = ['AGENTS.md', 'CLAUDE.md', '.lupa.md', '.github/copilot-instructions.md'];
-const MAX_INSTRUCTION_CHARS = 8000;
+const MAX_INSTRUCTION_CHARS = 16_000;
 
 const SHA = /^[0-9a-f]{40}$/;
 const SEARCH_PAGE = 100;
@@ -100,6 +101,63 @@ const statusSchema = z.object({
   statuses: z.array(z.object({ context: z.string(), state: z.string(), target_url: z.string().nullable().optional() })).default([]),
 });
 
+const actor = z.object({ login: z.string(), __typename: z.string() }).nullable();
+const commentFields = z.object({
+  author: actor,
+  authorAssociation: z.string(),
+  body: z.string(),
+  isMinimized: z.boolean(),
+  createdAt: z.string(),
+});
+const threadComment = commentFields.extend({ fullDatabaseId: z.coerce.number() });
+const nodes = <T extends z.ZodType>(item: T) => z.object({ nodes: z.array(item) });
+
+const conversationSchema = z.object({
+  repository: z.object({
+    pullRequest: z.object({
+      commits: nodes(z.object({ commit: z.object({ messageHeadline: z.string(), messageBody: z.string(), parents: z.object({ totalCount: z.number() }) }) })),
+      closingIssuesReferences: nodes(z.object({ number: z.number(), title: z.string(), body: z.string(), repository: z.object({ nameWithOwner: z.string() }) })),
+      comments: nodes(commentFields),
+      reviews: nodes(commentFields),
+      reviewThreads: nodes(
+        z.object({
+          id: z.string(),
+          path: z.string(),
+          line: z.number().nullable(),
+          isResolved: z.boolean(),
+          isOutdated: z.boolean(),
+          opening: nodes(threadComment),
+          comments: nodes(threadComment),
+        }),
+      ),
+    }),
+  }),
+});
+
+const COMMENT_FIELDS = 'author { login __typename } authorAssociation body isMinimized createdAt';
+const CONVERSATION_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      commits(last: 50) { nodes { commit { messageHeadline messageBody parents { totalCount } } } }
+      closingIssuesReferences(first: 5) { nodes { number title body repository { nameWithOwner } } }
+      comments(last: 30) { nodes { ${COMMENT_FIELDS} } }
+      reviews(last: 30) { nodes { ${COMMENT_FIELDS} } }
+      reviewThreads(last: 40) { nodes { id path line isResolved isOutdated opening: comments(first: 1) { nodes { fullDatabaseId ${COMMENT_FIELDS} } } comments(last: 10) { nodes { fullDatabaseId ${COMMENT_FIELDS} } } } }
+    }
+  }
+}`;
+
+const RESOLVE_MUTATION = 'mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { isResolved } } }';
+const resolveSchema = z.object({ resolveReviewThread: z.object({ thread: z.object({ isResolved: z.boolean() }) }) });
+
+const blobsSchema = z.object({
+  repository: z.record(z.string(), z.object({ isBinary: z.boolean().nullable().optional(), text: z.string().nullable().optional() }).nullable()),
+});
+
+function remoteComment(c: z.infer<typeof commentFields>) {
+  return { author: c.author?.login ?? 'conta excluída', association: c.authorAssociation, bot: c.author?.__typename === 'Bot', hidden: c.isMinimized, body: c.body };
+}
+
 export function checkRunBucket(status: string, conclusion: string | null | undefined): CheckBucket {
   if (status !== 'completed') return 'pending';
   switch (conclusion) {
@@ -142,12 +200,17 @@ export class GitHub {
     return { ...process.env, GH_PROMPT_DISABLED: '1', GH_PAGER: 'cat', NO_COLOR: '1', GH_NO_UPDATE_NOTIFIER: '1' };
   }
 
-  private async api(path: string, extra: string[] = [], input?: string) {
+  private async api(path: string, extra: string[] = [], input?: string, signal?: AbortSignal) {
     try {
-      return await this.run('gh', ['api', ...extra, path], { env: this.env(), input, timeoutMs: 60_000 });
+      return await this.run('gh', ['api', ...extra, path], { env: this.env(), input, timeoutMs: 60_000, signal });
     } catch (error) {
       throw translate(error);
     }
+  }
+
+  private async graphql<T>(schema: z.ZodType<T>, query: string, variables: Record<string, string | number>, signal?: AbortSignal): Promise<T> {
+    const out = await this.api('graphql', ['--method', 'POST', '--input', '-'], JSON.stringify({ query, variables }), signal);
+    return z.object({ data: schema }).parse(JSON.parse(out)).data;
   }
 
   private async list(path: string, items = '.[]'): Promise<unknown[]> {
@@ -340,6 +403,37 @@ export class GitHub {
     }
   }
 
+  async conversation(ref: PullRef, signal?: AbortSignal): Promise<RemoteConversation> {
+    const [owner, name] = checkRepo(ref.repo).split('/') as [string, string];
+    const { pullRequest: pull } = (await this.graphql(conversationSchema, CONVERSATION_QUERY, { owner, name, number: ref.number }, signal)).repository;
+    return {
+      commits: pull.commits.nodes.map(({ commit }) => ({ title: commit.messageHeadline, body: commit.messageBody, merge: commit.parents.totalCount > 1 })),
+      issues: pull.closingIssuesReferences.nodes.map((i) => ({ repo: i.repository.nameWithOwner, number: i.number, title: i.title, body: i.body })),
+      comments: [...pull.comments.nodes, ...pull.reviews.nodes].sort((a, b) => a.createdAt.localeCompare(b.createdAt)).map(remoteComment),
+      threads: pull.reviewThreads.nodes.flatMap((t) => {
+        const [first] = t.opening.nodes;
+        if (!first) return [];
+        const later = t.comments.nodes.filter((c) => c.fullDatabaseId !== first.fullDatabaseId);
+        return [{ id: t.id, commentId: first.fullDatabaseId, path: t.path, line: t.line, resolved: t.isResolved, outdated: t.isOutdated, comments: [first, ...later].map(remoteComment) }];
+      }),
+    };
+  }
+
+  async blobs(repo: string, sha: string, paths: readonly string[], signal?: AbortSignal): Promise<RemoteBlob[]> {
+    const [owner, name] = checkRepo(repo).split('/') as [string, string];
+    if (!SHA.test(sha)) throw Error('INVALID_SHA');
+    if (!paths.length) return [];
+    const variables = Object.fromEntries(paths.map((path, i) => [`f${i}`, `${sha}:${path}`]));
+    const params = paths.map((_, i) => `, $f${i}: String!`).join('');
+    const fields = paths.map((_, i) => `f${i}: object(expression: $f${i}) { ... on Blob { isBinary text } }`).join('\n');
+    const query = `query($owner: String!, $name: String!${params}) { repository(owner: $owner, name: $name) { ${fields} } }`;
+    const { repository } = await this.graphql(blobsSchema, query, { owner, name, ...variables }, signal);
+    return paths.flatMap((path, i) => {
+      const blob = repository[`f${i}`];
+      return blob?.text && !blob.isBinary ? [{ path, text: blob.text }] : [];
+    });
+  }
+
   async instructions(repo: string, ref: string): Promise<string> {
     checkRepo(repo);
     const parts: string[] = [];
@@ -349,7 +443,8 @@ export class GitHub {
           '-H',
           'Accept: application/vnd.github.raw',
         ]);
-        if (text.trim()) parts.push(`### ${file}\n\n${text.slice(0, MAX_INSTRUCTION_CHARS)}`);
+        const cut = text.length > MAX_INSTRUCTION_CHARS ? `\n\n(${file} continua: só o começo foi lido.)` : '';
+        if (text.trim()) parts.push(`### ${file}\n\n${text.slice(0, MAX_INSTRUCTION_CHARS)}${cut}`);
       } catch {
         continue;
       }
@@ -362,6 +457,15 @@ export class GitHub {
     const out = await this.api(`repos/${repo}/pulls/${ref.number}/reviews`, ['--method', 'POST', '--input', '-'], JSON.stringify(payload));
     const data = z.object({ id: z.number(), html_url: z.string() }).parse(JSON.parse(out));
     return { id: data.id, url: data.html_url };
+  }
+
+  async reply(ref: PullRef, commentId: number, body: string) {
+    const repo = checkRepo(ref.repo);
+    await this.api(`repos/${repo}/pulls/${ref.number}/comments/${commentId}/replies`, ['--method', 'POST', '--input', '-'], JSON.stringify({ body }));
+  }
+
+  async resolveThread(threadId: string) {
+    await this.graphql(resolveSchema, RESOLVE_MUTATION, { id: threadId });
   }
 }
 

@@ -39,6 +39,13 @@ export type FakeHub = {
   failSearch: (query: string) => boolean;
   failApi: (path: string) => string | null;
   compareFails: boolean;
+  conversation: Partial<Record<'commits' | 'closingIssuesReferences' | 'comments' | 'reviews' | 'reviewThreads', unknown[]>>;
+  blobs: Record<string, string>;
+  graphql: { query: string; variables: Record<string, string | number> }[];
+  replied: { comment: number; body: string }[];
+  resolved: string[];
+  events: string[];
+  failReply: boolean;
 };
 
 const REVIEW_STATE: Record<string, string> = { APPROVE: 'APPROVED', REQUEST_CHANGES: 'CHANGES_REQUESTED', COMMENT: 'COMMENTED' };
@@ -91,6 +98,37 @@ export function fakeGh(hub: FakeHub, clock: () => Date): Runner {
     hub.calls.push(path);
     const failure = hub.failApi(path);
     if (failure) throw new CommandError('EXIT_1', failure);
+    if (path === 'graphql') {
+      const request = JSON.parse(options?.input ?? '{}') as FakeHub['graphql'][number];
+      hub.graphql.push(request);
+      if (request.query.includes('resolveReviewThread')) {
+        const failure = hub.failApi('resolve');
+        if (failure) throw new CommandError('EXIT_1', failure);
+        hub.resolved.push(String(request.variables.id));
+        hub.events.push('resolve');
+        return JSON.stringify({ data: { resolveReviewThread: { thread: { isResolved: true } } } });
+      }
+      if (request.query.includes('pullRequest(number: $number)')) {
+        const connection = (name: keyof FakeHub['conversation']) => ({ nodes: hub.conversation[name] ?? [] });
+        const pullRequest = Object.fromEntries((['commits', 'closingIssuesReferences', 'comments', 'reviews', 'reviewThreads'] as const).map((name) => [name, connection(name)]));
+        return JSON.stringify({ data: { repository: { pullRequest } } });
+      }
+      const blobs = Object.entries(request.variables).filter(([name]) => /^f\d+$/.test(name));
+      const repository = Object.fromEntries(
+        blobs.map(([name, expression]) => {
+          const text = hub.blobs[String(expression).slice(41)];
+          return [name, text === undefined ? null : { isBinary: false, text }];
+        }),
+      );
+      return JSON.stringify({ data: { repository } });
+    }
+    const replyMatch = /^repos\/[\w.-]+\/[\w.-]+\/pulls\/\d+\/comments\/(\d+)\/replies$/.exec(args.find((a) => a.startsWith('repos/')) ?? '');
+    if (replyMatch) {
+      if (hub.failReply) throw new CommandError('EXIT_1', 'gh: Forbidden (HTTP 403)');
+      hub.replied.push({ comment: Number(replyMatch[1]), body: JSON.parse(options?.input ?? '{}').body });
+      hub.events.push('reply');
+      return JSON.stringify({ id: 1 });
+    }
     if (path === 'user') return JSON.stringify({ login: 'eu' });
     if (path === 'rate_limit')
       return JSON.stringify({ resources: { core: { limit: 5000, remaining: 4990, reset: 1_800_000_000 }, search: { limit: 30, remaining: 28, reset: 1_800_000_000 } } });
@@ -168,6 +206,7 @@ export function fakeGh(hub: FakeHub, clock: () => Date): Runner {
       if (hub.rejectInline && body.comments.length) throw new CommandError('EXIT_1', 'gh: Unprocessable Entity (HTTP 422)');
       const key = `${reviewMatch[1]}#${reviewMatch[2]}`;
       hub.submitted.push({ key, body });
+      hub.events.push('review');
       const id = 1000 + hub.submitted.length;
       const p = hub.pulls.find((x) => `${x.repo}#${x.number}` === key)!;
       (hub.reviews[key] ??= []).push({ id, user: 'eu', state: REVIEW_STATE[body.event] ?? 'COMMENTED', commit: p.head, at: clock().toISOString(), body: body.body });
@@ -204,7 +243,7 @@ export const detection =
 
 export const blocker = { path: 'src/price.ts', line: 2, severity: 'blocker', title: 'Soma no lugar de multiplicação', body: 'Total errado.', suggestion: '  const value = unit * qty;', confidence: 0.95 };
 
-export type Behavior = { findings: unknown[]; fail: Partial<Record<ProviderId, AgentError>>; confirm: boolean; gate: Promise<void> | null; started: (() => void) | null };
+export type Behavior = { findings: unknown[]; replies: unknown[]; fail: Partial<Record<ProviderId, AgentError>>; confirm: boolean; gate: Promise<void> | null; started: (() => void) | null };
 
 export function setup(over: Partial<FakeHub> = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'reviewer-test-'));
@@ -228,13 +267,20 @@ export function setup(over: Partial<FakeHub> = {}) {
     failSearch: () => false,
     failApi: () => null,
     compareFails: false,
+    conversation: {},
+    blobs: {},
+    graphql: [],
+    replied: [],
+    resolved: [],
+    events: [],
+    failReply: false,
     ...over,
   };
   let clock = new Date('2026-12-16T12:00:00Z');
   const file = join(dir, 'db.sqlite');
   const calls: AgentCall[] = [];
   const probes: FakeProbes = {};
-  const behavior: Behavior = { findings: [blocker], fail: {}, confirm: true, gate: null, started: null };
+  const behavior: Behavior = { findings: [blocker], replies: [], fail: {}, confirm: true, gate: null, started: null };
   const build = () => {
     const store = new Store(file, () => clock);
     const service = new ReviewService({
@@ -259,7 +305,7 @@ export function setup(over: Partial<FakeHub> = {}) {
         const failure = behavior.fail[call.provider];
         if (failure) throw failure;
         if ('confirmations' in (call.schema.properties as object)) return { confirmations: [{ index: 0, confirmed: behavior.confirm, reason: 'ok' }] };
-        return { summary: 'Muda o cálculo.', findings: behavior.findings };
+        return { summary: 'Muda o cálculo.', findings: behavior.findings, replies: behavior.replies };
       },
     });
     return { store, service };

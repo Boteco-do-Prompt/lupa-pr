@@ -65,15 +65,16 @@ Fica em **Automação › Regras de revisão**.
 | **Publicar direto** | Vai para o GitHub em seu nome assim que termina |
 
 > [!CAUTION]
-> **Publicar direto** pode aprovar PRs ou pedir mudanças na sua conta sem você ver. Use **Só simular** por alguns dias antes e considere limitar **O que o app pode decidir**.
+> **Publicar direto** pode aprovar PRs ou pedir mudanças na sua conta sem você ver, e também responder e resolver conversas. Use **Só simular** por alguns dias antes e considere limitar **O que o app pode decidir**.
 
 ### Como a decisão é tomada
 
-1. Há um apontamento **bloqueante**? Pede mudanças. Com a regra mais rigorosa, um **importante** também conta.
-2. O diff é grande demais (mais de 200 mil caracteres) e foi lido só em parte? Só comenta.
-3. Senão, aprova.
-4. Um check falhou? Não aprova: só comenta. Dá para trocar por pedir mudanças ou só mencionar.
-5. Por fim, vale o limite de **O que o app pode decidir**.
+1. A PR descumpre uma regra da issue ou deixa de validar algo? Pede mudanças e diz o que falta, seja qual for a severidade.
+2. Há um apontamento **bloqueante**? Pede mudanças. Com a regra mais rigorosa, um **importante** também conta.
+3. O diff é grande demais (mais de 200 mil caracteres) e foi lido só em parte? Só comenta.
+4. Senão, aprova.
+5. Um check falhou? Não aprova: só comenta. Dá para trocar por pedir mudanças ou só mencionar.
+6. Por fim, vale o limite de **O que o app pode decidir**.
 
 Quem decide é o app, por essas regras. A IA só aponta os problemas.
 
@@ -126,6 +127,8 @@ O app lê estes arquivos da branch de destino da PR (em geral, a `main`) e pede 
 - `CLAUDE.md`
 - `.lupa.md`
 - `.github/copilot-instructions.md`
+
+De cada arquivo são lidos os primeiros 16 mil caracteres. Deixe as regras que valem para a revisão no começo.
 
 Use o `.lupa.md` para o que só interessa à revisão. Um exemplo:
 

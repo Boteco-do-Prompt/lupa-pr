@@ -1,0 +1,7 @@
+- `instanceof` seguido de cast: pattern matching (`if (x instanceof Tipo t)`, 16).
+- Hierarquia fechada tratada com cadeia de `instanceof` ou `default` genérico: `sealed` (17) com `switch` de padrões (21) faz o compilador cobrar o caso novo.
+- Classe só de dados com `equals` e `hashCode` escritos à mão ou ausentes: `record` (16).
+- `Optional.get()` sem checagem, ou `Optional` em campo ou parâmetro: ele serve para retorno.
+- Recurso `AutoCloseable` sem `try`-with-resources.
+- `catch` que perde a causa: passe a exceção original para a nova.
+- `null` devolvido onde o projeto usa `Optional` ou coleção vazia.

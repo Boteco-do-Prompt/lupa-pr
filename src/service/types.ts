@@ -108,11 +108,37 @@ export type Finding = {
   suggestion: string | null;
   confidence: number;
   focus: string | null;
+  missing: string | null;
 };
+
+export const replyVerdicts = ['fixed', 'accepted', 'insisted', 'waiting'] as const;
+export type ReplyVerdict = (typeof replyVerdicts)[number];
+
+export type AgentReply = { index: number; message: string; verdict: ReplyVerdict };
 
 export type AgentReview = {
   summary: string;
   findings: Finding[];
+  replies: AgentReply[];
+};
+
+export type ReplyOutcome = 'sent' | 'unresolved' | 'failed';
+
+export type ThreadReply = {
+  threadId: string;
+  commentId: number;
+  path: string;
+  line: number | null;
+  resolved: boolean;
+  title: string;
+  severity: Severity;
+  fingerprint: string;
+  author: string;
+  answer: string;
+  verdict: ReplyVerdict;
+  message: string;
+  stalled: boolean;
+  outcome: ReplyOutcome | null;
 };
 
 export type PreparedFinding = Finding & {
@@ -468,6 +494,7 @@ export type RoundDetail = RoundRow & {
   finishedAt: string | null;
   newer: { id: number; seq: number } | null;
   pullReason: string | null;
+  replies: ThreadReply[];
 };
 
 export type FindingRow = PreparedFinding & { id: number };
@@ -512,7 +539,8 @@ export type ListResult<T> = { rows: T[]; total: number; facets?: Facets };
 export type RoundEdits = {
   summary?: string;
   decision?: Decision;
-  findings?: { id: number; severity?: Severity; title?: string; body?: string; suggestion?: string | null; remove?: boolean }[];
+  findings?: { id: number; severity?: Severity; title?: string; body?: string; suggestion?: string | null; missing?: string | null; remove?: boolean }[];
+  replies?: { threadId: string; verdict?: ReplyVerdict; message?: string }[];
 };
 
 export const storageGroups = ['history', 'pulls', 'snapshots', 'log', 'prompts', 'settings'] as const;
