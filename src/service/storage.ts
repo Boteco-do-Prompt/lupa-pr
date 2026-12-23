@@ -10,7 +10,7 @@ export class Storage {
 
   private groupBytes(): Record<StorageGroup, number> | null {
     const groups: Record<StorageGroup, string[]> = {
-      history: ['rounds', 'findings', 'posted'],
+      history: ['rounds', 'findings', 'posted', 'outcomes'],
       pulls: ['prs', 'github_reviews', 'repos', 'queue'],
       snapshots: ['snapshots'],
       log: ['log'],
@@ -116,7 +116,10 @@ export class Storage {
       this.settleAnalyzedHeads();
       const n = Number(this.base.run(`delete from rounds where status != 'running'`).changes);
       this.base.run('delete from queue where started_at is null');
-      if (forgetPosted) this.base.run('delete from posted');
+      if (forgetPosted) {
+        this.base.run('delete from posted');
+        this.base.run('delete from outcomes');
+      }
       return n;
     });
     this.base.vacuum();
@@ -155,7 +158,7 @@ export class Storage {
     const insert = this.base.db.prepare('insert into settings(key, value) values (?, ?)');
     const removed = this.base.transaction(() => {
       const before = Number(this.base.get('select count(*) as n from rounds')!.n) + Number(this.base.get('select count(*) as n from prs')!.n);
-      for (const table of ['findings', 'rounds', 'queue', 'github_reviews', 'snapshots', 'prs', 'posted', 'repos', 'agent_status', 'log', 'prompt_versions', 'prompts', 'focuses', 'settings'])
+      for (const table of ['findings', 'rounds', 'queue', 'github_reviews', 'snapshots', 'prs', 'posted', 'outcomes', 'repos', 'agent_status', 'log', 'prompt_versions', 'prompts', 'focuses', 'settings'])
         this.base.run(`delete from ${table}`);
       this.base.run('delete from sqlite_sequence');
       this.base.db.exec(RESEED_SQL);

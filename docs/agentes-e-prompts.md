@@ -54,9 +54,20 @@ Em **Prompts › Focos**, ligue e desligue os temas da revisão e mude a ordem.
 
 O foco **Linguagem e padrões do projeto** compara a mudança com o resto do projeto e com as recomendações oficiais da linguagem, na versão usada. Um exemplo em TypeScript é trocar `!` por um método com retorno `this is T`. TypeScript, Python, Go, Java e C# têm um guia próprio, que só entra quando a PR altera arquivos da linguagem.
 
-A coluna **Apontamentos** mostra quantos cada foco já gerou, o que ajuda a achar os barulhentos.
-
 Para um tema seu, use **Novo foco** e depois crie um prompt para ele na aba **Prompts**. Sem nenhum prompt ativo, o foco não entra na revisão.
+
+## Quais focos valem a pena
+
+A tela **Resultados** mostra, por foco, o que aconteceu com cada apontamento:
+
+- **Corrigidos:** o arquivo mudou e o apontamento deixou de aparecer.
+- **Sem desfecho:** publicado, ainda sem mudança nem resposta.
+- **Motivo aceito:** o autor explicou e a explicação convenceu.
+- **Removidos:** você tirou antes de publicar.
+
+O **aproveitamento** é a parte que não foi removida nem dispensada. Aparece a partir de 5 apontamentos. Se um foco ficar baixo, ajuste o prompt dele ou desligue-o.
+
+A mesma tela mostra quantos tokens cada agente usou. O número também aparece em cada rodada, em **Execução**.
 
 ## Prompts: como a IA revisa
 

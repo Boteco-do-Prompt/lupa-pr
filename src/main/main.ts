@@ -317,6 +317,7 @@ function registerIpc(service: ReviewService, paths: Paths) {
       }),
     moveFocus: (id: number, delta: number) => service.prompts.moveFocus(num(id), num(delta)),
     deleteFocus: (id: number) => service.prompts.deleteFocus(num(id)),
+    results: (days: number) => service.results(num(days)),
     stats: () => service.stats(),
     oldRounds: (days: number) => service.oldRounds(num(days)),
     storageInfo: (): StorageInfo => ({

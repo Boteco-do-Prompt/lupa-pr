@@ -6,7 +6,7 @@ import { CommandError, type Runner } from '../src/service/process.ts';
 import { normalizeSettings, reconcileAgents } from '../src/service/settings.ts';
 import { Store } from '../src/service/store.ts';
 import { providerIds, type AgentInfo, type AgentSetting, type ProviderId, type ProviderProbe } from '../src/service/types.ts';
-import { setup, SHA2, diffWith } from './hub.ts';
+import { UNDO_NEW_COLUMNS, setup, SHA2, diffWith } from './hub.ts';
 
 const OLLAMA_READY: Partial<ProviderProbe> = { installed: true, authenticated: true, source: 'service', models: ['qwen2.5-coder:7b', 'llama3.2:latest'] };
 
@@ -276,7 +276,7 @@ test('migração: rodadas antigas mostram o nome do agente, e só a descrição 
     const describe = (text: string, promptId: number) => t.store.db.prepare('update prompts set description = ? where id = ?').run(text, promptId);
     describe('Verificações padrão do foco Segurança.', security!.id);
     describe('Escrita por mim.', bugs!.id);
-    t.store.db.exec('alter table findings drop column missing; alter table rounds drop column replies; alter table posted drop column dismissed; pragma user_version = 5');
+    t.store.db.exec(UNDO_NEW_COLUMNS + 'pragma user_version = 5');
     t.store.close();
     t.store = new Store(t.file, t.now);
     const round = t.store.round(id)!;

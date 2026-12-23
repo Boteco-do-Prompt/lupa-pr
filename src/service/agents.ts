@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { CancelledError, checkExecutable, CommandError, isCancelled, locateExecutable, pathWith, type Located, type Runner } from './process.ts';
 import { count } from './text.ts';
-import { providerIds, providerLabels, type AgentAttempt, type AgentInfo, type AgentSetting, type ProviderId, type ProviderProbe, type ProviderSetting } from './types.ts';
+import { providerIds, providerLabels, type AgentAttempt, type AgentInfo, type AgentSetting, type AgentUsage, type ProviderId, type ProviderProbe, type ProviderSetting } from './types.ts';
 
 const AGENT_TIMEOUT_MS = 15 * 60_000;
 export const OLLAMA_URL = 'http://127.0.0.1:11434';
@@ -30,7 +30,7 @@ export const providerCapabilities: Record<ProviderId, string[]> = {
 };
 
 export type JsonSchema = Record<string, unknown>;
-export type AgentCall = { provider: ProviderId; prompt: string; model: string; schema: JsonSchema; signal?: AbortSignal };
+export type AgentCall = { provider: ProviderId; prompt: string; model: string; schema: JsonSchema; signal?: AbortSignal; onUsage?: (usage: AgentUsage) => void };
 export type AgentExecutor = (call: AgentCall) => Promise<unknown>;
 export type CommandResolver = (provider: ProviderId) => string | null;
 
@@ -86,7 +86,21 @@ const claudeEnvelope = z.object({
   result: z.unknown().optional(),
   structured_output: z.unknown().optional(),
   subtype: z.string().optional(),
+  usage: z
+    .object({
+      input_tokens: z.number(),
+      cache_creation_input_tokens: z.number().optional(),
+      cache_read_input_tokens: z.number().optional(),
+      output_tokens: z.number(),
+    })
+    .optional()
+    .catch(undefined),
 });
+
+export function codexTokens(out: string) {
+  const total = Number(/tokens used:?\s*([\d.,]+)/i.exec(out)?.[1]?.replace(/\D/g, ''));
+  return total > 0 ? total : null;
+}
 
 export function relevantLine(detail: string, fallback: string) {
   const lines = detail.split('\n').map((l) => l.trim()).filter(Boolean);
@@ -138,7 +152,7 @@ export function commandFor(provider: ProviderId, resolve: CommandResolver) {
 }
 
 export function createExecutor(run: Runner, fetchImpl: Fetch = fetch, resolve: CommandResolver = () => null): AgentExecutor {
-  return async ({ provider, prompt, model, schema, signal }) => {
+  return async ({ provider, prompt, model, schema, signal, onUsage }) => {
     const label = providerLabels[provider];
     if (signal?.aborted) throw new CancelledError();
     const workdir = mkdtempSync(join(tmpdir(), 'lupa-pr-'));
@@ -152,6 +166,8 @@ export function createExecutor(run: Runner, fetchImpl: Fetch = fetch, resolve: C
         const target = commandFor('claude', resolve);
         const out = await run(target.command, claudeArgs(model, schema), { input: prompt, cwd: workdir, timeoutMs: AGENT_TIMEOUT_MS, env: target.env, signal }).catch(fail);
         const data = claudeEnvelope.parse(JSON.parse(out));
+        const u = data.usage;
+        if (u) onUsage?.({ total: u.input_tokens + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + u.output_tokens, output: u.output_tokens });
         if (data.is_error) throw classify(label, String(data.result ?? data.subtype ?? ''), 'EXIT_1', new Date(), model);
         return data.structured_output ?? data.result;
       }
@@ -160,7 +176,9 @@ export function createExecutor(run: Runner, fetchImpl: Fetch = fetch, resolve: C
         const outputFile = join(workdir, 'output.json');
         writeFileSync(schemaFile, JSON.stringify(schema));
         const target = commandFor('codex', resolve);
-        const out = await run(target.command, codexArgs(model, schemaFile, outputFile), { input: prompt, cwd: workdir, timeoutMs: AGENT_TIMEOUT_MS, env: target.env, signal }).catch(fail);
+        const out = await run(target.command, codexArgs(model, schemaFile, outputFile), { input: prompt, cwd: workdir, timeoutMs: AGENT_TIMEOUT_MS, env: target.env, signal, mergeStderr: true }).catch(fail);
+        const total = codexTokens(out);
+        if (total) onUsage?.({ total, output: null });
         if (!existsSync(outputFile)) throw classify(label, out, 'NO_OUTPUT', new Date(), model);
         return readFileSync(outputFile, 'utf8');
       }
@@ -183,7 +201,9 @@ export function createExecutor(run: Runner, fetchImpl: Fetch = fetch, resolve: C
         if (response.status === 404 || MODEL_PROBLEM.test(detail)) throw modelError(label, model);
         throw new AgentError('other', `Ollama respondeu ${response.status}: ${detail}`);
       }
-      return z.object({ response: z.string() }).parse(await response.json()).response;
+      const data = z.object({ response: z.string(), prompt_eval_count: z.number().optional(), eval_count: z.number().optional() }).parse(await response.json());
+      if (data.eval_count !== undefined) onUsage?.({ total: (data.prompt_eval_count ?? 0) + data.eval_count, output: data.eval_count });
+      return data.response;
     } finally {
       rmSync(workdir, { recursive: true, force: true });
     }
@@ -388,11 +408,11 @@ export async function runRanked(input: {
   for (const candidate of candidates) {
     if (input.signal?.aborted) throw Object.assign(new CancelledError(), { attempts });
     if (blocked.has(candidate.provider)) continue;
-    const attempt = { agent: candidate.name, model: candidate.model, role: input.role };
+    const attempt: Omit<AgentAttempt, 'ok'> = { agent: candidate.name, model: candidate.model, role: input.role };
     try {
       input.onAttempt?.(candidate);
       const prompt = typeof input.prompt === 'string' ? input.prompt : input.prompt(candidate);
-      const value = await input.execute({ provider: candidate.provider, prompt, model: candidate.model, schema: input.schema, signal: input.signal });
+      const value = await input.execute({ provider: candidate.provider, prompt, model: candidate.model, schema: input.schema, signal: input.signal, onUsage: (usage) => (attempt.usage = usage) });
       let parsed: unknown;
       try {
         parsed = input.parse(value);

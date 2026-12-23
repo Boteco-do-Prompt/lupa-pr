@@ -145,6 +145,9 @@ export const decimal = (n: number) => n.toLocaleString('pt-BR', { maximumFractio
 
 export const percent = (part: number, total: number) => (total ? Math.round((part / total) * 100) + '%' : '—');
 
+const compact = new Intl.NumberFormat('pt-BR', { notation: 'compact', maximumFractionDigits: 1 });
+export const tokens = (n: number) => `${compact.format(n)} tokens`;
+
 export function relative(iso: string | null) {
   if (!iso) return '—';
   const diff = Date.parse(iso) - Date.now();

@@ -3,6 +3,7 @@ import { Database, filterValue, filterValues, json, marks, MAX_FACET_VALUES, ord
 import type { Snapshot } from './diff.ts';
 import type { SearchHit } from './discovery.ts';
 import { isFormalReview, type RoundFact } from './eligibility.ts';
+import { Outcomes } from './outcomes.ts';
 import { PromptStore } from './prompt-store.ts';
 import type { PostedFinding } from './replies.ts';
 import { LEGACY_SETTING_KEYS, normalizeOverrides, normalizeSettings } from './settings.ts';
@@ -130,6 +131,7 @@ export class Store extends Database {
 
   readonly prompts = new PromptStore(this);
   readonly storage = new Storage(this);
+  readonly outcomes = new Outcomes(this);
 
   constructor(file: string, now?: () => Date) {
     super(file, now);
@@ -503,6 +505,7 @@ export class Store extends Database {
       this.run('update rounds set replies = ? where id = ?', JSON.stringify(replies), roundId);
       for (const r of replies) {
         if (!r.outcome || r.outcome === 'failed') continue;
+        this.outcomes.answered(key, r);
         if (r.verdict === 'fixed') this.run('delete from posted where pr_key = ? and fingerprint = ?', key, r.fingerprint);
         if (r.verdict === 'insisted') this.run('update posted set dismissed = null where pr_key = ? and fingerprint = ?', key, r.fingerprint);
         if (r.verdict === 'accepted')
@@ -521,6 +524,7 @@ export class Store extends Database {
        select r.pr_key, f.fingerprint, f.path, f.title, f.severity from findings f join rounds r on r.id = f.round_id where r.id = ?`,
       roundId,
     );
+    this.outcomes.published(roundId);
   }
 
   startRound(key: string, headSha: string, trigger: 'auto' | 'manual' = 'auto') {
@@ -602,6 +606,10 @@ export class Store extends Database {
     }
   }
 
+  dropFindings(ids: readonly number[]) {
+    for (const id of ids) this.run('delete from findings where id = ?', id);
+  }
+
   addFindings(roundId: number, findings: readonly PreparedFinding[]) {
     const insert = this.db.prepare(
       'insert into findings(round_id, fingerprint, path, line, severity, title, body, suggestion, confidence, inline, repeated, focus, missing) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -643,13 +651,14 @@ export class Store extends Database {
       if (edits.decision !== undefined) this.run('update rounds set decision = ? where id = ?', edits.decision, id);
       for (const f of edits.findings ?? []) {
         if (f.remove) {
+          this.outcomes.removed(f.id, id);
           this.run('delete from findings where id = ? and round_id = ?', f.id, id);
           continue;
         }
         const current = this.get('select severity, title, body, suggestion, missing from findings where id = ? and round_id = ?', f.id, id);
         if (!current) continue;
         this.run(
-          'update findings set severity = ?, title = ?, body = ?, suggestion = ?, missing = ? where id = ?',
+          'update findings set severity = ?, title = ?, body = ?, suggestion = ?, missing = ?, edited = 1 where id = ?',
           f.severity ?? String(current.severity), (f.title ?? String(current.title)).slice(0, 300), (f.body ?? String(current.body)).slice(0, 6000),
           f.suggestion === undefined ? str(current.suggestion) : f.suggestion, f.missing === undefined ? str(current.missing) : f.missing?.trim().slice(0, 400) || null, f.id,
         );

@@ -91,7 +91,7 @@ export class Reviewer {
     const findings = this.store.findings(id);
     for (const reply of replies) {
       const own = findings.filter((f) => f.fingerprint === reply.fingerprint);
-      if (closesThread(reply)) this.store.applyEdits(id, { findings: own.map((f) => ({ id: f.id, remove: true })) });
+      if (closesThread(reply)) this.store.dropFindings(own.map((f) => f.id));
       else if (reply.verdict === 'insisted' && !own.length) this.store.addFindings(id, [pendingFinding(reply, this.store.publishedFinding(key, reply.fingerprint))]);
     }
   }
@@ -253,7 +253,8 @@ export class Reviewer {
       if (settings.checks.enabled && checks === null) notes.push('Não foi possível consultar os checks da PR.');
       let findings: PreparedFinding[] = [];
       let replies: ThreadReply[] = [];
-      const dropped = new Set([...posted].filter(([, p]) => p.dismissed !== null).map(([print]) => print));
+      const removed = this.store.outcomes.removedIn(key);
+      const dropped = new Set([...[...posted].filter(([, p]) => p.dismissed !== null).map(([print]) => print), ...removed.map((f) => f.fingerprint)]);
       let summary = 'A PR só altera arquivos ignorados pela configuração.';
       if (diff.files.length) {
         step('Lendo as instruções do repositório');
@@ -269,7 +270,10 @@ export class Reviewer {
         step(contextSummary(context));
         if (answers.length) step(`Avaliando ${count(answers.length, 'resposta a um apontamento', 'respostas a apontamentos')}`);
         const underTalk = new Set(answers.map((a) => a.fingerprint));
-        const dismissed = [...posted.values()].flatMap((p) => (p.dismissed === null ? [] : [{ path: p.path, title: p.title, reason: p.dismissed }]));
+        const dismissed = [
+          ...[...posted.values()].flatMap((p) => (p.dismissed === null ? [] : [{ path: p.path, title: p.title, reason: p.dismissed }])),
+          ...removed.map((f) => ({ path: f.path, title: f.title, reason: 'retirado por quem revisa' })),
+        ];
         const prompt = (candidate: AgentSetting) =>
           promptForProvider(candidate.provider, context, (fitted) =>
             buildPrompt(

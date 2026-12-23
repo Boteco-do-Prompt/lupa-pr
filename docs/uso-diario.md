@@ -35,6 +35,8 @@ Depois, escolha:
 - **Publicar:** envia a revisão na sua conta, depois de uma confirmação.
 - **Descartar:** nada vai para o GitHub. A PR só volta à fila quando o código mudar, ou se você pedir.
 
+Um apontamento que você remove não volta nas próximas revisões da mesma PR.
+
 Em **Pendentes de você** também dá para marcar várias e publicar ou descartar todas de uma vez.
 
 ### As severidades
@@ -163,6 +165,7 @@ O menu também traz **Pendentes de você**, **Verificar agora** e **Pausar**.
 | Revisão | **Pendentes de você** | Revisões prontas para conferir |
 | Revisão | **Fila** | O que está rodando e o que vem depois |
 | Revisão | **Execuções** | Todas as rodadas já feitas, com o agente, a duração e o erro, se houve |
+| Revisão | **Resultados** | [O que aconteceu com os apontamentos](agentes-e-prompts.md#quais-focos-valem-a-pena) e quantos tokens cada agente usou |
 | Configuração | **Automação** | [Quais PRs entram, como e quando são revisadas](configuracao.md) |
 | Configuração | **Repositórios** | [Onde o app revisa e regras próprias](configuracao.md#regras-por-repositório) |
 | Configuração | **Agentes** | [As IAs que revisam](agentes-e-prompts.md) |

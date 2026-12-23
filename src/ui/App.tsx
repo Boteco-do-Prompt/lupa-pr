@@ -1,6 +1,7 @@
 import clsx from 'clsx';
 import {
   Bot,
+  ChartColumn,
   ChevronRight,
   CircleArrowUp,
   Clock,
@@ -40,6 +41,7 @@ import { PullPage } from './pages/Pull.tsx';
 import { PullsPage } from './pages/Pulls.tsx';
 import { QueuePage } from './pages/Queue.tsx';
 import { ReposPage } from './pages/Repos.tsx';
+import { ResultsPage } from './pages/Results.tsx';
 import { RoundPage } from './pages/Round.tsx';
 import { RunsPage } from './pages/Runs.tsx';
 import { go, href, useRoute } from './router.ts';
@@ -61,6 +63,7 @@ const groups: { label: string; items: NavItem[] }[] = [
       { id: 'pending', label: 'Pendentes de você', icon: Clock, badge: (s) => s.overview.pending, draft: 'round-' },
       { id: 'queue', label: 'Fila', icon: ListOrdered, badge: (s) => s.overview.queued },
       { id: 'runs', label: 'Execuções', icon: History },
+      { id: 'results', label: 'Resultados', icon: ChartColumn },
     ],
   },
   {
@@ -132,6 +135,8 @@ function Page({ path }: { path: string[] }) {
       return <QueuePage />;
     case 'runs':
       return <RunsPage />;
+    case 'results':
+      return <ResultsPage />;
     case 'automation':
       return <AutomationPage />;
     case 'repos':

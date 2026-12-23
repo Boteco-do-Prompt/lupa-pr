@@ -8,8 +8,11 @@ import { GitHub } from '../src/service/github.ts';
 import { CommandError, type Runner } from '../src/service/process.ts';
 import { ReviewService } from '../src/service/service.ts';
 import { Store } from '../src/service/store.ts';
-import { providerIds, type ProviderId, type ProviderProbe } from '../src/service/types.ts';
+import { providerIds, type AgentUsage, type ProviderId, type ProviderProbe } from '../src/service/types.ts';
 import { sampleDiff } from './fixtures.ts';
+
+export const UNDO_NEW_COLUMNS =
+  'alter table findings drop column missing; alter table findings drop column edited; alter table rounds drop column replies; alter table posted drop column dismissed; drop table outcomes; ';
 
 export const SHA1 = 'a'.repeat(40);
 export const SHA2 = 'b'.repeat(40);
@@ -243,7 +246,7 @@ export const detection =
 
 export const blocker = { path: 'src/price.ts', line: 2, severity: 'blocker', title: 'Soma no lugar de multiplicação', body: 'Total errado.', suggestion: '  const value = unit * qty;', confidence: 0.95 };
 
-export type Behavior = { findings: unknown[]; replies: unknown[]; fail: Partial<Record<ProviderId, AgentError>>; confirm: boolean; gate: Promise<void> | null; started: (() => void) | null };
+export type Behavior = { findings: unknown[]; replies: unknown[]; usage: AgentUsage | null; fail: Partial<Record<ProviderId, AgentError>>; confirm: boolean; gate: Promise<void> | null; started: (() => void) | null };
 
 export function setup(over: Partial<FakeHub> = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'reviewer-test-'));
@@ -280,7 +283,7 @@ export function setup(over: Partial<FakeHub> = {}) {
   const file = join(dir, 'db.sqlite');
   const calls: AgentCall[] = [];
   const probes: FakeProbes = {};
-  const behavior: Behavior = { findings: [blocker], replies: [], fail: {}, confirm: true, gate: null, started: null };
+  const behavior: Behavior = { findings: [blocker], replies: [], usage: null, fail: {}, confirm: true, gate: null, started: null };
   const build = () => {
     const store = new Store(file, () => clock);
     const service = new ReviewService({
@@ -304,6 +307,7 @@ export function setup(over: Partial<FakeHub> = {}) {
         }
         const failure = behavior.fail[call.provider];
         if (failure) throw failure;
+        if (behavior.usage) call.onUsage?.(behavior.usage);
         if ('confirmations' in (call.schema.properties as object)) return { confirmations: [{ index: 0, confirmed: behavior.confirm, reason: 'ok' }] };
         return { summary: 'Muda o cálculo.', findings: behavior.findings, replies: behavior.replies };
       },

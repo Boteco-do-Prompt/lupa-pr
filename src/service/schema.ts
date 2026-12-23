@@ -143,6 +143,17 @@ export const MIGRATIONS: string[] = [
   alter table rounds add column replies text not null default '[]';
   alter table posted add column dismissed text;
   `,
+  `
+  alter table findings add column edited integer not null default 0;
+  create table outcomes (
+    pr_key text not null, fingerprint text not null, path text not null, title text not null, severity text not null, focus text,
+    outcome text not null, edited integer not null default 0, created_at text not null, primary key (pr_key, fingerprint)
+  );
+  create index outcomes_created on outcomes(created_at);
+  insert or ignore into outcomes(pr_key, fingerprint, path, title, severity, focus, outcome, created_at)
+    select r.pr_key, f.fingerprint, f.path, f.title, f.severity, f.focus, 'open', coalesce(r.published_at, r.started_at)
+    from findings f join rounds r on r.id = f.round_id where r.status = 'published' order by r.id;
+  `,
 ];
 
 export const RESEED_SQL = `

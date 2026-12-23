@@ -7,7 +7,7 @@ import { useAppState, useCrumbs } from '../context.ts';
 import { DataTable } from '../DataTable.tsx';
 import { useDraft } from '../drafts.ts';
 import { AgentText, FindingBody, place } from '../Findings.tsx';
-import { checkBucketText, count, decisionText, duration, options, percent, relative, scopeText, severityText, sha, time, triggerText, verdictText } from '../format.ts';
+import { checkBucketText, count, decisionText, duration, options, percent, relative, scopeText, severityText, sha, time, tokens, triggerText, verdictText } from '../format.ts';
 import { go, href } from '../router.ts';
 import { DecisionBadge, RoundStatusBadge, SeverityBadge } from '../Status.tsx';
 
@@ -294,7 +294,8 @@ function Steps({ round }: { round: RoundDetail }) {
 }
 
 function Execution({ round }: { round: RoundDetail }) {
-  const summary = [round.agent, duration(round.durationMs), scopeText[round.scope].toLowerCase()].filter((v) => v && v !== '—').join(' · ');
+  const used = round.attempts.reduce((sum, a) => sum + (a.usage?.total ?? 0), 0);
+  const summary = [round.agent, duration(round.durationMs), scopeText[round.scope].toLowerCase(), used > 0 && tokens(used)].filter((v) => v && v !== '—').join(' · ');
   return (
     <Disclosure title="Execução" summary={summary} open={round.status === 'running'}>
       <div className="flex flex-col gap-4">
@@ -332,6 +333,7 @@ function Execution({ round }: { round: RoundDetail }) {
                     {a.agent}
                     <span className="text-muted">
                       {a.model && ` (${a.model})`} · {a.role === 'review' ? 'revisão' : 'segunda opinião'}
+                      {a.usage && ` · ${tokens(a.usage.total)}`}
                       {a.error && ` · ${a.error}`}
                     </span>
                   </span>

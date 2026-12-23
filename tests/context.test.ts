@@ -9,7 +9,7 @@ import { languages, languagesOf, manifestsFor } from '../src/service/languages.t
 import { buildConfirmPrompt, buildPrompt, defaultPromptBody, promptForProvider, type PromptInput } from '../src/service/prompt.ts';
 import { Store } from '../src/service/store.ts';
 import { sampleDiff, samplePull } from './fixtures.ts';
-import { blocker, setup, SHA1 } from './hub.ts';
+import { UNDO_NEW_COLUMNS, blocker, setup, SHA1 } from './hub.ts';
 
 const comment = (over: Partial<RemoteComment> = {}): RemoteComment => ({ author: 'bia', association: 'MEMBER', bot: false, hidden: false, body: 'Dá para usar Promise.all?', ...over });
 const conversation = (over: Partial<RemoteConversation> = {}): RemoteConversation => ({ commits: [], issues: [], comments: [], threads: [], ...over });
@@ -202,7 +202,7 @@ test('o foco de linguagem chega a quem já usa o app, no fim da lista, sem dupli
     new Store(file).close();
     const old = new DatabaseSync(file);
     old.exec(`delete from prompts where builtin = 'focus:language'; delete from focuses where slug = 'language'; update focuses set position = 40 where slug = 'bugs';
-      alter table findings drop column missing; alter table rounds drop column replies; alter table posted drop column dismissed; pragma user_version = 6;`);
+      ${UNDO_NEW_COLUMNS}pragma user_version = 6;`);
     old.close();
     for (let i = 0; i < 2; i++) {
       const store = new Store(file);

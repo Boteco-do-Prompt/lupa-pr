@@ -319,7 +319,14 @@ export type ProviderDiagnostics = {
 
 export type AgentTestResult = { ok: boolean; ms: number; message: string };
 
-export type AgentAttempt = { agent: string; model?: string; ok: boolean; error?: string; role: 'review' | 'second-opinion' };
+export type AgentUsage = { total: number; output: number | null };
+
+export type AgentAttempt = { agent: string; model?: string; ok: boolean; error?: string; role: 'review' | 'second-opinion'; usage?: AgentUsage };
+
+export type OutcomeCounts = { total: number; fixed: number; open: number; dismissed: number; removed: number; edited: number };
+export type FocusResultRow = OutcomeCounts & { slug: string | null; name: string };
+export type AgentUsageRow = { agent: string; model: string; calls: number; failures: number; measured: number; tokens: number; output: number };
+export type Results = OutcomeCounts & { days: number; focuses: FocusResultRow[]; agents: AgentUsageRow[] };
 
 export type ServiceState = 'idle' | 'checking' | 'reviewing' | 'paused' | 'error' | 'disconnected' | 'off-hours';
 

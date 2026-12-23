@@ -27,6 +27,7 @@ flowchart LR
   - `focuses.ts`: os 16 focos originais, o SQL que os cria na migração 4 e o que acrescenta um foco novo a bancos existentes;
   - `context.ts`: o contexto da PR além do diff: o que é lido, o que é filtrado, os limites de tamanho e o ajuste por provedor (ver Contexto da PR);
   - `replies.ts`: as respostas aos apontamentos publicados: quais conversas avaliar, o veredito e o texto enviado (ver Respostas aos apontamentos);
+  - `outcomes.ts`: o desfecho de cada apontamento e os números da tela Resultados (ver Resultados);
   - `languages.ts`: as linguagens com guia próprio, as extensões e os arquivos de configuração de cada uma;
   - `github.ts`: busca de PRs, detalhes da PR, diff, contexto da PR (commits, issues, conversa e arquivos, por GraphQL), comparação entre commits, suas revisões na PR, checks do commit, instruções, repositórios, organizações, labels e pessoas (para as listas de escolha), escopos do token, limites da API, estado do login e envio do review pelo `gh`;
   - `login.ts`: fluxo de dispositivo do `gh auth login --web`;
@@ -64,6 +65,7 @@ flowchart LR
 | Revisão | Pendentes de você | Rodadas aguardando publicação, com publicar e descartar em lote |
 | Revisão | Fila | O que está segurando a fila, a revisão em andamento com etapa, tempo e "Cancelar", a fila na ordem em que vai rodar com o motivo da espera, e "Esvaziar fila" |
 | Revisão | Execuções | Todas as rodadas com estado, decisão, agente, apontamentos, início e duração; filtros, busca e menu para ver a PR, cancelar ou revisar de novo |
+| Revisão | Resultados | Por período: o desfecho dos apontamentos de cada foco, com o aproveitamento, e o consumo de tokens por agente |
 | Revisão | Rodada | A situação e a próxima ação (publicar, descartar, revisar de novo ou abrir a rodada mais nova), resumo, decisão e apontamentos (editáveis se pendente), checks, etapas, tentativas dos agentes, arquivos do escopo e o texto enviado |
 | Configuração | Automação | Três abas: **Descoberta de PRs** (critérios, filtros, resumo em texto, buscas e "Testar agora"), **Regras de revisão** (publicação e decisão, análise, apontamentos e checks) e **Agenda e limites** (intervalo, limite por hora e horário) |
 | Configuração | Repositórios | Escopo, liga/desliga por repositório ou organização e regras próprias |
@@ -121,6 +123,7 @@ Ficam em `~/.config/lupa-pr/lupa.db`. Na primeira abertura, se existir o banco d
 - `queue`: a fila, uma linha por PR, com o commit, pedido manual ou não, revisão completa ou não, quando entrou, `not_before` (espera depois de uma falha), observação, `started_at` (em andamento) e `checks_since` (espera pelos checks).
 - `github_reviews`: suas revisões na PR lidas do GitHub (id, estado, commit, data e se têm texto). Servem para reconhecer as revisões feitas à mão e as publicadas pelo app.
 - `snapshots`: a assinatura do diff de uma PR em um commit, usada para saber se houve mudança efetiva.
+- `outcomes`: o desfecho de cada apontamento por PR (ver Resultados). Some junto com `posted`.
 - `posted`: impressões digitais dos apontamentos já publicados por PR. Sobrevive à limpeza do histórico (a menos que o usuário peça) e impede comentários repetidos. `dismissed` guarda o motivo aceito de um apontamento dispensado.
 - `repos`: repositórios conhecidos, com a escolha explícita (`enabled` nulo segue o escopo) e a configuração própria em JSON.
 - `agent_status`: pausa e último erro. A chave é o agente, quando o problema é dele (cota, modelo), ou `provider:<id>`, quando vale para todos os agentes do provedor (login, programa ausente).
@@ -138,7 +141,7 @@ As rodadas também guardam:
 
 Cada apontamento guarda o `focus` que o agente indicou.
 
-A migração 8 cria as colunas `findings.missing`, `rounds.replies` e `posted.dismissed`.
+A migração 8 cria as colunas `findings.missing`, `rounds.replies` e `posted.dismissed`. A migração 9 cria `outcomes` e `findings.edited`, e registra como `open` os apontamentos já publicados.
 
 A migração 7 acrescenta o foco `language` no fim da lista de quem já usava o app, sem mexer na ordem nem nos focos existentes.
 
@@ -231,6 +234,24 @@ Decisões:
 - **O envio vem depois da revisão.** A resposta usa `POST repos/{repo}/pulls/{n}/comments/{id}/replies`, e a resolução, a mutação `resolveReviewThread`, que o GitHub pode recusar a quem não tem permissão. Uma falha não desfaz a publicação: vai para o registro e para a tela da rodada, e uma resposta não enviada é avaliada de novo na rodada seguinte.
 - **Uma resposta sozinha não dispara rodada.** Ela gastaria cota a cada "ok". A avaliação acontece no próximo commit ou em "Revisar agora".
 - **Apontamento publicado só no corpo da revisão não tem conversa**, então a resposta a ele entra apenas como contexto.
+
+## Resultados
+
+Para saber se um foco ajuda ou só faz barulho, `outcomes` guarda um desfecho por apontamento, identificado pela PR e pela impressão digital:
+
+| Desfecho | Quando |
+| --- | --- |
+| `open` | Publicado e ainda sem resposta, ou contestado e mantido |
+| `fixed` | O agente confirmou a correção numa resposta, ou o arquivo foi analisado de novo numa rodada publicada e o apontamento não voltou |
+| `dismissed` | O motivo do autor foi aceito |
+| `removed` | O usuário removeu o apontamento antes de publicar |
+
+`edited` marca o que o usuário reescreveu antes de publicar. Uma rodada descartada não conta, porque descartar uma revisão inteira não diz nada sobre cada apontamento.
+
+- **Aproveitamento** é a parte que não foi removida nem dispensada. Só aparece a partir de 5 apontamentos: com menos, o percentual enganaria.
+- **`fixed` é uma estimativa.** O modelo pode deixar de repetir um problema que continua lá. Por isso a tela diz "deixaram de aparecer depois de uma mudança no arquivo".
+- **O que o usuário removeu não volta.** As impressões removidas entram na lista de dispensados do prompt e o app as descarta se o agente repetir.
+- **Consumo.** Cada tentativa em `rounds.attempts` guarda `usage`: o envelope JSON do Claude, a linha "tokens used" do Codex e as contagens do Ollama. O app mostra tokens, não dinheiro: o valor que o Claude Code informa é o preço de tabela da API, e quem usa a assinatura não paga por ele. Se o provedor não informar, a rodada segue sem o número.
 
 ## Descoberta de PRs
 
@@ -367,7 +388,7 @@ As situações possíveis são: disponível, verificando, sem login, em pausa, p
 | `logs` | o registro de atividade | todo o resto | Não |
 | `queue` | itens que ainda não começaram (os automáticos ficam marcados como cancelados no commit atual) | rodadas, PRs e preferências | Voltam com um commit novo ou "Revisar agora" |
 | `old-rounds` | rodadas e apontamentos mais antigos que N dias e PRs fechadas que ficaram sem rodadas nem preferências | as recentes, a em andamento, `posted`, as PRs abertas e as preferências | Não; os commits já analisados ficam em `settled_sha` |
-| `history` | todas as rodadas, apontamentos e etapas, a revisão em andamento e a fila; opcionalmente `posted` | PRs, preferências, configurações e revisões do GitHub | Não; os commits já analisados ficam em `settled_sha` para não serem revisados de novo sozinhos |
+| `history` | todas as rodadas, apontamentos e etapas, a revisão em andamento e a fila; opcionalmente `posted` e `outcomes` | PRs, preferências, configurações e revisões do GitHub | Não; os commits já analisados ficam em `settled_sha` para não serem revisados de novo sozinhos |
 | `synced` | revisões do GitHub, fotos de diff, PRs sem rodadas nem preferências, repositórios sem configuração, origens e situação de cada PR | rodadas, preferências e configurações | Sim, na próxima sincronização |
 | `settings` | as configurações (e, se pedido, as por repositório) | pausa, GitHub desconectado no app e início com o sistema | Não |
 | `factory` | o banco inteiro (recriado com os prompts e focos originais), cache e armazenamento da janela e atualizações baixadas que não estejam em instalação | login do `gh` e dos agentes, agentes instalados, GitHub desconectado no app e início com o sistema | Não; o serviço fica pausado |

@@ -564,6 +564,10 @@ export class ReviewService extends EventEmitter<{ changed: []; round: [RoundDeta
     this.changed();
   }
 
+  results(days: number) {
+    return this.store.outcomes.results(Math.max(0, Math.round(days)));
+  }
+
   stats() {
     return this.store.storage.stats();
   }
